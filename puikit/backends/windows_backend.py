@@ -2193,7 +2193,12 @@ class WindowsBackend(Backend):
             cache.move_to_end(key)
             return entry
         layout = self._build_flow_layout(text, style)
-        entry = (layout, native.text_layout_get_line_metrics(layout).baseline)
+        try:
+            baseline = native.text_layout_get_line_metrics(layout).baseline
+        except OSError:
+            layout.release()
+            raise
+        entry = (layout, baseline)
         cache[key] = entry
         while len(cache) > _FLOW_LAYOUT_CACHE:
             _key, (old, _baseline) = cache.popitem(last=False)
