@@ -68,7 +68,7 @@ def popup_geometry(
     for entry in menu.items:
         if not isinstance(entry, MenuItem):
             continue
-        w = measure(entry.label)
+        w = measure(entry.mnemonic_label())
         if entry.shortcut:
             w += 2.0 + measure(entry.shortcut)
         elif entry.submenu is not None:
@@ -208,7 +208,7 @@ class MenuPopup(Widget):
                               ink=False)
             label_x = _MARKER_W
             avail = max(0, int(wu) - label_x - _PAD)
-            ctx.draw_text(label_x, top + text_dy, entry.label[:avail], Style(fg=fg, bg=row_bg),
+            ctx.draw_text(label_x, top + text_dy, entry.mnemonic_label()[:avail], Style(fg=fg, bg=row_bg),
                           ink=False)
             # Right-aligned shortcut hint, or the submenu arrow.
             if entry.submenu is not None:
@@ -310,7 +310,7 @@ class MenuPopup(Widget):
         matches = [
             i for i in range(len(self.menu.items))
             if self._selectable(i)
-            and self.menu.items[i].label.lstrip()[:1].lower() == letter
+            and self.menu.items[i].mnemonic_letter() == letter
         ]
         if not matches:
             return
@@ -573,7 +573,7 @@ class MenuBar(Widget):
             # Pad with real base units, not surrounding spaces (which collapse to
             # a thin gap under a proportional font); the span the title occupies
             # is the padding plus the measured label.
-            w = ctx.measure_text(item.label)
+            w = ctx.measure_text(item.mnemonic_label())
             span = _TITLE_PAD + w + _TITLE_PAD
             # The title reads as selected exactly while its pulldown is open —
             # never from focus, which the bar does not take (xefm#304).
@@ -582,7 +582,7 @@ class MenuBar(Widget):
                 ctx.fill_rect(x, 0, span, hu, Style(bg=theme.selection_bg))
             bg = theme.selection_bg if open_here else theme.popup_bg
             fg = _label_fg(ctx, theme, bg, item.is_enabled())
-            ctx.draw_text(x + _TITLE_PAD, ty, item.label, Style(fg=fg, bg=bg), ink=False)
+            ctx.draw_text(x + _TITLE_PAD, ty, item.mnemonic_label(), Style(fg=fg, bg=bg), ink=False)
             self._entry_x.append((x, x + span, item))
             x += span
 
@@ -631,12 +631,13 @@ class MenuBar(Widget):
         return True
 
     def mnemonic_index(self, letter: str) -> int | None:
-        """The enabled bar entry whose title starts with ``letter``
-        (case-insensitive), or None. The auto-mnemonic is the title's first
-        letter — File is Alt+F without any markup in the label."""
+        """The enabled bar entry whose mnemonic is ``letter``
+        (case-insensitive), or None. The mnemonic is the title's first letter
+        unless the item names one — File is Alt+F without any markup in the
+        label, and ファイル is Alt+F with ``mnemonic="F"``."""
         letter = letter.lower()
         for i, item in enumerate(self._entries()):
-            if item.label.lstrip()[:1].lower() == letter and item.is_enabled():
+            if item.mnemonic_letter() == letter and item.is_enabled():
                 return i
         return None
 

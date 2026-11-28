@@ -13,6 +13,11 @@ The model carries everything a menu needs and nothing about how it looks:
   ``checked`` that are either a bool or a **predicate** (``Callable[[], bool]``)
   evaluated each time the menu opens, so items enable/disable on custom
   conditions without the app rebuilding the tree.
+- ``mnemonic`` — the letter that picks the item from the keyboard (Alt+F for
+  File). By default it is the label's first letter; an app whose labels are
+  not in Latin script (a Japanese UI) names it, and the backends that show
+  mnemonics write it after the label the way Windows does in such languages:
+  ``ファイル(F)``, ``コピー(C)…``. macOS shows none.
 - ``MenuSeparator`` (and the shared ``SEPARATOR`` instance) — a divider line
   between groups of items.
 - ``Menu`` — an ordered list of items and separators, with an optional title
@@ -54,6 +59,31 @@ class MenuItem:
     submenu: "Menu | None" = None
     #: Display-only accelerator hint (e.g. "Cmd+C"); the menu does not bind it.
     shortcut: str | None = None
+    #: The letter that picks this item from the keyboard. ``None`` means the
+    #: label's first letter, which is what an English label wants.
+    mnemonic: str | None = None
+
+    def mnemonic_letter(self) -> str:
+        """The lowercase letter that picks this item: ``mnemonic`` when given,
+        else the label's first character ("" for an empty label)."""
+        if self.mnemonic:
+            return self.mnemonic[:1].lower()
+        return self.label.lstrip()[:1].lower()
+
+    def mnemonic_label(self) -> str:
+        """The label as a menu that shows mnemonics draws it: unchanged when the
+        mnemonic is the label's own first letter, else with ``(M)`` after it,
+        ahead of a trailing ellipsis - ``コピー(C)…`` - as Windows writes a
+        mnemonic its label does not contain."""
+        if not self.mnemonic:
+            return self.label
+        letter = self.mnemonic[:1]
+        if self.label.lstrip()[:1].lower() == letter.lower():
+            return self.label
+        for tail in ("…", "..."):
+            if self.label.endswith(tail):
+                return f"{self.label[:-len(tail)]}({letter.upper()}){tail}"
+        return f"{self.label}({letter.upper()})"
 
     def is_enabled(self) -> bool:
         return self.enabled() if callable(self.enabled) else bool(self.enabled)

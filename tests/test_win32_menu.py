@@ -103,3 +103,13 @@ def test_disabled_item_stays_disabled_under_an_active_gate(user32):
 
     responder.revalidate(_HMENU)
     assert _greyed(user32, tag)
+
+
+def test_win32_label_marks_the_mnemonic():
+    assert wm._win32_label(MenuItem("File")) == "File"
+    assert wm._win32_label(MenuItem("Q&A")) == "Q&&A"
+    assert wm._win32_label(MenuItem("File", mnemonic="F")) == "&File"
+    assert wm._win32_label(MenuItem("\u30d5\u30a1\u30a4\u30eb", mnemonic="f")) \
+        == "\u30d5\u30a1\u30a4\u30eb(&F)"
+    assert wm._win32_label(MenuItem("\u30b3\u30d4\u30fc\u2026", mnemonic="c")) \
+        == "\u30b3\u30d4\u30fc(&C)\u2026"

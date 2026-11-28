@@ -382,6 +382,47 @@ def test_menu_bar_alt_letter_opens_matching_menu(backend):
     assert panel._layers[-1].widget.menu.items[0].label == "Copy"
 
 
+def test_mnemonic_defaults_to_the_first_letter_and_shows_only_when_foreign():
+    assert MenuItem("File").mnemonic_letter() == "f"
+    assert MenuItem("File").mnemonic_label() == "File"
+    # A label that holds its mnemonic as the first letter is drawn as is.
+    assert MenuItem("Copy", mnemonic="C").mnemonic_label() == "Copy"
+    # One that does not gets "(M)" after it, ahead of an ellipsis.
+    ja = MenuItem("\u30d5\u30a1\u30a4\u30eb", mnemonic="f")
+    assert ja.mnemonic_letter() == "f"
+    assert ja.mnemonic_label() == "\u30d5\u30a1\u30a4\u30eb(F)"
+    assert MenuItem("\u30b3\u30d4\u30fc\u2026", mnemonic="c").mnemonic_label() \
+        == "\u30b3\u30d4\u30fc(C)\u2026"
+    assert MenuItem("\u30b3\u30d4\u30fc...", mnemonic="c").mnemonic_label() \
+        == "\u30b3\u30d4\u30fc(C)..."
+
+
+def test_named_mnemonic_opens_and_picks_a_non_latin_label(backend):
+    fired = []
+    bar_menu = Menu(
+        MenuItem("\u30d5\u30a1\u30a4\u30eb", mnemonic="F", submenu=Menu(
+            MenuItem("\u65b0\u898f", mnemonic="N", on_select=lambda: fired.append("new")))),
+        MenuItem("\u7de8\u96c6", mnemonic="E", submenu=Menu(
+            MenuItem("\u30b3\u30d4\u30fc", mnemonic="C",
+                     on_select=lambda: fired.append("copy")))),
+    )
+    panel = Panel(backend)
+    bar = MenuBar(bar_menu)
+    panel.add(bar, x=0, y=0, w=40, h=1)
+    panel.render()
+    assert "(F)" in backend.snapshot()[0]
+    assert bar.open_menu_mnemonic("e") is True
+    panel.render()
+    panel.dispatch_event(_key("c"))
+    assert fired == ["copy"]
+
+
+def test_popup_geometry_measures_the_shown_mnemonic():
+    menu = Menu(MenuItem("\u30b3\u30d4\u30fc", mnemonic="c"))
+    w, _, _ = popup_geometry(menu, lambda s: float(len(s)), vector=False)
+    assert w >= len("\u30b3\u30d4\u30fc(C)")
+
+
 def test_alt_letter_switches_the_open_pulldown(backend):
     # Alt+letter with a pulldown already open jumps to that bar entry, and an
     # unmatched letter leaves the open menu alone.
