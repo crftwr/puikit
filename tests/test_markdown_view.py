@@ -77,6 +77,19 @@ def test_parse_inline_nested_emphasis():
     assert "and italic" in bold_italic
 
 
+def test_an_underscore_inside_a_word_is_not_emphasis():
+    # CommonMark: an intraword "_" neither opens nor closes, so a file name
+    # does not turn the rest of the paragraph italic.
+    runs = _parse_inline("read xefm/agent_skills.py first\n_A, B_")
+    assert [(t, set(r)) for t, r, _h in runs] == [
+        ("read xefm/agent_skills.py first\n", set()), ("A, B", {"italic"})]
+    assert all("italic" not in r for _t, r, _h in _parse_inline("snake_case_name here"))
+    # An opener needs a non-space after it, a closer a non-space before it.
+    assert all("italic" not in r for _t, r, _h in _parse_inline("a * b * c"))
+    assert [t for t, r, _h in _parse_inline("an _italic_ word") if "italic" in r] == ["italic"]
+    assert [t for t, r, _h in _parse_inline("foo*bar*baz") if "italic" in r] == ["bar"]
+
+
 def test_parse_inline_link_keeps_text_and_href():
     runs = _parse_inline("see [the docs](http://x) now")
     link = [(text, href) for text, roles, href in runs if "link" in roles]

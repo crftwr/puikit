@@ -512,6 +512,27 @@ def _resolve_reflink(text: str, i: int, refs: dict[str, str]) -> tuple[str, str,
     return label_text, url, end
 
 
+def _emphasis_close(text: str, i: int, k: int, marker: str) -> int:
+    """Where the emphasis opened by the delimiter run ``text[i:k]`` closes
+    (the index of the closing ``marker``), or -1 when it does not open: the
+    CommonMark flanking rules, enough of them for prose. An opener is
+    followed by a non-space and a closer preceded by one, so ``a * b`` stays
+    literal; an ``_`` inside a word neither opens nor closes, so
+    ``agent_skills.py`` and ``snake_case_name`` read as written. (``*`` may
+    still emphasize inside a word, as CommonMark allows.)"""
+    n = len(text)
+    under = marker[0] == "_"
+    if k >= n or text[k].isspace() or (under and i > 0 and text[i - 1].isalnum()):
+        return -1
+    j = text.find(marker, k + 1)
+    while j != -1:
+        end = j + len(marker)
+        if not text[j - 1].isspace() and not (under and end < n and text[end].isalnum()):
+            return j
+        j = text.find(marker, j + 1)
+    return -1
+
+
 def _scan_inline(
     text: str, roles: frozenset, href: str | None = None, refs: dict[str, str] | None = None
 ) -> list[InlineRun]:
@@ -600,8 +621,8 @@ def _scan_inline(
             marker = c * run
             # 1 delimiter = italic, 2 = bold, 3 = both.
             added = {1: {"italic"}, 2: {"bold"}, 3: {"bold", "italic"}}[run]
-            close = text.find(marker, k)
-            if close != -1 and close > k:
+            close = _emphasis_close(text, i, k, marker)
+            if close != -1:
                 flush()
                 out.extend(_scan_inline(text[k:close], roles | added, href, refs))
                 i = close + len(marker)
