@@ -1193,9 +1193,12 @@ class DrawContext:
         # frame, which resolves without auto-ink), not be lifted to a text floor.
         n = max(1, int(round(length)))
         if vertical:
+            # The along-axis start rounds as draw_text rounds a row, per row, so
+            # a bar beside text that starts mid-cell lands on the text's rows
+            # (int() put it a row above whenever y's fraction was >= .5).
             col = int(x)
             for row in range(n):
-                self.draw_text(col, int(y) + row, "│", style, ink=False)
+                self.draw_text(col, round(y + row), "│", style, ink=False)
         else:
             self.draw_text(x, int(y), "─" * n, style, ink=False)
 
