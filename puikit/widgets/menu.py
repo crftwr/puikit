@@ -456,13 +456,38 @@ class MenuPopup(Widget):
         if event.type is EventType.MOUSE_CLICK:
             row = int(event.y / self._row_h) if event.y is not None else -1
             inside_x = event.x is not None and 0 <= event.x < self._width
-            if inside_x and 0 <= row < len(self.menu.items) and self._selectable(row):
+            inside = inside_x and 0 <= row < len(self.menu.items)
+            if inside and self._selectable(row):
                 self.cursor = row
                 self._activate(row)
-            else:
+            elif inside:
+                pass  # a disabled item or a separator: nothing to do, stay open
+            elif not self._click_to_ancestor(event):
                 self._dismiss()  # click outside cancels the whole menu
             return True
         return True  # modal: swallow everything else
+
+    def _click_to_ancestor(self, event: Event) -> bool:
+        """A click outside this submenu that lands on a popup it hangs from:
+        that popup takes it, its submenus below closed first. A submenu is the
+        top layer, so a click on its parent's row - the one whose hover opened
+        it - reached it and closed the whole chain as a click outside (xefm#1019,
+        the terminal's widget menus). Whether an ancestor took it."""
+        if event.x is None or event.y is None:
+            return False
+        sx, sy = self._abs[0] + event.x, self._abs[1] + event.y
+        popup = self.parent
+        while popup is not None:
+            px, py, pw, ph = popup._abs
+            if px <= sx < px + pw and py <= sy < py + ph:
+                row = int((sy - py) / popup._row_h)
+                if row == popup._child_row and popup._child is not None:
+                    return True  # its row: the submenu it opened stays
+                popup._close_children()
+                popup.handle_event(event.translated(self._abs[0] - px, self._abs[1] - py))
+                return True
+            popup = popup.parent
+        return False
 
 
 class MenuBar(Widget):

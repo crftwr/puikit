@@ -632,3 +632,37 @@ def test_a_disabled_item_reads_dimmer_than_an_enabled_one_on_a_light_popup():
     on = abs(apca_contrast(fg_of("Cut"), light.popup_bg))
     off = abs(apca_contrast(fg_of("Paste"), light.popup_bg))
     assert off < on * 0.8
+
+
+def test_a_click_on_the_row_that_opened_a_submenu_keeps_the_menu(backend):
+    # The submenu a hover opened is the top layer: a click on its parent row
+    # reached it and closed the whole chain as a click outside (xefm#1019).
+    panel = Panel(backend)
+    fired = []
+    panel.popup_menu(_ctx_menu(fired), 2, 2)
+    panel.render()
+    root = panel._layers[-1].widget
+    root._open_submenu(3)  # "More", as the hover delay would
+    panel.render()
+    child = panel._layers[-1].widget
+    assert child is not root
+    rx, ry, _rw, _rh = root._abs
+    # A click on "More" in the root, delivered to the submenu on top.
+    panel.dispatch_event(_click(rx + 1, ry + 3 * root._row_h + 0.1))
+    assert root in [s.widget for s in panel._layers]
+    assert root._child is not None  # the submenu it opened stays
+    # A click on "Cut" in the root: the submenu closes, Cut fires.
+    panel.dispatch_event(_click(rx + 1, ry + 0.1))
+    assert fired == ["cut"]
+
+
+def test_a_click_on_a_disabled_item_is_ignored(backend):
+    panel = Panel(backend)
+    fired = []
+    panel.popup_menu(_ctx_menu(fired), 2, 2)
+    panel.render()
+    root = panel._layers[-1].widget
+    rx, ry, _w, _h = root._abs
+    panel.dispatch_event(_click(rx + 1, ry + 2 * root._row_h + 0.1))  # "Paste", off
+    panel.dispatch_event(_click(rx + 1, ry + 1 * root._row_h + 0.1))  # the separator
+    assert root in [s.widget for s in panel._layers] and fired == []
