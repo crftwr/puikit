@@ -1455,8 +1455,22 @@ class DrawContext:
         auto-ink never reaches it; given ``on``, it is inked the way the field's
         text is (floor-only, against the fill as seen), so a light theme text
         colour does not vanish into a light field the text itself was darkened
-        for."""
+        for. It is a mark, not a surface: over a scene (translucent surfaces) it
+        keeps :data:`MARK_OPACITY` - at the surface opacity a one-pixel line
+        all but vanished (xefm#1019)."""
         if not visible:
+            return
+        if not self._caps.supports("vector_shapes"):
+            # The terminal's own cursor is the caret: tell the backend the
+            # colour that shows on this field, where it can set the cursor's
+            # (OSC 12) - the terminal's own cursor colour vanished on a field
+            # of its lightness (xefm#1019).
+            set_color = getattr(self._backend, "set_caret_color", None)
+            if set_color is not None:
+                color = theme.text
+                if on is not None and not is_transparent(on):
+                    color = self._ink_for(color, on, LC_BODY)
+                set_color(color)
             return
         if self._caps.supports("vector_shapes"):
             bw = self.base_size[0]
@@ -1464,7 +1478,7 @@ class DrawContext:
             color = theme.text
             if on is not None and not is_transparent(on):
                 color = self._ink_for(color, on, LC_BODY)
-            self.fill_rect(x, y, w, height, Style(bg=color))
+            self.fill_mark(x, y, w, height, color)
 
     def _mark_box(
         self, x: float, y: float, row_h: float = 1.0

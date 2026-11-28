@@ -2208,3 +2208,17 @@ def test_a_tab_in_code_is_drawn_as_its_columns_on_tui():
     assert "\t" not in line and line.index("one") - line.index("1") == 4
     from puikit.widgets.markdown_view import _code_texts
     assert _code_texts(parse_markdown("```\n1\tone\n```")) == ["1\tone"]  # Copy keeps it
+
+
+def test_a_field_box_has_half_block_bands_on_tui():
+    # Half a cell above and below the text, as a text field gets on a vector
+    # backend: a row each, half in the panel (xefm#1019).
+    backend, _p, view = _shown("top\n\n::: box field\nhello\n:::\n\nafter", width=30)
+    rows = backend.snapshot()
+    y = next(i for i, r in enumerate(rows) if "hello" in r)
+    assert "▄" in rows[y - 1] and "▀" in rows[y + 1]
+    x = rows[y - 1].index("▄")
+    field = DEFAULT_THEME.control_bg
+    assert backend.style_at(x, y - 1).fg == field
+    assert backend.style_at(x, y + 1).fg == field
+    assert backend.style_at(rows[y].index("hello"), y).bg == field

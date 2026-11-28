@@ -1773,6 +1773,11 @@ class MarkdownView(Widget):
                     rows.append(_Row(0.0, [], (CONTROL_HEIGHT - 1.0) / 2))
                 else:
                     rows.append(_Row(0.0, [], _BOX_PAD_Y * job.pitch))
+            elif sem.prefix == "field":
+                # A field's band on a grid: a row drawn half in the panel
+                # with a half-block glyph (_draw_box), so the text gets half
+                # a cell above and below as a text field does.
+                rows.append(_Row(0.0, [], job.pitch))
             return
         if sem.block == "blank":
             rows.append(_Row(0.0, [], job.pitch, quote=qd))
@@ -2362,8 +2367,23 @@ class MarkdownView(Widget):
             j1 += 1
         top = self._row_tops[j0] - self.offset
         bottom = self._row_tops[j1 + 1] - self.offset
+        width = max(0.0, self._wrap_width - left - right)
+        if _field_box(rows[index].box) and not ctx.vector_shapes and j1 > j0:
+            # A field on a grid: its first and last rows are its bands, half
+            # in the panel - the lower half of the top row, the upper half of
+            # the bottom one - and the rows between filled.
+            page = self.style.bg if self.style is not None else None
+            cells = int(round(width))
+            ctx.draw_text(left, top, "▄" * cells, Style(fg=bg, bg=page), ink=False)
+            ctx.draw_text(left, bottom - rows[j1].height, "▀" * cells,
+                          Style(fg=bg, bg=page), ink=False)
+            inner_top = top + rows[j0].height
+            inner_bottom = bottom - rows[j1].height
+            if inner_bottom > inner_top:
+                ctx.fill_rect(left, inner_top, width, inner_bottom - inner_top, Style(bg=bg))
+            return
         style = Style(bg=bg, fg=theme.control_border if ctx.vector_shapes else None)
-        ctx.round_rect(left, top, max(0.0, self._wrap_width - left - right), bottom - top,
+        ctx.round_rect(left, top, width, bottom - top,
                        style, radius=_FIELD_RADIUS if _field_box(rows[index].box) else 8.0,
                        hints={"fill": True})
 

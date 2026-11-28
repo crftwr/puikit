@@ -344,6 +344,11 @@ class VTBackend(Backend):
         self._tick_callbacks: list[Callable[[], None]] = []
         self._clipboard = ""
         self._input_pos: tuple[int, int] | None = None
+        #: The caret colour the focused field asked for (set_caret_color), and
+        #: the one last sent to the terminal (OSC 12), None while it is the
+        #: terminal's own.
+        self._caret_color: tuple | None = None
+        self._caret_color_sent: tuple | None = None
         self._frames = 0
         # Inline-image placements as draw_image recorded them, keyed by draw
         # order, with the grid watcher that says what was later drawn over each.
@@ -426,6 +431,7 @@ class VTBackend(Backend):
         self._quit_requested = False
 
     def close(self) -> None:
+        self._caret_color_reset()
         self._console.close()
         self._grid = None
         # The decoded-image cache is the module's, not this backend's, and
@@ -468,6 +474,7 @@ class VTBackend(Backend):
             with self._watchdog_paused():
                 yield
             return
+        self._caret_color_reset()
         self._console.suspend()
         try:
             with self._watchdog_paused():
@@ -1174,6 +1181,29 @@ class VTBackend(Backend):
         """
         self._input_pos = (int(x), int(y))
 
+    def set_caret_color(self, color) -> None:
+        """The colour the terminal's cursor - the caret - should be on the
+        focused field: sent as OSC 12 with the next frame that shows the
+        cursor, when it changed, and taken back (OSC 112) when the terminal
+        is handed over or closed. A terminal that does not know OSC 12 ignores
+        it."""
+        self._caret_color = tuple(color)[:3] if color is not None else None
+
+    def _caret_color_out(self) -> str:
+        """The OSC 12 for a caret colour not yet sent, else nothing."""
+        color = self._caret_color
+        if color is None or color == self._caret_color_sent:
+            return ""
+        self._caret_color_sent = color
+        r, g, b = color
+        return f"\x1b]12;#{r:02x}{g:02x}{b:02x}\x07"
+
+    def _caret_color_reset(self) -> None:
+        """Give the terminal its own cursor colour back (OSC 112)."""
+        if self._caret_color_sent is not None:
+            self._console.write("\x1b]112\x07")
+            self._caret_color_sent = None
+
     def present(self) -> None:
         assert self._grid is not None
         # Cut each placement down to what was not drawn over first of all: every
@@ -1201,7 +1231,7 @@ class VTBackend(Backend):
             self._image_wait_deadline = None
         if self._input_pos is not None:
             cx, cy = self._input_pos
-            out += f"\x1b[{cy + 1};{cx + 1}H\x1b[?25h"
+            out += self._caret_color_out() + f"\x1b[{cy + 1};{cx + 1}H\x1b[?25h"
         else:
             out += "\x1b[?25l"
         if self._placements or self._prev_images:
