@@ -2,6 +2,7 @@
 
 import os
 import struct
+from dataclasses import replace
 
 import pytest
 
@@ -1099,6 +1100,78 @@ def test_table_band_fill_stays_inside_the_border_columns_on_tui():
     bar_col = row.index("│")
     assert backend.style_at(bar_col, hy).bg is None                 # rule: surface
     assert backend.style_at(row.index("H"), hy).bg == _HEADER_BG     # cell: filled
+
+
+def test_table_below_an_image_stays_on_the_grid_on_tui(tmp_path):
+    # A screenshot above the table: its aspect height is fractional (7.5 rows
+    # here), and every row after it started mid-cell. The column bars then
+    # truncated to the row above -- drawn over the ┌ ┬ ┼ junctions and missing
+    # from each cell's last line -- and two wrapped lines rounded onto one row.
+    (tmp_path / "shot.png").write_bytes(_png_bytes(300, 120))
+    caps = CapabilityProfile({**PROFILE_TUI, "images": True})
+    backend = MemoryBackend(width=24, height=30, capabilities=caps)
+    panel = Panel(backend)
+    doc = "![s](shot.png)\n\n| A | B |\n|-|-|\n| one two three four | 2 |\n"
+    view = MarkdownView(doc, base_dir=str(tmp_path))
+    panel.add(view, x=0, y=0, w=24, h=30)
+    panel.render()
+    assert all(t == int(t) for t in view._row_tops)
+    rows = ["".join(r) for r in backend.snapshot()]
+    top = next(i for i, r in enumerate(rows) if "┌" in r)
+    assert "┬" in rows[top] and "├" in rows[top + 2] and "┼" in rows[top + 2]
+    assert "one two three" in rows[top + 3] and "four" in rows[top + 4]
+    for line in (top + 1, top + 3, top + 4):
+        assert rows[line].startswith("│") and rows[line].count("│") == 2, rows[line]
+    assert "└" in rows[top + 5]
+
+
+def test_table_rules_match_the_column_bar_color_on_tui():
+    # The junctions and ── runs were auto-inked to a text floor while the bars
+    # were not, so the rules read brighter than the bars they join.
+    from puikit import Item, VSplit
+    from puikit.color import LC_BODY, legible_ink
+    from puikit.theme import THEME_TUI
+
+    muted = (70, 74, 86)  # a theme whose rule color sits below the body floor
+    theme = replace(THEME_TUI, muted_text=muted)
+    assert legible_ink(muted, theme.surfaces["content"], LC_BODY) != muted
+    backend = MemoryBackend(width=20, height=10, capabilities=PROFILE_TUI)
+    panel = Panel(backend, theme=theme)
+    panel.auto_ink = True  # as a host app (XeFM) runs it
+    view = MarkdownView("| H | K |\n|-|-|\n| a | b |\n")
+    panel.set_layout(VSplit(Item(view, hints={"surface": "content"})))
+    panel.render()
+    snap = backend.snapshot()
+    my = next(i for i, r in enumerate(snap) if "┼" in r)
+    by = next(i for i, r in enumerate(snap) if "a" in r)
+    bar = backend.style_at(snap[by].index("│"), by).fg
+    assert backend.style_at(snap[my].index("┼"), my).fg == bar
+    assert backend.style_at(snap[my].index("─"), my).fg == bar == muted
+
+
+def test_table_cell_wraps_japanese_at_the_column_edge():
+    # East Asian text has no spaces: it used to move to the next line as one
+    # "word" after a Latin one, leaving the first line nearly empty.
+    view = MarkdownView("| 内容 |\n|-|\n| Microsoft の署名付きで通常のアプリとして |\n")
+    backend = MemoryBackend(width=24, height=10, capabilities=PROFILE_TUI)
+    panel = Panel(backend)
+    panel.add(view, x=0, y=0, w=24, h=10)
+    panel.render()
+    body = [r for r in view._rows if r.table and not r.table.hline and not r.table.header][0]
+    lines = ["".join(t for t, _s, _h in line) for line in body.table.cells[0][3]]
+    assert lines[0].startswith("Microsoft の")
+    assert "".join(lines).replace(" ", "") == "Microsoftの署名付きで通常のアプリとして"
+
+
+def test_japanese_wrap_keeps_kinsoku():
+    from puikit.widgets.markdown_view import _wrap_spans
+    measure = lambda t, _s: sum(2 if ord(c) > 0x2E80 else 1 for c in t)
+    st = Style()
+    rows = _wrap_spans([("あいうえ。かきく（けこ）", st, None)], 8, measure, word=True)
+    texts = ["".join(t for t, _s, _h in r) for r in rows]
+    assert all(not t.startswith(("。", "）")) for t in texts), texts
+    assert all(not t.endswith("（") for t in texts), texts
+    assert "".join(texts) == "あいうえ。かきく（けこ）"
 
 
 def test_table_right_alignment(backend):

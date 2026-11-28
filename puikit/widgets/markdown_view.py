@@ -77,9 +77,11 @@ from __future__ import annotations
 
 import bisect
 import copy
+import math
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field, replace
 from html import escape as _html_escape
 from typing import Callable
@@ -1132,6 +1134,43 @@ def _search_bg(surface: Color | None, current: bool, translucent: bool = False) 
     return _mix(surface or (30, 30, 38), _SEARCH_HUE, tint)
 
 
+# Line breaking for East Asian text, which has no spaces between words: a
+# break may fall between any two glyphs when either is wide (an ideograph, kana,
+# fullwidth punctuation), so a Japanese sentence wraps at the column edge
+# instead of moving to the next line as one huge "word". Kinsoku (the minimal
+# set): closing brackets and sentence punctuation never start a line, opening
+# brackets never end one.
+_NO_LINE_START = frozenset(
+    "、。，．・：；？！ー～ァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖ"
+    "）」』】〕〉》｝］〙〗〟’”,.:;?!)]}%"
+)
+_NO_LINE_END = frozenset("（「『【〔〈《｛［〘〖〝‘“([{")
+
+
+def _cjk_glyph(g: str) -> bool:
+    return bool(g) and ord(g[0]) >= 0x1100 and unicodedata.east_asian_width(g[0]) in ("W", "F")
+
+
+def _wrap_tokens(cells: list[Span]):
+    """Split a cell list into ``(is_space, cells)`` tokens for the word wrap: a
+    whitespace run, or a run of glyphs that must stay on one line. Latin words
+    run to the next space; a wide (CJK) glyph is a token boundary on either
+    side unless kinsoku forbids the break."""
+    i, n = 0, len(cells)
+    while i < n:
+        is_space = cells[i][0].isspace()
+        j = i + 1
+        while j < n and cells[j][0].isspace() == is_space:
+            if not is_space:
+                a, b = cells[j - 1][0], cells[j][0]
+                if ((_cjk_glyph(a) or _cjk_glyph(b))
+                        and b not in _NO_LINE_START and a not in _NO_LINE_END):
+                    break
+            j += 1
+        yield is_space, cells[i:j]
+        i = j
+
+
 def _wrap_cells(cells: list[Span], width: float, measure, *, word: bool) -> list[list[Span]]:
     """Wrap a flat cell list to ``width`` base units. ``measure(text, style)``
     reports a fragment's width in base units (a column count on the grid, native
@@ -1159,14 +1198,7 @@ def _wrap_cells(cells: list[Span], width: float, measure, *, word: bool) -> list
             rows.append(cur)
         return [_merge_cells(r) for r in rows]
 
-    i, n = 0, len(cells)
-    while i < n:
-        is_space = cells[i][0].isspace()
-        j = i
-        while j < n and cells[j][0].isspace() == is_space:
-            j += 1
-        token = cells[i:j]
-        i = j
+    for is_space, token in _wrap_tokens(cells):
         tok_w = _measure_cells(token, measure)
         if cur_w + tok_w <= width:
             cur.extend(token)
@@ -1207,6 +1239,17 @@ def _natural_width(px_w: float, lc: LayoutContext) -> float:
     if lc.snap and pbh > 0:
         pbw = pbw * _LOGICAL_CELL_H / pbh
     return px_w / max(1e-6, pbw)
+
+
+def _snap_rows(h: float, lc: LayoutContext | None) -> float:
+    """``h`` rounded up to whole rows on a character grid, as is. An image's
+    aspect height is fractional; on a grid every row after it would then start
+    mid-cell, and text (rounded to the nearest row) and the table's column bars
+    and border rows would no longer agree on which row is which -- a table
+    below a screenshot drew its bars one row up, over its own junctions."""
+    if lc is not None and lc.snap and h > 0:
+        return float(math.ceil(h - 1e-6))
+    return h
 
 
 class _LayoutJob:
@@ -1833,7 +1876,7 @@ class MarkdownView(Widget):
                 pbw, pbh = lc.pixel_base
                 w = min(max(1.0, width - qind), _natural_width(size[0], lc))
                 h = aspect_extent(w, True, size[0], size[1], pbw, pbh)
-                rows.append(_Row(qind, [], h, image=(src, alt, w, h), quote=qd))
+                rows.append(_Row(qind, [], _snap_rows(h, lc), image=(src, alt, w, h), quote=qd))
             elif src:
                 # A real path we cannot size (unreadable / unknown format):
                 # reserve one line and let the backend draw the alt glyph
@@ -2010,6 +2053,11 @@ class MarkdownView(Widget):
         if total > avail and total > 0:
             scale = max(0.0, avail) / total
             content_w = [max(3.0, w * scale) for w in content_w]
+        if lc is not None and lc.snap:
+            # Whole cells on a grid, so every column bar, band fill and cell
+            # text lands on one agreed column instead of each rounding a
+            # fractional edge its own way.
+            content_w = [float(math.floor(w + 1e-6)) for w in content_w]
 
         # Border-column left coords (ncol + 1) and per-column text origins.
         edges: list[float] = []
@@ -2056,7 +2104,7 @@ class MarkdownView(Widget):
                 lines = _wrap_spans(to_spans(c, base_style), w, measure, word=True)
                 n_lines = max(n_lines, len(lines))
                 cells.append((text_x, w, align, lines))
-            height = max(n_lines * self._line_pitch, img_h) + 2 * cell_pad_v
+            height = max(n_lines * self._line_pitch, _snap_rows(img_h, lc)) + 2 * cell_pad_v
             return _Row(
                 qind, [], height, quote=qd,
                 table=_TableRow(cells, edges, pad_v=cell_pad_v, bg=band_bg, header=header,
@@ -2414,12 +2462,15 @@ class MarkdownView(Widget):
             row = int(cy)
             cols = [int(e + _TABLE_BORDER / 2.0) for e in tr.edges]
             for j, col in enumerate(cols):
+                # ink=False, as draw_hairline draws the column bars: auto-ink
+                # lifted these to a text floor, so the rules read brighter
+                # (and bolder) than the bars they join.
                 glyph = _box_glyph(up, down, j > 0, j < len(cols) - 1)
-                ctx.draw_text(col, row, glyph, stroke)
+                ctx.draw_text(col, row, glyph, stroke, ink=False)
                 if j < len(cols) - 1:
                     gap = cols[j + 1] - col - 1
                     if gap > 0:
-                        ctx.draw_text(col + 1, row, "─" * gap, stroke)
+                        ctx.draw_text(col + 1, row, "─" * gap, stroke, ink=False)
             return
         # The row band (header fill or zebra stripe) is painted per cell up to the
         # column lines but never over them, so the lines keep the surface color and
