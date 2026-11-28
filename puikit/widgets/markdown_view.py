@@ -1241,6 +1241,55 @@ def _natural_width(px_w: float, lc: LayoutContext) -> float:
     return px_w / max(1e-6, pbw)
 
 
+def _content_widths(spans: list[Span], measure) -> tuple[float, float]:
+    """A table cell's (min-content, max-content) width, as a browser measures
+    one: the widest piece the word wrap cannot break (a word; a single CJK
+    glyph), and the widest line with no wrapping at all (a hard ``\\n`` break
+    still splits it)."""
+    cells: list[Span] = [
+        (g, st, href) for text, st, href in spans for g in glyph_runs(text)
+    ]
+    lo = 0.0
+    for is_space, token in _wrap_tokens(cells):
+        if not is_space:
+            lo = max(lo, _measure_cells(token, measure))
+    hi, seg = 0.0, []
+    for c in cells + [("\n", None, None)]:
+        if c[0] == "\n":
+            hi = max(hi, _measure_cells(seg, measure))
+            seg = []
+        else:
+            seg.append(c)
+    return lo, hi
+
+
+#: The narrowest a column is squeezed to when not even its words fit.
+_MIN_COLUMN = 3.0
+
+
+def _column_widths(min_w: list[float], max_w: list[float], avail: float) -> list[float]:
+    """Share ``avail`` among table columns as a browser's automatic table layout
+    does. Every column fits unwrapped -> its max-content width. Otherwise each
+    column first gets its min-content width (no word is broken) and the rest is
+    shared in proportion to how much more each would take unwrapped, so a short
+    key column keeps its words whole and the long prose beside it does the
+    wrapping. Only when not even the words fit are the min-content widths
+    scaled down together (and words break)."""
+    max_w = [max(lo, hi) for lo, hi in zip(min_w, max_w)]
+    if sum(max_w) <= avail:
+        return list(max_w)
+    total_min = sum(min_w)
+    if total_min <= avail:
+        flex = [hi - lo for lo, hi in zip(min_w, max_w)]
+        total_flex = sum(flex)
+        extra = avail - total_min
+        if total_flex <= 0:
+            return list(min_w)
+        return [lo + extra * f / total_flex for lo, f in zip(min_w, flex)]
+    scale = max(0.0, avail) / total_min if total_min > 0 else 0.0
+    return [max(_MIN_COLUMN, lo * scale) for lo in min_w]
+
+
 def _snap_rows(h: float, lc: LayoutContext | None) -> float:
     """``h`` rounded up to whole rows on a character grid, as is. An image's
     aspect height is fractional; on a grid every row after it would then start
@@ -2009,9 +2058,6 @@ class MarkdownView(Widget):
         def to_spans(runs: list[InlineRun], b: Style) -> list[Span]:
             return [(t, _run_style(r, b, theme, self.code_font), h) for t, r, h in runs]
 
-        def cell_w(spans: list[Span]) -> float:
-            return sum(measure(t, st) for t, st, _ in spans if t)
-
         # An image cell resolves its source and natural pixel size once, here;
         # ``sized`` maps the cell to (path, (iw, ih)). A cell whose image can't
         # be sized yet (downloading / failed / unreadable) falls back to its alt
@@ -2031,28 +2077,26 @@ class MarkdownView(Widget):
         header_cells = [norm(c) for c in tbl.header]
         body_cells = [[norm(c) for c in r] for r in tbl.rows]
 
-        def natural_w(c: "list[InlineRun] | _CellImage", b: Style) -> float:
+        def content_ws(c: "list[InlineRun] | _CellImage", b: Style) -> tuple[float, float]:
+            """A cell's (min-content, max-content) width: its longest unbreakable
+            piece, and its widest line unwrapped."""
             if isinstance(c, _CellImage):
                 src_size = sized[id(c)]
-                # The image's own width in base units — the scale-to-fit pass
-                # below then shares the row like any wide text column.
-                # (physical pixels per base unit: a cell, on a grid).
-                return _natural_width(src_size[1][0], lc)
-            return cell_w(to_spans(c, b))
+                # The image's own width in base units (physical pixels per base
+                # unit: a cell, on a grid). It shrinks to whatever its column
+                # gets, so it asks for no minimum.
+                return 0.0, _natural_width(src_size[1][0], lc)
+            return _content_widths(to_spans(c, b), measure)
 
-        content_w = [
-            max(
-                [natural_w(header_cells[j], hdr)]
-                + [natural_w(r[j], base) for r in body_cells if j < len(r)]
-            )
-            for j in range(ncol)
-        ]
+        min_w = [0.0] * ncol
+        max_w = [0.0] * ncol
+        for cells_row, b in [(header_cells, hdr)] + [(r, base) for r in body_cells]:
+            for j in range(min(ncol, len(cells_row))):
+                lo, hi = content_ws(cells_row[j], b)
+                min_w[j] = max(min_w[j], lo)
+                max_w[j] = max(max_w[j], hi)
         fixed = ncol * 2 * _TABLE_PAD + (ncol + 1) * _TABLE_BORDER
-        avail = width - fixed
-        total = sum(content_w)
-        if total > avail and total > 0:
-            scale = max(0.0, avail) / total
-            content_w = [max(3.0, w * scale) for w in content_w]
+        content_w = _column_widths(min_w, max_w, width - fixed)
         if lc is not None and lc.snap:
             # Whole cells on a grid, so every column bar, band fill and cell
             # text lands on one agreed column instead of each rounding a

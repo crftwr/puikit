@@ -1121,7 +1121,7 @@ def test_table_below_an_image_stays_on_the_grid_on_tui(tmp_path):
     assert "┬" in rows[top] and "├" in rows[top + 2] and "┼" in rows[top + 2]
     assert "one two three" in rows[top + 3] and "four" in rows[top + 4]
     for line in (top + 1, top + 3, top + 4):
-        assert rows[line].startswith("│") and rows[line].count("│") == 2, rows[line]
+        assert rows[line].startswith("│") and rows[line].count("│") == 3, rows[line]
     assert "└" in rows[top + 5]
 
 
@@ -1172,6 +1172,36 @@ def test_japanese_wrap_keeps_kinsoku():
     assert all(not t.startswith(("。", "）")) for t in texts), texts
     assert all(not t.endswith("（") for t in texts), texts
     assert "".join(texts) == "あいうえ。かきく（けこ）"
+
+
+def test_table_columns_keep_short_words_whole():
+    # The AI_AGENT_SESSIONS shape: a column of short keys beside long prose.
+    # Scaling every column by the same factor squeezed the key column to a few
+    # cells ("pro|mpt|_ar|gs") because of its neighbour's length; each column
+    # now keeps its longest word and the prose does the wrapping.
+    prose = " ".join(["word"] * 60)
+    doc = f"| Key | What it is |\n|-|-|\n| prompt_args | {prose} |\n| env | Extra |\n"
+    view = MarkdownView(doc)
+    backend = MemoryBackend(width=60, height=40, capabilities=PROFILE_TUI)
+    panel = Panel(backend)
+    panel.add(view, x=0, y=0, w=60, h=40)
+    panel.render()
+    body = next(r for r in view._rows if r.table and not r.table.hline and not r.table.header)
+    key_lines = body.table.cells[0][3]
+    assert ["".join(t for t, _s, _h in ln) for ln in key_lines] == ["prompt_args"]
+    assert body.table.edges[-1] <= 60
+
+
+def test_column_widths_follow_automatic_table_layout():
+    from puikit.widgets.markdown_view import _column_widths
+    # Everything fits unwrapped: max-content.
+    assert _column_widths([3, 4], [5, 10], 20) == [5, 10]
+    # Words fit: min-content first, the rest by how much more each wants.
+    assert _column_widths([11, 4], [11, 400], 50) == [11, 39]
+    assert _column_widths([2, 2], [6, 10], 10) == [4, 6]
+    # Not even the words fit: min-content scaled down together, floored.
+    assert _column_widths([10, 30], [10, 30], 20) == [5, 15]
+    assert _column_widths([1, 40], [1, 40], 20)[0] == 3.0
 
 
 def test_table_right_alignment(backend):
