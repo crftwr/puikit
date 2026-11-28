@@ -220,6 +220,48 @@ def test_caret_request_moves_the_hardware_cursor(backend):
     assert "\x1b[?25h" in out  # and the cursor is shown
 
 
+def test_the_caret_takes_the_colour_the_field_asks_for(backend):
+    # The terminal's own cursor colour vanished on a field of its lightness
+    # (xefm#1019): the field's caret colour goes out as OSC 12 when it
+    # changes, and the terminal gets its own back when it is handed over.
+    be, con = backend
+    be.clear()
+    be.request_text_input(2, 0)
+    be.set_caret_color((10, 20, 30))
+    con.written.clear()
+    be.present()
+    assert "\x1b]12;#0a141e\x07" in "".join(con.written)
+    con.written.clear()
+    be.clear()
+    be.request_text_input(3, 0)
+    be.present()  # the same colour: not sent again
+    assert "\x1b]12;" not in "".join(con.written)
+    con.written.clear()
+    with be.suspended():
+        pass
+    assert "\x1b]112\x07" in "".join(con.written)
+
+
+def test_the_panel_hands_a_grid_caret_its_colour():
+    from puikit import Panel
+    from puikit.theme import DEFAULT_THEME
+    asked = []
+    con = FakeConsole()
+    be = VTBackend(console=con)
+    be.open()
+    be.set_caret_color = asked.append
+    try:
+        from puikit.widgets import TextEdit
+        panel = Panel(be)
+        field = TextEdit("abc")
+        panel.add(field, x=0, y=0, w=20, h=1)
+        panel.set_focused(field)
+        panel.render()
+    finally:
+        be.close()
+    assert asked and all(len(c) >= 3 for c in asked)
+
+
 def test_cursor_hidden_when_no_field_asks_for_it(backend):
     be, con = backend
     be.clear()

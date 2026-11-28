@@ -1698,3 +1698,65 @@ def test_plain_typing_in_text_input_still_goes_through_the_input_context(monkeyp
     view, got, interpreted = _key_view(monkeypatch)
     view.keyDown_(_key("a", "a", 0, 0))
     assert got == [] and len(interpreted) == 1
+
+
+class _KeyWindow:
+    """A stand-in for the view's window: key, with ``responder`` first."""
+
+    def __init__(self, responder, key=True):
+        self.responder, self.key = responder, key
+
+    def isKeyWindow(self):
+        return self.key
+
+    def firstResponder(self):
+        return self.responder
+
+
+def test_ctrl_tab_is_taken_as_a_key_equivalent(monkeypatch):
+    # An active app's Ctrl-Tab never reaches keyDown: AppKit offers it to the
+    # views as a key equivalent and, declined, spends it on the key-view loop
+    # (xefm#1019: a browser's tab switch did nothing). The view takes it there.
+    from AppKit import NSEventModifierFlagControl, NSEventModifierFlagShift
+    view, got, _interpreted = _key_view(monkeypatch)
+    monkeypatch.setattr(view, "window", lambda: _KeyWindow(view), raising=False)
+    assert view.performKeyEquivalent_(_key("\t", "\t", NSEventModifierFlagControl, 48))
+    assert view.performKeyEquivalent_(
+        _key("\x19", "\x19", NSEventModifierFlagControl | NSEventModifierFlagShift, 48))
+    assert [(e.key, e.modifiers) for e in got] == [
+        ("tab", frozenset({"ctrl"})), ("tab", frozenset({"ctrl", "shift"}))]
+
+
+def test_other_key_equivalents_are_still_declined(monkeypatch):
+    # The menu bar and keyDown keep everything else: a Command chord, a plain
+    # Tab, and Ctrl-Tab in a window that is not the key one.
+    from AppKit import NSEventModifierFlagCommand, NSEventModifierFlagControl
+    view, got, _interpreted = _key_view(monkeypatch)
+    monkeypatch.setattr(view, "window", lambda: _KeyWindow(view), raising=False)
+    assert not view.performKeyEquivalent_(_key("c", "c", NSEventModifierFlagCommand, 8))
+    assert not view.performKeyEquivalent_(_key("\t", "\t", 0, 48))
+    assert not view.performKeyEquivalent_(
+        _key("\t", "\t", NSEventModifierFlagControl | NSEventModifierFlagCommand, 48))
+    monkeypatch.setattr(view, "window", lambda: _KeyWindow(view, key=False), raising=False)
+    assert not view.performKeyEquivalent_(_key("\t", "\t", NSEventModifierFlagControl, 48))
+    assert got == []
+
+
+def test_items_macos_adds_to_a_menu_are_taken_out():
+    # macOS adds AutoFill, Start Dictation and Emoji & Symbols to a menu
+    # titled Edit, Enter Full Screen to one titled View: not the app's items.
+    from AppKit import NSMenuItem
+
+    from puikit.backends import _macos_menu
+    from puikit.menu import Menu, MenuItem, SEPARATOR
+    main, _responder = _macos_menu.build_menu_bar(
+        Menu(MenuItem("Edit", submenu=Menu(MenuItem("Copy"), SEPARATOR, MenuItem("Paste")))),
+        "App")
+    edit = main.itemAtIndex_(1).submenu()
+    assert edit.delegate() is edit
+    edit.addItem_(NSMenuItem.separatorItem())
+    edit.addItem_(NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "Start Dictation…", "startDictation:", ""))
+    edit.menuNeedsUpdate_(edit)
+    titles = [edit.itemAtIndex_(i).title() for i in range(edit.numberOfItems())]
+    assert titles == ["Copy", "", "Paste"]

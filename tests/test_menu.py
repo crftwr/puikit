@@ -566,3 +566,103 @@ def test_set_menu_before_the_first_draw_installs_only_the_new_one():
     panel.add(bar, x=0, y=0, w=40, h=1)
     panel.render()
     assert backend.menu_bar_calls == [second]
+
+
+def test_a_layer_that_owns_the_menu_bar_keeps_it_active(backend):
+    """The OS menu bar greys out under a modal layer (xefm#388), but not under
+    a layer that registered it as its own - another screen of the app that
+    shows the same bar (xefm#1019) - and a dialog over that layer greys it
+    again."""
+    panel = Panel(backend)
+    bar = Menu(MenuItem("File", submenu=Menu(MenuItem("New"))))
+    panel.set_menu_bar(bar)
+    assert panel._menu_bar_active()
+    screen = Label("screen")
+    panel.push_layer(screen, z=10, hints={"x": 0, "y": 0, "w": 40, "h": 16})
+    assert not panel._menu_bar_active()  # a modal: the base's bar is not its
+    panel.set_menu_bar(bar, owner=screen)
+    assert panel._menu_bar_active()
+    dialog = Label("dialog")
+    panel.push_layer(dialog, z=70, hints={"x": 0, "y": 0, "w": 20, "h": 5})
+    assert not panel._menu_bar_active()
+    panel.remove_layer(dialog)
+    assert panel._menu_bar_active()
+    panel.set_menu_bar(None, owner=screen)  # taken back
+    assert not panel._menu_bar_active()
+
+
+def test_the_bar_shown_follows_the_layer_that_owns_one():
+    """A layer's own bar is shown while it is the topmost owning one, the
+    base's once it goes; a native backend gets each change once."""
+    backend = _NativeBackend(width=40, height=16)
+    installed = backend.menu_bar_calls
+    panel = Panel(backend)
+    base = Menu(MenuItem("File", submenu=Menu(MenuItem("New"))))
+    own = Menu(MenuItem("Viewer", submenu=Menu(MenuItem("Close"))))
+    panel.set_menu_bar(base)
+    viewer = Label("viewer")
+    panel.push_layer(viewer, z=10, hints={"x": 0, "y": 0, "w": 40, "h": 16})
+    panel.set_menu_bar(own, owner=viewer)
+    panel.render()
+    assert installed == [base, own]
+    panel.remove_layer(viewer)
+    panel.render()
+    panel.render()
+    assert installed == [base, own, base]
+
+
+def test_a_disabled_item_reads_dimmer_than_an_enabled_one_on_a_light_popup():
+    # Auto-ink raised the muted colour to body contrast: on a light popup a
+    # disabled item came out as dark as an enabled one (xefm#1019).
+    from dataclasses import replace
+    from puikit.color import apca_lc as apca_contrast
+    from puikit.theme import DEFAULT_THEME
+    light = replace(DEFAULT_THEME, popup_bg=(240, 240, 236), text=(220, 230, 235),
+                    muted_text=(130, 160, 170))
+    backend = MemoryBackend(width=40, height=16, capabilities=PROFILE_TUI)
+    panel = Panel(backend, theme=light)
+    panel.popup_menu(Menu(MenuItem("Cut"), MenuItem("Paste", enabled=False),
+                          MenuItem("Copy")), 2, 2)
+    panel.dispatch_event(_key("down"))  # the cursor off "Cut"'s row... to "Copy"
+    panel.render()
+    rows = backend.snapshot()
+    def fg_of(word):
+        y = next(i for i, r in enumerate(rows) if word in r)
+        return backend.style_at(rows[y].index(word), y).fg
+    on = abs(apca_contrast(fg_of("Cut"), light.popup_bg))
+    off = abs(apca_contrast(fg_of("Paste"), light.popup_bg))
+    assert off < on * 0.8
+
+
+def test_a_click_on_the_row_that_opened_a_submenu_keeps_the_menu(backend):
+    # The submenu a hover opened is the top layer: a click on its parent row
+    # reached it and closed the whole chain as a click outside (xefm#1019).
+    panel = Panel(backend)
+    fired = []
+    panel.popup_menu(_ctx_menu(fired), 2, 2)
+    panel.render()
+    root = panel._layers[-1].widget
+    root._open_submenu(3)  # "More", as the hover delay would
+    panel.render()
+    child = panel._layers[-1].widget
+    assert child is not root
+    rx, ry, _rw, _rh = root._abs
+    # A click on "More" in the root, delivered to the submenu on top.
+    panel.dispatch_event(_click(rx + 1, ry + 3 * root._row_h + 0.1))
+    assert root in [s.widget for s in panel._layers]
+    assert root._child is not None  # the submenu it opened stays
+    # A click on "Cut" in the root: the submenu closes, Cut fires.
+    panel.dispatch_event(_click(rx + 1, ry + 0.1))
+    assert fired == ["cut"]
+
+
+def test_a_click_on_a_disabled_item_is_ignored(backend):
+    panel = Panel(backend)
+    fired = []
+    panel.popup_menu(_ctx_menu(fired), 2, 2)
+    panel.render()
+    root = panel._layers[-1].widget
+    rx, ry, _w, _h = root._abs
+    panel.dispatch_event(_click(rx + 1, ry + 2 * root._row_h + 0.1))  # "Paste", off
+    panel.dispatch_event(_click(rx + 1, ry + 1 * root._row_h + 0.1))  # the separator
+    assert root in [s.widget for s in panel._layers] and fired == []

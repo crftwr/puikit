@@ -27,6 +27,18 @@ from ..panel import DrawContext
 from ..theme import DEFAULT_THEME
 from .base import CONTROL_HEIGHT, Widget
 
+
+def _label_fg(ctx: DrawContext, theme, bg, enabled: bool):
+    """A menu label's colour on ``bg``: the text colour made legible there,
+    or for a disabled item that colour halfway to ``bg``. Drawn with auto-ink
+    off - auto-ink raises any colour to body contrast, so a disabled label in
+    the muted colour came out as dark as an enabled one on a light popup
+    (xefm#1019)."""
+    fg = ctx.ink(theme.text, on=bg)
+    if enabled:
+        return fg
+    return tuple(round(a + (b - a) * 0.5) for a, b in zip(tuple(fg)[:3], tuple(bg)[:3]))
+
 # Popup row height in base units: one cell on a grid, a little taller (centered
 # text + padding) on vector backends — matching the other controls.
 MENU_ROW_H = CONTROL_HEIGHT
@@ -189,19 +201,26 @@ class MenuPopup(Widget):
                 row_bg = theme.popup_bg
             if row_bg != theme.popup_bg:
                 ctx.fill_rect(0, top, wu, row_h, Style(bg=row_bg))
-            fg = theme.text if enabled else theme.muted_text
+            fg = _label_fg(ctx, theme, row_bg, enabled)
             # Check marker in the reserved left column.
             if entry.is_checked():
-                ctx.draw_text(_PAD, top + text_dy, _CHECK_MARK, Style(fg=fg, bg=row_bg))
+                ctx.draw_text(_PAD, top + text_dy, _CHECK_MARK, Style(fg=fg, bg=row_bg),
+                              ink=False)
             label_x = _MARKER_W
             avail = max(0, int(wu) - label_x - _PAD)
-            ctx.draw_text(label_x, top + text_dy, entry.label[:avail], Style(fg=fg, bg=row_bg))
+            ctx.draw_text(label_x, top + text_dy, entry.label[:avail], Style(fg=fg, bg=row_bg),
+                          ink=False)
             # Right-aligned shortcut hint, or the submenu arrow.
             if entry.submenu is not None:
-                ctx.draw_text(wu - _PAD - 1, top + text_dy, _SUBMENU_ARROW, Style(fg=fg, bg=row_bg))
+                ctx.draw_text(wu - _PAD - 1, top + text_dy, _SUBMENU_ARROW,
+                              Style(fg=fg, bg=row_bg), ink=False)
             elif entry.shortcut:
                 sx = wu - _PAD - ctx.measure_text(entry.shortcut)
-                ctx.draw_text(sx, top + text_dy, entry.shortcut, Style(fg=theme.muted_text, bg=row_bg))
+                hint = (Style(fg=theme.muted_text, bg=row_bg) if enabled
+                        else Style(fg=fg, bg=row_bg))
+                # An enabled item's hint is muted and auto-inked as before; a
+                # disabled one's takes the label's dimmed colour as it is.
+                ctx.draw_text(sx, top + text_dy, entry.shortcut, hint, ink=enabled)
 
         if ctx.vector_shapes:
             ctx.round_rect(0, 0, wu, hu, Style(fg=theme.popup_border), radius=5.0)
@@ -437,13 +456,38 @@ class MenuPopup(Widget):
         if event.type is EventType.MOUSE_CLICK:
             row = int(event.y / self._row_h) if event.y is not None else -1
             inside_x = event.x is not None and 0 <= event.x < self._width
-            if inside_x and 0 <= row < len(self.menu.items) and self._selectable(row):
+            inside = inside_x and 0 <= row < len(self.menu.items)
+            if inside and self._selectable(row):
                 self.cursor = row
                 self._activate(row)
-            else:
+            elif inside:
+                pass  # a disabled item or a separator: nothing to do, stay open
+            elif not self._click_to_ancestor(event):
                 self._dismiss()  # click outside cancels the whole menu
             return True
         return True  # modal: swallow everything else
+
+    def _click_to_ancestor(self, event: Event) -> bool:
+        """A click outside this submenu that lands on a popup it hangs from:
+        that popup takes it, its submenus below closed first. A submenu is the
+        top layer, so a click on its parent's row - the one whose hover opened
+        it - reached it and closed the whole chain as a click outside (xefm#1019,
+        the terminal's widget menus). Whether an ancestor took it."""
+        if event.x is None or event.y is None:
+            return False
+        sx, sy = self._abs[0] + event.x, self._abs[1] + event.y
+        popup = self.parent
+        while popup is not None:
+            px, py, pw, ph = popup._abs
+            if px <= sx < px + pw and py <= sy < py + ph:
+                row = int((sy - py) / popup._row_h)
+                if row == popup._child_row and popup._child is not None:
+                    return True  # its row: the submenu it opened stays
+                popup._close_children()
+                popup.handle_event(event.translated(self._abs[0] - px, self._abs[1] - py))
+                return True
+            popup = popup.parent
+        return False
 
 
 class MenuBar(Widget):
@@ -536,9 +580,9 @@ class MenuBar(Widget):
             open_here = self._open and i == self._index
             if open_here:
                 ctx.fill_rect(x, 0, span, hu, Style(bg=theme.selection_bg))
-            fg = theme.text if item.is_enabled() else theme.muted_text
             bg = theme.selection_bg if open_here else theme.popup_bg
-            ctx.draw_text(x + _TITLE_PAD, ty, item.label, Style(fg=fg, bg=bg))
+            fg = _label_fg(ctx, theme, bg, item.is_enabled())
+            ctx.draw_text(x + _TITLE_PAD, ty, item.label, Style(fg=fg, bg=bg), ink=False)
             self._entry_x.append((x, x + span, item))
             x += span
 

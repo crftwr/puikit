@@ -310,3 +310,34 @@ def test_a_mark_keeps_its_opacity_floor_over_a_scene_only():
     panel.push_layer(_Mark("dialog"), hints={"surface": "status", "x": 0, "y": 2, "w": 12, "h": 1})
     panel.render()
     assert calls["seen"] == [MARK_OPACITY, None]
+
+
+def test_the_caret_keeps_the_mark_opacity_over_a_scene():
+    # A one-pixel caret drawn at the surface opacity all but vanished over a
+    # wallpaper or an animated background (xefm#1019).
+    from puikit.panel import MARK_OPACITY
+    seen = []
+
+    class _Field(Widget):
+        def draw(self, ctx):
+            ctx.draw_caret(1, 0, height=1.0, theme=ctx.theme, on=(240, 240, 240))
+
+    class _VectorScene(_SceneBackend):
+        @property
+        def capabilities(self):
+            return self._capabilities  # vector_shapes kept: a GUI's caret
+
+    backend = _VectorScene(width=12, height=3, capabilities=PROFILE_GUI_DESKTOP)
+    backend.set_surface_opacity(0.3)
+    real = backend.fill_rect
+
+    def record(x, y, w, h, style=None, *, opacity=None):
+        seen.append(opacity)
+        return real(x, y, w, h, style)
+
+    backend.fill_rect = record
+    panel = Panel(backend, theme=_shell_theme())
+    panel.set_layout(VSplit(Item(_Field(), hints={"surface": "content"})))
+    seen.clear()
+    panel.render()
+    assert MARK_OPACITY in seen
