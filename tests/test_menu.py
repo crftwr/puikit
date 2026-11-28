@@ -609,3 +609,26 @@ def test_the_bar_shown_follows_the_layer_that_owns_one():
     panel.render()
     panel.render()
     assert installed == [base, own, base]
+
+
+def test_a_disabled_item_reads_dimmer_than_an_enabled_one_on_a_light_popup():
+    # Auto-ink raised the muted colour to body contrast: on a light popup a
+    # disabled item came out as dark as an enabled one (xefm#1019).
+    from dataclasses import replace
+    from puikit.color import apca_lc as apca_contrast
+    from puikit.theme import DEFAULT_THEME
+    light = replace(DEFAULT_THEME, popup_bg=(240, 240, 236), text=(220, 230, 235),
+                    muted_text=(130, 160, 170))
+    backend = MemoryBackend(width=40, height=16, capabilities=PROFILE_TUI)
+    panel = Panel(backend, theme=light)
+    panel.popup_menu(Menu(MenuItem("Cut"), MenuItem("Paste", enabled=False),
+                          MenuItem("Copy")), 2, 2)
+    panel.dispatch_event(_key("down"))  # the cursor off "Cut"'s row... to "Copy"
+    panel.render()
+    rows = backend.snapshot()
+    def fg_of(word):
+        y = next(i for i, r in enumerate(rows) if word in r)
+        return backend.style_at(rows[y].index(word), y).fg
+    on = abs(apca_contrast(fg_of("Cut"), light.popup_bg))
+    off = abs(apca_contrast(fg_of("Paste"), light.popup_bg))
+    assert off < on * 0.8

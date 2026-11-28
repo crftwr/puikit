@@ -107,6 +107,18 @@ def test_overwriting_a_lead_blanks_its_trail():
     assert g.cell_at(3, 0) is not _TRAIL
 
 
+def test_the_half_left_keeps_the_glyphs_colours_not_the_writers():
+    # A popup's edge over a wide glyph's right half, or a shadow over its left
+    # half, spread one cell past itself in its own colour (xefm#1019).
+    page, popup = (10, 10, 10), (240, 240, 240)
+    g = VTGrid(10, 1)
+    g.draw_text(0, 0, "日本", bg=page)
+    g.draw_text(1, 0, "x", bg=popup)       # an edge on 日's trail
+    assert g.cell_at(0, 0)[2] == page
+    g.draw_text(2, 0, " ", bg=popup)       # a shadow on 本's lead
+    assert g.cell_at(3, 0)[0] == " " and g.cell_at(3, 0)[2] == page
+
+
 def test_wide_glyph_replacing_a_wide_glyph_leaves_no_orphan():
     g = VTGrid(10, 1)
     g.draw_text(0, 0, "日本")
@@ -323,13 +335,14 @@ def test_a_plain_cell_after_a_colored_underline_resets():
     assert "59" not in tail.replace("58:2::231:76:76", "")
 
 
-def test_a_wide_glyph_broken_apart_keeps_the_rule_color():
-    # The blank left behind by overwriting half a wide glyph inherits the pen it
-    # was overwritten with, the rule color included.
+def test_a_wide_glyph_broken_apart_keeps_its_own_pen():
+    # The blank left behind by overwriting half a wide glyph keeps the glyph's
+    # own pen, rule colour included: it lies outside the run drawn over it, so
+    # the run's underline must not reach into it (xefm#1019).
     g = VTGrid(10, 1)
-    g.draw_text(0, 0, "日")
+    g.draw_text(0, 0, "日", fg=(4, 5, 6))
     g.draw_text(1, 0, "x", fg=(1, 2, 3), attr=_UL, ul=(9, 9, 9))
-    assert g.cell_at(0, 0) == (" ", (1, 2, 3), None, _UL, (9, 9, 9))
+    assert g.cell_at(0, 0) == (" ", (4, 5, 6), None, 0, None)
 
 
 # --- overlay watching -------------------------------------------------------

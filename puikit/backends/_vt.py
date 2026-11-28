@@ -47,6 +47,14 @@ def blank_cell(fg=None, bg=None, attr: int = 0, ul=None) -> Cell:
     return (" ", fg, bg, attr, ul)
 
 
+def _blank_like(cell, fg=None, bg=None, attr: int = 0, ul=None) -> Cell:
+    """A blank in ``cell``'s colours - the half of a wide glyph left when the
+    other half is drawn over - or in the given ones when it has none."""
+    if isinstance(cell, tuple):
+        return (" ", cell[1], cell[2], cell[3], cell[4] if len(cell) > 4 else None)
+    return blank_cell(fg, bg, attr, ul)
+
+
 class VTGrid:
     """A screen-sized cell buffer that can emit the VT needed to turn the last
     frame it rendered into the current one.
@@ -140,20 +148,22 @@ class VTGrid:
 
         Writing over half of a wide glyph would leave the other half stranded —
         a lead with nothing to advance across, or a trail with no glyph that owns
-        it. Both become a blank in the requested style. This is the whole of the
-        orphan handling; the curses backend needs a side table (``_wide_lead``)
-        for the same job because its buffer cannot say which cells belong
-        together.
+        it. The half left becomes a blank in the glyph's own colours, not the
+        writer's: it is outside what is being drawn, so a popup's edge or a
+        shadow over half of a wide glyph spread one cell past itself in its own
+        colour (xefm#1019). This is the whole of the orphan handling; the curses
+        backend needs a side table (``_wide_lead``) for the same job because its
+        buffer cannot say which cells belong together.
         """
         if not 0 <= x < self._w:
             return
         if row[x] is _TRAIL:
             # x is the trail half; its lead sits immediately left.
             if x - 1 >= 0:
-                row[x - 1] = blank_cell(fg, bg, attr, ul)
+                row[x - 1] = _blank_like(row[x - 1], fg, bg, attr, ul)
         elif x + 1 < self._w and row[x + 1] is _TRAIL:
             # x is a lead half; the trail to its right loses its owner.
-            row[x + 1] = blank_cell(fg, bg, attr, ul)
+            row[x + 1] = _blank_like(row[x], fg, bg, attr, ul)
 
     def draw_text(self, x: float, y: float, text: str, fg=None, bg=None, attr: int = 0, ul=None) -> None:
         """Place ``text`` with its left edge at column ``x`` on row ``y``.
