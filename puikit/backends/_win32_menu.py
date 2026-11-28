@@ -95,6 +95,23 @@ class MenuResponder:
             )
 
 
+def _win32_label(entry: MenuItem) -> str:
+    """``entry``'s label in Win32 menu markup: a literal ``&`` doubled, and the
+    item's ``mnemonic``, when it names one, marked with ``&`` - on the label's
+    first letter, or as ``(&M)`` after a label that does not contain it
+    (``ファイル(&F)``), as Windows writes it in such languages. An item without
+    one stays unmarked, as before."""
+    if not entry.mnemonic:
+        return entry.label.replace("&", "&&")
+    shown = entry.mnemonic_label()
+    if shown == entry.label:
+        lead = len(entry.label) - len(entry.label.lstrip())
+        text = entry.label.replace("&", "&&")
+        return text[:lead] + "&" + text[lead:]
+    letter = entry.mnemonic[:1].upper()
+    return shown.replace("&", "&&").replace(f"({letter})", f"(&{letter})", 1)
+
+
 def _build_menu(menu: Menu, responder: MenuResponder,
                 is_active: Callable[[], bool] | None = None) -> int:
     hmenu = w.user32.CreatePopupMenu()
@@ -105,7 +122,8 @@ def _build_menu(menu: Menu, responder: MenuResponder,
             continue
         if not isinstance(entry, MenuItem):
             continue
-        label = f"{entry.label}\t{entry.shortcut}" if entry.shortcut else entry.label
+        text = _win32_label(entry)
+        label = f"{text}\t{entry.shortcut}" if entry.shortcut else text
         if entry.submenu is not None:
             submenu_hmenu = _build_menu(entry.submenu, responder, is_active)
             w.user32.AppendMenuW(hmenu, w.MF_POPUP, submenu_hmenu, label)
@@ -127,7 +145,7 @@ def build_menu_bar(menu: Menu, responder: MenuResponder,
             continue
         submenu = entry.submenu if entry.submenu is not None else Menu(title=entry.label)
         submenu_hmenu = _build_menu(submenu, responder, is_active)
-        w.user32.AppendMenuW(hmenu, w.MF_POPUP, submenu_hmenu, entry.label)
+        w.user32.AppendMenuW(hmenu, w.MF_POPUP, submenu_hmenu, _win32_label(entry))
     return hmenu
 
 
