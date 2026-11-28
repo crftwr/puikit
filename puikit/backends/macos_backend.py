@@ -57,6 +57,7 @@ from AppKit import (
     NSEventModifierFlagOption,
     NSEventModifierFlagShift,
     NSEventTypeApplicationDefined,
+    NSEventTypeKeyDown,
     NSPasteboard,
     NSPasteboardTypeFileURL,
     NSPasteboardTypeHTML,
@@ -1004,6 +1005,29 @@ class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
         # composes (setMarkedText:), commits text (insertText:), or issues an
         # editing command (doCommandBySelector:) — never a raw key here.
         self.interpretKeyEvents_([ns_event])
+
+    def performKeyEquivalent_(self, ns_event):
+        # Ctrl-Tab and Ctrl-Shift-Tab never reach keyDown: in an active app
+        # AppKit offers them to the views as a key equivalent and, declined,
+        # spends them on the window's key-view loop. They are the app's keys
+        # (a browser's tab switch), so they are taken here and dispatched as
+        # keyDown would have. Everything else is declined, as before: the
+        # menu bar and keyDown see it.
+        if ns_event.type() != NSEventTypeKeyDown:
+            return False
+        flags = ns_event.modifierFlags()
+        chars = ns_event.charactersIgnoringModifiers() or ""
+        if (chars not in ("\t", "\x19") or not flags & NSEventModifierFlagControl
+                or flags & NSEventModifierFlagCommand):
+            return False
+        window = self.window()
+        if window is None or not window.isKeyWindow() or window.firstResponder() is not self:
+            return False
+        event = translate_key(chars, flags)
+        if event is None:
+            return False
+        self._pk_dispatch(event)
+        return True
 
     def inputContext(self):
         # Expose the input context ONLY while a text widget holds focus; return

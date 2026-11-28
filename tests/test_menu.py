@@ -566,3 +566,46 @@ def test_set_menu_before_the_first_draw_installs_only_the_new_one():
     panel.add(bar, x=0, y=0, w=40, h=1)
     panel.render()
     assert backend.menu_bar_calls == [second]
+
+
+def test_a_layer_that_owns_the_menu_bar_keeps_it_active(backend):
+    """The OS menu bar greys out under a modal layer (xefm#388), but not under
+    a layer that registered it as its own - another screen of the app that
+    shows the same bar (xefm#1019) - and a dialog over that layer greys it
+    again."""
+    panel = Panel(backend)
+    bar = Menu(MenuItem("File", submenu=Menu(MenuItem("New"))))
+    panel.set_menu_bar(bar)
+    assert panel._menu_bar_active()
+    screen = Label("screen")
+    panel.push_layer(screen, z=10, hints={"x": 0, "y": 0, "w": 40, "h": 16})
+    assert not panel._menu_bar_active()  # a modal: the base's bar is not its
+    panel.set_menu_bar(bar, owner=screen)
+    assert panel._menu_bar_active()
+    dialog = Label("dialog")
+    panel.push_layer(dialog, z=70, hints={"x": 0, "y": 0, "w": 20, "h": 5})
+    assert not panel._menu_bar_active()
+    panel.remove_layer(dialog)
+    assert panel._menu_bar_active()
+    panel.set_menu_bar(None, owner=screen)  # taken back
+    assert not panel._menu_bar_active()
+
+
+def test_the_bar_shown_follows_the_layer_that_owns_one():
+    """A layer's own bar is shown while it is the topmost owning one, the
+    base's once it goes; a native backend gets each change once."""
+    backend = _NativeBackend(width=40, height=16)
+    installed = backend.menu_bar_calls
+    panel = Panel(backend)
+    base = Menu(MenuItem("File", submenu=Menu(MenuItem("New"))))
+    own = Menu(MenuItem("Viewer", submenu=Menu(MenuItem("Close"))))
+    panel.set_menu_bar(base)
+    viewer = Label("viewer")
+    panel.push_layer(viewer, z=10, hints={"x": 0, "y": 0, "w": 40, "h": 16})
+    panel.set_menu_bar(own, owner=viewer)
+    panel.render()
+    assert installed == [base, own]
+    panel.remove_layer(viewer)
+    panel.render()
+    panel.render()
+    assert installed == [base, own, base]

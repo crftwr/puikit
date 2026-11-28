@@ -1897,8 +1897,13 @@ class Panel:
         # as a one-frame stand-in on non-compositing backends (see
         # _EffectAnimation and _apply_group_effect).
         self._effect_anims: dict[Any, _EffectAnimation] = {}
-        # The app menu bar model (puikit.menu.Menu), if one was installed.
+        # The app menu bar model (puikit.menu.Menu), if one was installed: the
+        # base surface's.
         self._menu_bar: Any | None = None
+        # The bars layers own (set_menu_bar's ``owner``): (widget, menu) by
+        # id(widget), and the bar handed to a native backend last.
+        self._layer_menu_bars: dict[int, tuple[Any, Any]] = {}
+        self._native_menu_bar: Any | None = None
         # Last known pointer position in screen base units, fed by every mouse
         # event. DrawContext.hovered reads it to resolve hover styling.
         self._pointer: tuple[float, float] | None = None
@@ -2510,6 +2515,7 @@ class Panel:
 
     def _render_frame(self) -> None:
         self._sync_text_input()
+        self._sync_menu_bar()
         self._text_frame_reset()
         if self._layout is not None:
             self._apply_layout()
@@ -3494,7 +3500,7 @@ class Panel:
 
     # --- menus ----------------------------------------------------------------
 
-    def set_menu_bar(self, menu: Any | None) -> None:
+    def set_menu_bar(self, menu: Any | None, owner: Any = None) -> None:
         """Install an app menu bar from a puikit.menu.Menu (its items each
         carry a submenu). On ``native_menus`` backends this becomes the real
         OS menu bar at the top of the screen; on others it is a no-op here —
@@ -3502,11 +3508,49 @@ class Panel:
         MenuBar widget calls this itself once it knows the backend, so the app
         never branches on the capability.
 
+        Without ``owner`` it is the base surface's bar. With ``owner`` - a
+        layer's widget - it is that layer's: the bar shown while the layer is
+        the topmost one owning a bar, and active while it is the top
+        interactive layer (:meth:`_menu_bar_active`). A layer that is another
+        screen of the app rather than a modal over it registers the bar it
+        shows (the base's own menu, or one of its own); ``menu=None`` takes a
+        layer's bar back, and a layer that goes takes its bar with it.
+
         The bar is handed over with :meth:`_menu_bar_active`, so an OS bar
         follows the layer stack instead of standing outside it."""
-        self._menu_bar = menu
-        if self.backend.capabilities.supports("native_menus"):
-            self.backend.set_menu_bar(menu, is_active=self._menu_bar_active)
+        if owner is None:
+            self._menu_bar = menu
+        elif menu is None:
+            self._layer_menu_bars.pop(id(owner), None)
+        else:
+            self._layer_menu_bars[id(owner)] = (owner, menu)
+        self._sync_menu_bar(force=owner is None)
+
+    def _menu_bar_owner(self) -> tuple[Any, Any]:
+        """``(owner, menu)`` of the bar to show: the topmost shown layer that
+        owns one, else the base surface's (owner None). A bar whose layer has
+        gone is forgotten here."""
+        bars = self._layer_menu_bars
+        if bars:
+            for key, (widget, _menu) in list(bars.items()):
+                if self._find_layer(widget) is None:
+                    del bars[key]
+            for slot in reversed(self._layers):
+                found = bars.get(id(slot.widget))
+                if found is not None and found[0] is slot.widget:
+                    return found
+        return None, self._menu_bar
+
+    def _sync_menu_bar(self, force: bool = False) -> None:
+        """Hand a native backend the bar to show when that changed: a layer
+        owning one came, went, or was hidden (each render asks)."""
+        if not self.backend.capabilities.supports("native_menus"):
+            return
+        _owner, menu = self._menu_bar_owner()
+        if menu is self._native_menu_bar and not force:
+            return
+        self._native_menu_bar = menu
+        self.backend.set_menu_bar(menu, is_active=self._menu_bar_active)
 
     def _menu_bar_active(self) -> bool:
         """Whether the installed menu bar is the active surface's — asked by a
@@ -3521,12 +3565,16 @@ class Panel:
         and a click on the strip are swallowed by the open surface. This is
         what makes the two agree.
 
-        The menu handed to :meth:`set_menu_bar` is the base surface's, so it is
-        the active one exactly while no modal layer is up. The question is
-        whose bar is installed rather than whether a layer exists, which is
-        what leaves room for a layer that installs a bar of its own.
+        The question is whose bar is installed rather than whether a layer
+        exists: the base surface's bar is active while no layer is up, a
+        layer's (``set_menu_bar(menu, owner=...)``) while that layer is the top
+        interactive one. A dialog over either greys it.
         """
-        return self._top_interactive_slot() is None
+        slot = self._top_interactive_slot()
+        owner, _menu = self._menu_bar_owner()
+        if slot is None:
+            return owner is None
+        return owner is slot.widget
 
     def popup_menu(
         self, menu: Any, x: float, y: float, on_done: Any | None = None,

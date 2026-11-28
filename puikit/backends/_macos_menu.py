@@ -162,6 +162,47 @@ class _NonFiringMenu(NSMenu):
     def performKeyEquivalent_(self, event) -> bool:
         return False
 
+    # The menu is its own delegate (see _build_menu), to take out what macOS
+    # put in: it adds items of its own to a menu titled like one it knows -
+    # AutoFill, Start Dictation and Emoji & Symbols to an Edit menu, Enter Full
+    # Screen and the tab bar's to a View menu. They are not the app's: they
+    # do not follow its keymap, its modality gate or its menu model.
+
+    def menuNeedsUpdate_(self, menu) -> None:
+        _strip_foreign_items(menu)
+
+    def menuWillOpen_(self, menu) -> None:
+        _strip_foreign_items(menu)
+
+
+#: The identifier every item PuiKit builds carries, so the ones macOS added
+#: can be told apart (theirs carry their own, or none).
+_OWN_ITEM = "puikit.menu.item"
+
+
+def _strip_foreign_items(ns_menu) -> None:
+    """Remove from ``ns_menu`` every item PuiKit did not build - with the
+    separators macOS puts before its own, which are not PuiKit's either."""
+    for i in reversed(range(ns_menu.numberOfItems())):
+        item = ns_menu.itemAtIndex_(i)
+        if str(item.identifier() or "") != _OWN_ITEM:
+            ns_menu.removeItemAtIndex_(i)
+
+
+def suppress_system_items() -> None:
+    """Keep macOS from adding its own items to the app's menus where it can
+    be told not to: Start Dictation and Emoji & Symbols (registered defaults -
+    this process only, nothing written to the user's preferences) and the
+    window tab bar's items (no automatic window tabbing). What it adds anyway
+    (AutoFill, Enter Full Screen) each menu takes out as it opens."""
+    from AppKit import NSWindow
+    from Foundation import NSUserDefaults
+    NSUserDefaults.standardUserDefaults().registerDefaults_({
+        "NSDisabledDictationMenuItem": True,
+        "NSDisabledCharacterPaletteMenuItem": True,
+    })
+    NSWindow.setAllowsAutomaticWindowTabbing_(False)
+
 
 # Modifier token (as it appears in a puikit shortcut hint) -> NSEvent mask.
 _EQUIV_MOD = {
@@ -222,15 +263,19 @@ def _key_equivalent(shortcut: str) -> tuple[str, int] | None:
 def _build_menu(menu: Menu, responder: _MenuResponder) -> Any:
     ns_menu = _NonFiringMenu.alloc().initWithTitle_(menu.title or "")
     ns_menu.setAutoenablesItems_(True)  # consult validateMenuItem:
+    ns_menu.setDelegate_(ns_menu)  # strips the items macOS adds
     for entry in menu.items:
         if isinstance(entry, MenuSeparator):
-            ns_menu.addItem_(NSMenuItem.separatorItem())
+            separator = NSMenuItem.separatorItem()
+            separator.setIdentifier_(_OWN_ITEM)
+            ns_menu.addItem_(separator)
             continue
         if not isinstance(entry, MenuItem):
             continue
         ns_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             entry.label, None, ""
         )
+        ns_item.setIdentifier_(_OWN_ITEM)
         # Display-only accelerator: set the key-equivalent so macOS renders it
         # natively; _NonFiringMenu keeps it from actually firing.
         if entry.shortcut and entry.submenu is None:
@@ -321,6 +366,11 @@ def install_menu_bar(
     if menu is None:
         NSApp.setMainMenu_(NSMenu.alloc().init())
         return None
+    suppress_system_items()
     main, responder = build_menu_bar(menu, app_title, forward_key, is_active, quit)
     NSApp.setMainMenu_(main)
+    for i in range(main.numberOfItems()):  # what macOS put in on install
+        submenu = main.itemAtIndex_(i).submenu()
+        if isinstance(submenu, _NonFiringMenu):
+            _strip_foreign_items(submenu)
     return responder
