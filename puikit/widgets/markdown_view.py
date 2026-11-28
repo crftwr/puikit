@@ -171,6 +171,24 @@ _DOT_COLORS = {"success": (115, 201, 145), "error": (241, 76, 76),
 _CODE_PAD_Y = 0.3
 _BOX_PAD_X = 1.5
 _BOX_PAD_Y = 0.45
+# ``::: box field`` draws its panel as a text field looks - the field's fill,
+# border and corner, its text inset, and its band above and below a line on a
+# vector backend (TextArea's) - so a message written earlier reads like the
+# field it was typed in (a chat's transcript over its message field).
+_FIELD_PAD_X = 1.0
+_FIELD_RADIUS = 4.0
+
+
+def _field_box(box) -> bool:
+    """Whether ``box`` (a row's or line's ``(ordinal, left, right)``) is a
+    ``::: box field``: its ordinal is then ``(n, "field")``."""
+    return box is not None and isinstance(box[0], tuple)
+
+
+def _box_bg(box, theme):
+    """A box panel's fill: a field's on a ``::: box field``, else the
+    secondary button's."""
+    return theme.control_bg if _field_box(box) else theme.button_secondary_bg
 # Horizontal padding inside a table cell, and the width reserved for each
 # vertical border column, both in base units (a border is one grid column so the
 # ``│`` has a cell of its own and never lands on top of text).
@@ -657,11 +675,13 @@ def _contain(name: str | None, sems: list[_SemLine], boxes: list[int],
                     m.inset += left
                 return
     elif name == "box":
-        left = right = _BOX_PAD_X
-        ordinal = boxes[0]
+        field_look = arg == "field"
+        left = right = _FIELD_PAD_X if field_look else _BOX_PAD_X
+        ordinal = (boxes[0], "field") if field_look else boxes[0]
         boxes[0] += 1
-        sems.insert(0, _SemLine("pad", 0, "", [], wrap=False))
-        sems.append(_SemLine("pad", 0, "", [], wrap=False))
+        pad = "field" if field_look else ""
+        sems.insert(0, _SemLine("pad", 0, pad, [], wrap=False))
+        sems.append(_SemLine("pad", 0, pad, [], wrap=False))
     else:
         return
     for sem in sems:
@@ -1719,7 +1739,7 @@ class MarkdownView(Widget):
             job.rows[start].dot = sem.dot
         if not (sem.inset or sem.inset_r or sem.box):
             return
-        box_bg = theme.button_secondary_bg
+        box_bg = _box_bg(sem.box, theme)
         for row in job.rows[start:]:
             row.inset, row.fill_r, row.box = sem.inset, sem.inset_r, sem.box
             if sem.box is not None and row.spans:
@@ -1748,7 +1768,11 @@ class MarkdownView(Widget):
             # The band above / below a box's content: a fraction of a line on
             # a vector backend; a grid spends no rows on it.
             if lc.vector_shapes:
-                rows.append(_Row(0.0, [], _BOX_PAD_Y * job.pitch))
+                if sem.prefix == "field":
+                    from .base import CONTROL_HEIGHT
+                    rows.append(_Row(0.0, [], (CONTROL_HEIGHT - 1.0) / 2))
+                else:
+                    rows.append(_Row(0.0, [], _BOX_PAD_Y * job.pitch))
             return
         if sem.block == "blank":
             rows.append(_Row(0.0, [], job.pitch, quote=qd))
@@ -1865,7 +1889,13 @@ class MarkdownView(Widget):
         qind = qd * _QUOTE_INDENT + sem.inset
         left = qind + _CODE_PAD
         avail = max(1.0, width - qind - 2 * _CODE_PAD)
-        code_lines = [t for t, _, _ in sem.runs]
+        # Tabs drawn as the columns they stand for (stops every 4, as
+        # CommonMark reads them): a terminal moves its cursor over a tab
+        # without writing the cells it skips, so what the last frame left
+        # there showed through and the rest of the line ran on past the
+        # block (xefm#1019: a Read tool's numbered lines). The block's text,
+        # which Copy hands over, keeps its tabs.
+        code_lines = [t.expandtabs(4) for t, _, _ in sem.runs]
         highlighted = _highlight(code_lines, sem.data) if sem.data else None
         # When highlighting, the uncolored default is a neutral gray; without it,
         # the block keeps the flat warm code color (unchanged look).
@@ -2132,8 +2162,7 @@ class MarkdownView(Widget):
         # below the viewport top, then draw down until a row starts past the
         # bottom edge (the clip trims the partial rows at either end).
         first = max(0, bisect.bisect_right(self._row_tops, self.offset) - 1)
-        box_bg = theme.button_secondary_bg
-        boxes_drawn: set[int] = set()
+        boxes_drawn: set = set()
         self._draw_timeline(ctx, rows, view_h)
         for index in range(first, len(rows)):
             row = rows[index]
@@ -2142,7 +2171,7 @@ class MarkdownView(Widget):
                 break
             if row.box is not None and row.box[0] not in boxes_drawn:
                 boxes_drawn.add(row.box[0])
-                self._draw_box(ctx, rows, index, box_bg, theme)
+                self._draw_box(ctx, rows, index, _box_bg(row.box, theme), theme)
             if row.dot is not None:
                 self._draw_dot(ctx, row, y, theme)
             if row.image is not None:
@@ -2187,7 +2216,7 @@ class MarkdownView(Widget):
                 # must not lay a second coat of it behind its own glyphs.
                 ctx.draw_text(x, y, text, style,
                               over_fill=(row.code_bg is not None and style.bg == row.code_bg)
-                              or (row.box is not None and style.bg == box_bg))
+                              or (row.box is not None and style.bg == _box_bg(row.box, theme)))
                 if href:
                     self._link_hits.append((x, y, x + w, y + row.height, href))
                 x += w
@@ -2335,7 +2364,8 @@ class MarkdownView(Widget):
         bottom = self._row_tops[j1 + 1] - self.offset
         style = Style(bg=bg, fg=theme.control_border if ctx.vector_shapes else None)
         ctx.round_rect(left, top, max(0.0, self._wrap_width - left - right), bottom - top,
-                       style, radius=8.0, hints={"fill": True})
+                       style, radius=_FIELD_RADIUS if _field_box(rows[index].box) else 8.0,
+                       hints={"fill": True})
 
     def _draw_table_row(
         self, ctx: DrawContext, y: float, height: float, tr: _TableRow, theme: Theme,

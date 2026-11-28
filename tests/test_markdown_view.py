@@ -2151,6 +2151,31 @@ def test_a_box_is_one_rounded_panel_on_gui():
     assert style.bg == DEFAULT_THEME.button_secondary_bg and h > 3
 
 
+def test_a_field_box_looks_like_the_text_field_on_gui():
+    # A chat's earlier messages over its message field (xefm#1019): the
+    # field's fill, border and corner, its text inset and its band.
+    from puikit.widgets.base import CONTROL_HEIGHT
+    backend = _VectorBackend(width=30, height=10)
+    rects = []
+    orig = backend.draw_round_rect
+
+    def spy(x, y, w, h, radius, style, hints):
+        rects.append((radius, h, style))
+        return orig(x, y, w, h, radius, style, hints)
+
+    backend.draw_round_rect = spy
+    panel = Panel(backend)
+    panel.add(MarkdownView("::: box field\none\n:::"), x=0, y=0, w=30, h=10)
+    panel.render()
+    [(radius, h, style)] = rects
+    assert radius == 4.0 and style.bg == DEFAULT_THEME.control_bg
+    assert style.fg == DEFAULT_THEME.control_border
+    assert abs(h - CONTROL_HEIGHT) < 0.05  # one line: as tall as the field
+    sems = parse_markdown("::: box field\none\n:::")
+    [one] = [s for s in sems if s.runs]
+    assert one.inset == 1.0 and one.box[0] == (0, "field")
+
+
 def test_selection_skips_container_fences():
     _b, panel, view = _shown("::: box\nhello\n:::\n\n::: indent\nworld\n:::", width=30)
     view._select_all()
@@ -2172,3 +2197,14 @@ def test_pad_x_narrows_the_column_and_keeps_the_bar_at_the_edge():
     assert any(line[39] != " " or backend.style_at(39, y) != backend.style_at(38, y)
                for y, line in enumerate(snap))
     assert all(line[34:39].strip() == "" for line in snap)
+
+
+def test_a_tab_in_code_is_drawn_as_its_columns_on_tui():
+    # A terminal skips the cells a tab moves over: drawn raw, the last frame's
+    # text showed through and the line ran past the block (xefm#1019).
+    backend, _p, view = _shown("```\n1\tone\n```", width=30)
+    row = next(y for y in range(6) if "one" in backend.snapshot()[y])
+    line = backend.snapshot()[row]
+    assert "\t" not in line and line.index("one") - line.index("1") == 4
+    from puikit.widgets.markdown_view import _code_texts
+    assert _code_texts(parse_markdown("```\n1\tone\n```")) == ["1\tone"]  # Copy keeps it

@@ -170,6 +170,13 @@ class VTGrid:
         row = self._buf[y]
         col = x
         for glyph in glyph_runs(text):
+            if glyph < " " or glyph == "\x7f":
+                # A control character is no glyph: written to the terminal, a
+                # tab moves the cursor over cells it leaves as they were (the
+                # last frame's text showed through, the rest of the line ran
+                # on past its place - xefm#1019) and an ESC starts a sequence.
+                # It takes its one cell as a blank.
+                glyph = " "
             w = display_width(glyph)
             if w <= 0:
                 # A combining mark or zero-width joiner that glyph_runs did not

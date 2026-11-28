@@ -43,6 +43,15 @@ def test_wide_glyph_owns_two_columns():
     assert g.cell_at(6, 0)[0] == " "
 
 
+def test_a_control_character_takes_its_cell_as_a_blank():
+    # Written raw, a tab moved the terminal's cursor over cells it left as
+    # they were, and an ESC would start a sequence (xefm#1019).
+    g = VTGrid(20, 3)
+    g.draw_text(0, 0, "old text here")
+    g.draw_text(0, 0, "1\tx\x1by")
+    assert [g.cell_at(i, 0)[0] for i in range(5)] == ["1", " ", "x", " ", "y"]
+
+
 def test_text_after_cjk_lands_on_its_declared_column():
     # xefm#283 exactly: a name column of CJK followed by a size column. Under
     # curses on Windows the size drifted one column right per glyph.
