@@ -5,6 +5,7 @@ The Kotlin side is replaced by a fake bridge that answers ``hello`` with a
 """
 
 import json
+import os
 import threading
 
 import pytest
@@ -198,3 +199,38 @@ def test_module_deliver_reaches_the_newest_backend():
     _, backend = make()
     android_backend.deliver(json.dumps({"type": "key", "key": "gamepad_b", "mods": {}}))
     assert backend._queue.get_nowait().key == "gamepad_b"
+
+
+def test_an_image_file_is_announced_once_by_path(tmp_path):
+    from PIL import Image as PILImage
+
+    path = tmp_path / "pic.png"
+    PILImage.new("RGB", (8, 4), (255, 0, 0)).save(path)
+    bridge, backend = make()
+    with backend:
+        backend.draw_image(0, 0, str(path), {"w": 4, "h": 2})
+        backend.present()
+        backend.draw_image(0, 0, str(path), {"w": 4, "h": 2})
+        backend.present()
+    assets = [m for m in bridge.messages if m["type"] == "asset"]
+    assert len(assets) == 1 and assets[0]["path"] == str(path)
+    img_ops = [op for op in bridge.frames[-1]["ops"] if op[0] == "img"]
+    assert img_ops and img_ops[0][1] == assets[0]["id"]
+
+
+def test_a_raster_is_written_to_a_file_off_the_ui_thread():
+    import time
+
+    from puikit.image import RasterImage
+
+    raster = RasterImage(4, 4, bytes([0, 255, 0, 255]) * 16)
+    bridge, backend = make()
+    with backend:
+        backend.draw_image(0, 0, raster, {"w": 2, "h": 2})
+        backend.present()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any(m["type"] == "asset" for m in bridge.messages):
+            time.sleep(0.01)
+    asset = next(m for m in bridge.messages if m["type"] == "asset")
+    assert asset["temp"] and os.path.getsize(asset["path"]) > 0
+    os.unlink(asset["path"])

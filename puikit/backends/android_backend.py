@@ -20,7 +20,9 @@ pixels here: the View scales its canvas by the display density.
 from __future__ import annotations
 
 import json
+import os
 import queue
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -29,8 +31,8 @@ from typing import Any
 from ..backend import CapabilityNotSupported, WindowHandle, WindowStyle
 from ..capability import CapabilityProfile
 from ..event import Event, EventType
-from .web_backend import (_FONT_DIR, _TICK, _WAKE, PROFILE_WEB, WebBackend, _modifier_names,
-                          translate_key)
+from .web_backend import (_BROWSER_IMAGE_FORMATS, _FONT_DIR, _TICK, _WAKE, PROFILE_WEB, WebBackend,
+                          _asset_id, _encode_raster, _modifier_names, translate_key)
 
 PROFILE_ANDROID = CapabilityProfile(
     {
@@ -51,6 +53,8 @@ PROFILE_ANDROID = CapabilityProfile(
         "multi_window": True,
     }
 )
+
+_ANDROID_IMAGE_FORMATS = frozenset(_BROWSER_IMAGE_FORMATS) - {".svg", ".ico", ".cur"}
 
 #: Gamepad buttons arrive as their own key names (``gamepad_a``, ``gamepad_l1``,
 #: ...): a gamepad A is not Enter. What they do is the app's keymap's business.
@@ -360,6 +364,45 @@ class AndroidBackend(WebBackend):
             return
         super()._on_message(text)
 
+    # --- images ------------------------------------------------------------
+
+    def image_formats(self) -> frozenset[str]:
+        """What Android's decoders read from a file (ImageDecoder, API 28+):
+        the browser list minus the vector and icon formats."""
+        return _ANDROID_IMAGE_FORMATS
+
+    def _ensure_image(self, source: Any) -> None:
+        """Tell the View, once per asset id, which file holds an image. It
+        decodes the file on a thread of its own and redraws when it has it;
+        the views share one cache, so one message serves every window.
+
+        A path goes as it is. A RasterImage is encoded to a file first, on a
+        worker thread, so neither decoding nor encoding happens on the UI
+        thread; until it lands the frame draws nothing in its place."""
+        from ..image import is_raster
+
+        asset = _asset_id(source)
+        if asset in self._sent_images:
+            return
+        self._sent_images.add(asset)
+        transport = _BridgeTransport(self._bridge)
+        if not is_raster(source):
+            transport.send(json.dumps({"type": "asset", "id": asset, "path": str(source)}))
+            return
+
+        def encode() -> None:
+            encoded = _encode_raster(source)
+            if encoded is None:
+                return
+            data, mime = encoded
+            suffix = ".png" if mime == "image/png" else ".jpg"
+            fd, path = tempfile.mkstemp(prefix="puikit-raster-", suffix=suffix)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            transport.send(json.dumps({"type": "asset", "id": asset, "path": path, "temp": True}))
+
+        threading.Thread(target=encode, name="puikit-raster-encode", daemon=True).start()
+
     # --- output ------------------------------------------------------------
 
     def present(self) -> None:
@@ -367,6 +410,11 @@ class AndroidBackend(WebBackend):
         server = self._server
         if server is None:
             return
+        # The View must hold every image this frame draws before the frame
+        # names it (sent once per distinct source; see _ensure_image).
+        for cmd in frame:
+            if cmd[0] == "image":
+                self._ensure_image(cmd[3])
         t0 = time.perf_counter()
         ops = self._serialize(frame)
         w, h = self._canvas_px or (
