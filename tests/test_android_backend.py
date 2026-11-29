@@ -288,3 +288,23 @@ def test_a_window_that_does_not_activate_passes_keys_to_the_main_window():
         backend.deliver(json.dumps({"type": "gamepad", "button": "y", "mods": {}}), window.window_id)
         event = backend._queue.get_nowait()
     assert isinstance(event, Event) and event.key == "north"   # a main-window event
+
+
+
+def test_back_arrives_as_the_back_key():
+    _, backend = make()
+    with backend:
+        backend.deliver(json.dumps({"type": "key", "key": "BrowserBack", "mods": {}}))
+        events = _drain(backend)
+    assert [e.key for e in events] == ["back"]
+
+
+def test_hiding_the_main_window_sends_the_task_back_and_visibility_follows():
+    bridge, backend = make()
+    with backend:
+        assert backend.is_main_window_visible()
+        backend.hide_main_window()
+        assert {"type": "hide"} in bridge.messages
+        assert not backend.is_main_window_visible()
+        backend.deliver(json.dumps({"type": "visibility", "visible": True}))
+        assert backend.is_main_window_visible()

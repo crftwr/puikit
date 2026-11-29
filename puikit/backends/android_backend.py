@@ -365,7 +365,25 @@ class AndroidBackend(WebBackend):
             if event is not None:
                 self._queue.put(event)
             return
+        if msg.get("type") == "visibility":
+            # The activity started or stopped (Back, Home, another app).
+            self._main_visible = bool(msg.get("visible", True))
+            return
         super()._on_message(text)
+
+    # --- the main window's visibility -----------------------------------------
+    # On Android the main window is the activity: hiding it sends the task to
+    # the back, as the platform's own Back does at an app's root (the app
+    # keeps running; the launcher or Recents brings it back).
+
+    _main_visible = True
+
+    def hide_main_window(self) -> None:
+        self._main_visible = False
+        self._bridge.onMessage(json.dumps({"type": "hide"}))
+
+    def is_main_window_visible(self) -> bool:
+        return self._main_visible
 
     def _key_event(self, msg: dict) -> Event | None:
         """A ``key`` message (a keyboard key, by its browser name) or a

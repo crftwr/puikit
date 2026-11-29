@@ -109,6 +109,9 @@ _DOM_KEYS = {
     "PageDown": "pagedown",
     "Insert": "insert",
     "ContextMenu": "apps",
+    # The platform's Back (Android's Back button or gesture, a browser's Back
+    # key): what it means - close what is on top, or leave - is the app's.
+    "BrowserBack": "back",
     **{f"F{i}": f"f{i}" for i in range(1, 13)},
 }
 
