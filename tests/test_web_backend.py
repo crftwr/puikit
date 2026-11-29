@@ -192,6 +192,37 @@ def test_mouse_down_up_move_drag():
     assert move.type is EventType.MOUSE_MOVE
 
 
+def test_mouse_cancel_ends_the_press_without_a_click():
+    # A touch that turned into a scroll: the press ends off the window,
+    # flagged, so the Panel fires no click and no drag follows.
+    from puikit import Panel
+    from puikit.widgets import Widget
+
+    b = _backend()
+    seen = []
+
+    class Probe(Widget):
+        def draw(self, ctx):
+            pass
+
+        def handle_event(self, event):
+            seen.append((event.type, event.hints.get("cancel")))
+            return True
+
+    panel = Panel(b)
+    panel.add(Probe(), x=0, y=0, w=10, h=5)
+    bw, bh = b.base_pixel_size
+    panel.dispatch_event(b._mouse_event({"kind": "down", "x": 2 * bw, "y": 2 * bh,
+                                         "button": "left", "mods": {}}))
+    up = b._mouse_event({"kind": "cancel", "mods": {}})
+    assert up.type is EventType.MOUSE_UP and up.hints == {"cancel": True}
+    panel.dispatch_event(up)
+    assert (EventType.MOUSE_CLICK, None) not in seen
+    assert (EventType.MOUSE_UP, True) in seen
+    assert b._mouse_event({"kind": "move", "x": 0, "y": 0, "mods": {}}).type is EventType.MOUSE_MOVE
+    assert b._mouse_event({"kind": "cancel", "mods": {}}) is None   # nothing held
+
+
 def test_mouse_scroll_direction_and_units():
     b = _backend()
     down = b._mouse_event({"kind": "scroll", "x": 0, "y": 0, "dy": 10, "mods": {}})
