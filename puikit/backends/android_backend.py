@@ -46,7 +46,8 @@ PROFILE_ANDROID = CapabilityProfile(
         "virtual_keyboard": True,
         "gamepad": True,
         # create_window() opens a surface on the secondary display (an Android
-        # Presentation) - the bottom screen of a dual-screen handheld.
+        # Presentation) - the bottom screen of a dual-screen handheld - or,
+        # on a single screen, docks it along the bottom of the main one.
         "multi_window": True,
     }
 )
@@ -163,14 +164,37 @@ class AndroidBackend(WebBackend):
 
     # --- secondary windows -------------------------------------------------
 
+    #: Accepted values of create_window's ``display``.
+    WINDOW_DISPLAYS = (None, "secondary", "main")
+
     def create_window(self, width: int, height: int, title: str = "",
-                      style: WindowStyle | None = None) -> WindowHandle:
-        """Open a surface on the secondary display. The app's bridge decides
-        where it goes (``bridge.openWindow(id)`` returns that surface's bridge,
-        or None when there is nowhere to put it)."""
+                      style: WindowStyle | None = None, *,
+                      display: str | None = None) -> WindowHandle:
+        """Open a secondary window: on a dual-screen device, the other screen.
+
+        ``display`` is Android's own optional argument (other backends do not
+        take it); left out, the window goes where a second window best fits
+        the device, so an app calls ``create_window`` the same everywhere:
+
+        - ``None`` (default): the secondary (presentation) display when the
+          device has one; otherwise docked along the bottom of the main
+          screen, ``height`` base units tall, the main window giving up that
+          much room.
+        - ``"secondary"``: only on a secondary display;
+          :class:`CapabilityNotSupported` without one.
+        - ``"main"``: docked on the main screen even when a secondary display
+          exists.
+
+        ``width`` is ignored on Android: a window takes its display's (or the
+        main screen's) full width. ``title`` and ``style`` are accepted and
+        ignored - there is no window frame to apply them to.
+        """
         self._assert_ui_thread("create_window")
+        if display not in self.WINDOW_DISPLAYS:
+            raise ValueError(f"display must be one of {self.WINDOW_DISPLAYS!r}, not {display!r}")
         window_id = f"w{len(self._windows) + 1}"
-        bridge = self._bridge.openWindow(window_id)
+        spec = {"display": display, "h": height * self._base_h}
+        bridge = self._bridge.openWindow(window_id, json.dumps(spec))
         if bridge is None:
             raise CapabilityNotSupported("multi_window")
         window = AndroidWindowHandle(self, window_id, bridge)

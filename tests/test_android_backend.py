@@ -24,6 +24,7 @@ class FakeBridge:
         self.frames = []
         self.messages = []
         self.children = {}
+        self.specs = []
 
     def onMessage(self, text):
         msg = json.loads(text)
@@ -35,7 +36,8 @@ class FakeBridge:
         elif msg["type"] == "frame":
             self.frames.append(msg)
 
-    def openWindow(self, window_id):
+    def openWindow(self, window_id, spec):
+        self.specs.append(json.loads(spec))
         if not self.can_open:
             return None
         child = FakeBridge(window_id, (472.0, 411.0))
@@ -150,3 +152,14 @@ def test_no_secondary_display_is_capability_not_supported():
     with backend:
         with pytest.raises(CapabilityNotSupported):
             backend.create_window(40, 10)
+
+
+def test_display_option_reaches_the_app_with_the_height_in_dp():
+    bridge, backend = make()
+    with backend:
+        backend.create_window(40, 10)
+        backend.create_window(40, 6, display="main")
+        with pytest.raises(ValueError):
+            backend.create_window(40, 6, display="bottom")
+    assert [s["display"] for s in bridge.specs] == [None, "main"]
+    assert bridge.specs[1]["h"] == pytest.approx(6 * backend.base_pixel_size[1])
