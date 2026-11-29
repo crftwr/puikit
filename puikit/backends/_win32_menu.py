@@ -97,17 +97,17 @@ class MenuResponder:
 
 def _win32_label(entry: MenuItem) -> str:
     """``entry``'s label in Win32 menu markup: a literal ``&`` doubled, and the
-    item's ``mnemonic``, when it names one, marked with ``&`` - on the label's
-    first letter, or as ``(&M)`` after a label that does not contain it
-    (``ファイル(&F)``), as Windows writes it in such languages. An item without
-    one stays unmarked, as before."""
+    item's ``mnemonic``, when it names one, marked with ``&`` - where the label
+    contains it (``&File``, ``Ay&uda``), or as ``(&M)`` after a label that does
+    not (``ファイル(&F)``), as Windows writes it in such languages. An item
+    without one stays unmarked, as before."""
     if not entry.mnemonic:
         return entry.label.replace("&", "&&")
+    index = entry.mnemonic_index()
+    if index is not None:
+        before, after = entry.label[:index], entry.label[index:]
+        return before.replace("&", "&&") + "&" + after.replace("&", "&&")
     shown = entry.mnemonic_label()
-    if shown == entry.label:
-        lead = len(entry.label) - len(entry.label.lstrip())
-        text = entry.label.replace("&", "&&")
-        return text[:lead] + "&" + text[lead:]
     letter = entry.mnemonic[:1].upper()
     return shown.replace("&", "&&").replace(f"({letter})", f"(&{letter})", 1)
 

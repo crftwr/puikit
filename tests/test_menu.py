@@ -397,6 +397,29 @@ def test_mnemonic_defaults_to_the_first_letter_and_shows_only_when_foreign():
         == "\u30b3\u30d4\u30fc(C)..."
 
 
+def test_a_mnemonic_inside_the_label_is_shown_where_it_stands():
+    ayuda = MenuItem("Ayuda", mnemonic="u")
+    assert ayuda.mnemonic_letter() == "u"
+    assert ayuda.mnemonic_index() == 2
+    assert ayuda.mnemonic_label() == "Ayuda"
+    assert MenuItem("File").mnemonic_index() == 0
+    assert MenuItem("\u30d5\u30a1\u30a4\u30eb", mnemonic="f").mnemonic_index() is None
+
+
+def test_two_titles_with_one_first_letter_each_open_by_their_own(backend):
+    bar_menu = Menu(
+        MenuItem("Archivo", submenu=Menu(MenuItem("Abrir"))),
+        MenuItem("Ayuda", mnemonic="u", submenu=Menu(MenuItem("Acerca de"))),
+    )
+    panel = Panel(backend)
+    bar = MenuBar(bar_menu)
+    panel.add(bar, x=0, y=0, w=40, h=1)
+    panel.render()
+    assert "Ayuda" in backend.snapshot()[0] and "(U)" not in backend.snapshot()[0]
+    assert bar.open_menu_mnemonic("u") is True
+    assert bar._index == 1
+
+
 def test_named_mnemonic_opens_and_picks_a_non_latin_label(backend):
     fired = []
     bar_menu = Menu(

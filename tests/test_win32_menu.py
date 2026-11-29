@@ -113,3 +113,8 @@ def test_win32_label_marks_the_mnemonic():
         == "\u30d5\u30a1\u30a4\u30eb(&F)"
     assert wm._win32_label(MenuItem("\u30b3\u30d4\u30fc\u2026", mnemonic="c")) \
         == "\u30b3\u30d4\u30fc(&C)\u2026"
+
+
+def test_win32_label_marks_a_mnemonic_inside_the_label():
+    assert wm._win32_label(MenuItem("Ayuda", mnemonic="u")) == "Ay&uda"
+    assert wm._win32_label(MenuItem("R&D Tools", mnemonic="t")) == "R&&D &Tools"
