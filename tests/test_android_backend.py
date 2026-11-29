@@ -341,3 +341,16 @@ def test_platform_calls_go_to_the_app():
         assert kind in kinds
     work = [m for m in bridge.messages if m["type"] == "background_work"]
     assert [w["active"] for w in work] == [True, False] and work[0]["text"] == "Copying"
+
+
+def test_a_screen_or_keyboard_coming_or_going_is_a_resize():
+    _, backend = make()
+    with backend:
+        assert backend.hardware_keyboard() is None
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432], [472, 411]]}))
+        backend.deliver(json.dumps({"type": "hardware_keyboard", "present": False}))
+        assert _drain(backend) == []                       # the first reports
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432]]}))
+        backend.deliver(json.dumps({"type": "hardware_keyboard", "present": True}))
+        assert [e.type for e in _drain(backend)] == [EventType.RESIZE, EventType.RESIZE]
+        assert backend.hardware_keyboard() is True

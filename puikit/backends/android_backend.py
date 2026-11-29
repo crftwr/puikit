@@ -374,8 +374,20 @@ class AndroidBackend(WebBackend):
             return
         if msg.get("type") == "displays":
             # Each screen's size in dp, the main one first (the app reports
-            # them at start and when one comes or goes).
-            self._screens = [(float(w), float(h)) for w, h in msg.get("screens", [])]
+            # them at start and when one comes or goes). A change after the
+            # first report is a RESIZE, so the app can lay itself out again.
+            screens = [(float(w), float(h)) for w, h in msg.get("screens", [])]
+            changed = bool(self._screens) and screens != self._screens
+            self._screens = screens
+            if changed:
+                self._queue.put(Event(type=EventType.RESIZE))
+            return
+        if msg.get("type") == "hardware_keyboard":
+            present = bool(msg.get("present"))
+            changed = self._hw_keyboard is not None and present != self._hw_keyboard
+            self._hw_keyboard = present
+            if changed:
+                self._queue.put(Event(type=EventType.RESIZE))
             return
         if msg.get("type") == "notification_clicked":
             callback = getattr(self, "_notify_click", None)
@@ -423,6 +435,11 @@ class AndroidBackend(WebBackend):
 
     def set_soft_keyboard(self, visible: bool) -> None:
         self._bridge.onMessage(json.dumps({"type": "soft_keyboard", "visible": bool(visible)}))
+
+    _hw_keyboard: bool | None = None
+
+    def hardware_keyboard(self) -> bool | None:
+        return self._hw_keyboard
 
     _work: dict = {}
     _work_seq = 0

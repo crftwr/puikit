@@ -1049,6 +1049,13 @@ class Backend(ABC):
         on-screen keyboard of its own calls it only when the user asks for
         the platform's. The default no-ops."""
 
+    def hardware_keyboard(self) -> bool | None:
+        """Whether a physical keyboard is attached to a touch device (a
+        handheld's dock, a tablet's cover): an app with an on-screen keyboard
+        of its own can then keep it out of the way. None where unknown - the
+        default, and every desktop."""
+        return None
+
     # --- work that must go on out of sight ----------------------------------
 
     def begin_background_work(self, label: str = "") -> Any:
