@@ -82,15 +82,30 @@ def test_open_waits_for_the_view_size_and_frames_go_to_the_bridge():
     assert bridge.texts() == ["Hello"]
 
 
-def test_gamepad_buttons_keep_their_own_names():
+def test_gamepad_buttons_go_through_layout_then_meaning():
     _, backend = make()
     with backend:
-        backend.deliver(json.dumps({"type": "key", "key": "gamepad_a", "mods": {}}))
+        for button in ("a", "b", "y", "l2"):
+            backend.deliver(json.dumps({"type": "gamepad", "button": button, "mods": {}}))
         backend.deliver(json.dumps({"type": "key", "key": "ArrowDown", "mods": {"ctrl": True}}))
-        first = backend._queue.get_nowait()
-        second = backend._queue.get_nowait()
-    assert (first.type, first.key) == (EventType.KEY, "gamepad_a")
-    assert (second.key, second.modifiers) == ("down", frozenset({"ctrl"}))
+        events = [backend._queue.get_nowait() for _ in range(5)]
+    # xbox layout: A is south = confirm, B is east = cancel; the rest by position
+    assert [(e.key, e.hints.get("gamepad")) for e in events[:4]] == [
+        ("enter", "face_south"), ("escape", "face_east"),
+        ("gamepad_face_north", "face_north"), ("gamepad_l2", "l2")]
+    assert (events[4].key, events[4].modifiers) == ("down", frozenset({"ctrl"}))
+
+
+def test_another_layout_is_another_table():
+    from puikit.gamepad import ANDROID_LAYOUTS, GamepadMap
+
+    _, backend = make()
+    backend.gamepad = GamepadMap(ANDROID_LAYOUTS["nintendo"])
+    with backend:
+        backend.deliver(json.dumps({"type": "gamepad", "button": "a", "mods": {}}))
+        backend.deliver(json.dumps({"type": "gamepad", "button": "b", "mods": {}}))
+        a, b = backend._queue.get_nowait(), backend._queue.get_nowait()
+    assert (a.key, b.key) == ("escape", "enter")   # A sits on the right there
 
 
 def test_key_timestamp_rides_on_the_next_frame_only():
@@ -197,8 +212,8 @@ def test_module_deliver_reaches_the_newest_backend():
     from puikit.backends import android_backend
 
     _, backend = make()
-    android_backend.deliver(json.dumps({"type": "key", "key": "gamepad_b", "mods": {}}))
-    assert backend._queue.get_nowait().key == "gamepad_b"
+    android_backend.deliver(json.dumps({"type": "gamepad", "button": "x", "mods": {}}))
+    assert backend._queue.get_nowait().key == "gamepad_face_west"
 
 
 def test_an_image_file_is_announced_once_by_path(tmp_path):

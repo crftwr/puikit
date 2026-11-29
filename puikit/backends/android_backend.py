@@ -31,6 +31,7 @@ from typing import Any
 from ..backend import CapabilityNotSupported, WindowHandle, WindowStyle
 from ..capability import CapabilityProfile
 from ..event import Event, EventType
+from ..gamepad import ANDROID_LAYOUTS, DEFAULT_MEANINGS, GamepadMap
 from .web_backend import (_BROWSER_IMAGE_FORMATS, _FONT_DIR, _TICK, _WAKE, PROFILE_WEB, WebBackend,
                           _asset_id, _encode_raster, _modifier_names, translate_key)
 
@@ -56,9 +57,6 @@ PROFILE_ANDROID = CapabilityProfile(
 
 _ANDROID_IMAGE_FORMATS = frozenset(_BROWSER_IMAGE_FORMATS) - {".svg", ".ico", ".cur"}
 
-#: Gamepad buttons arrive as their own key names (``gamepad_a``, ``gamepad_l1``,
-#: ...): a gamepad A is not Enter. What they do is the app's keymap's business.
-_GAMEPAD_PREFIX = "gamepad_"
 
 
 class _BridgeTransport:
@@ -165,6 +163,10 @@ class AndroidBackend(WebBackend):
         # uptimeMillis of the newest key not yet drawn, carried on the next
         # frame so the View can log key-to-draw latency (Phase 0 measurement).
         self._pending_key_t: float | None = None
+        #: Gamepad buttons: Android button name -> physical position -> key
+        #: (puikit.gamepad). The defaults for now; another layout or meaning
+        #: table is a different GamepadMap here, nothing else.
+        self.gamepad = GamepadMap(ANDROID_LAYOUTS["xbox"], DEFAULT_MEANINGS)
         self._windows: dict[str, AndroidWindowHandle] = {}
         # The main window's per-surface state while a secondary window is the
         # render target (see _window_scope); None in _active is the main window.
@@ -259,15 +261,10 @@ class AndroidBackend(WebBackend):
                 return
             if changed:
                 event = Event(type=EventType.RESIZE)
-        elif kind == "key":
+        elif kind in ("key", "gamepad"):
             if "t" in msg:
                 window.pending_key_t = float(msg["t"])
-            key = msg.get("key", "")
-            if key.startswith(_GAMEPAD_PREFIX):
-                event = Event(type=EventType.KEY, key=key,
-                              modifiers=_modifier_names(msg.get("mods", {})))
-            else:
-                event = translate_key(key, msg.get("mods", {}))
+            event = self._key_event(msg)
         elif kind == "mouse":
             event = self._mouse_event(msg)
         if event is not None:
@@ -350,19 +347,30 @@ class AndroidBackend(WebBackend):
             msg = json.loads(text)
         except ValueError:
             return
-        if msg.get("type") == "key":
+        if msg.get("type") in ("key", "gamepad"):
             if "t" in msg:
                 self._pending_key_t = float(msg["t"])
-            key = msg.get("key", "")
-            if key.startswith(_GAMEPAD_PREFIX):
-                self._queue.put(Event(type=EventType.KEY, key=key,
-                                      modifiers=_modifier_names(msg.get("mods", {}))))
-                return
-            event = translate_key(key, msg.get("mods", {}))
+            event = self._key_event(msg)
             if event is not None:
                 self._queue.put(event)
             return
         super()._on_message(text)
+
+    def _key_event(self, msg: dict) -> Event | None:
+        """A ``key`` message (a keyboard key, by its browser name) or a
+        ``gamepad`` one (a button, by its Android name: ``"a"``, ``"l2"``) as
+        a KEY event. A gamepad button goes through :attr:`gamepad` - layout,
+        then meanings - and carries its physical position in
+        ``hints["gamepad"]`` for an app that wants to tell it from the keyboard."""
+        mods = msg.get("mods", {})
+        if msg.get("type") != "gamepad":
+            return translate_key(msg.get("key", ""), mods)
+        button = str(msg.get("button", ""))
+        key = self.gamepad.key(button)
+        if key is None:
+            return None
+        return Event(type=EventType.KEY, key=key, modifiers=_modifier_names(mods),
+                     hints={"gamepad": self.gamepad.position(button)})
 
     # --- images ------------------------------------------------------------
 
