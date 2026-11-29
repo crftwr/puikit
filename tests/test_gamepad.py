@@ -1,33 +1,47 @@
-"""puikit.gamepad: a button resolves through its layout, then a meaning."""
+"""puikit.gamepad: a button resolves through its layout, then the key table,
+with L1 / R1 held as gamepad modifiers."""
 
-from puikit.gamepad import (ANDROID_LAYOUTS, DEFAULT_MEANINGS, FACE_EAST, FACE_NORTH,
-                            FACE_SOUTH, FACE_WEST, POSITIONS, GamepadMap)
-
-
-def test_layouts_place_every_android_button_on_a_known_position():
-    for layout in ANDROID_LAYOUTS.values():
-        assert set(layout.values()) <= set(POSITIONS)
-        assert {layout[b] for b in "abxy"} == {FACE_SOUTH, FACE_EAST, FACE_WEST, FACE_NORTH}
+from puikit.gamepad import (DEFAULT_KEYS, DEFAULT_LAYOUT, EAST, FACE, NORTH, POSITIONS,
+                            SOUTH, WEST, GamepadMap, combination)
 
 
-def test_xbox_and_nintendo_swap_the_face_letters():
-    xbox, nintendo = ANDROID_LAYOUTS["xbox"], ANDROID_LAYOUTS["nintendo"]
-    assert (xbox["a"], xbox["b"]) == (FACE_SOUTH, FACE_EAST)
-    assert (nintendo["a"], nintendo["b"]) == (FACE_EAST, FACE_SOUTH)
+def test_the_default_layout_places_the_four_letters_on_the_four_faces():
+    assert set(DEFAULT_LAYOUT.values()) == set(FACE)
+    assert (DEFAULT_LAYOUT["a"], DEFAULT_LAYOUT["b"]) == (SOUTH, EAST)
 
 
-def test_meanings_cover_confirm_and_cancel_only_by_default():
-    assert DEFAULT_MEANINGS == {FACE_SOUTH: "enter", FACE_EAST: "escape"}
+def test_every_table_key_names_known_positions():
+    for spec in DEFAULT_KEYS:
+        assert spec.split("-")[-1] in POSITIONS
 
 
-def test_a_position_without_a_meaning_keeps_its_name():
-    gmap = GamepadMap(ANDROID_LAYOUTS["xbox"])
-    assert gmap.key("y") == "gamepad_face_north"
-    assert gmap.key("start") == "gamepad_start"
-    assert gmap.key("unknown") is None
+def test_combinations_name_modifiers_first_in_a_fixed_order():
+    assert combination({"r1", "l1"}, NORTH) == "l1-r1-north"
+    assert combination(set(), WEST) == "west"
 
 
-def test_meanings_are_a_table_of_their_own():
-    gmap = GamepadMap(ANDROID_LAYOUTS["xbox"], {FACE_NORTH: "space"})
-    assert gmap.key("y") == "space"
-    assert gmap.key("a") == "gamepad_face_south"
+def test_confirm_cancel_and_arrows_by_default():
+    gmap = GamepadMap()
+    assert gmap.press("a") == ("enter", frozenset())
+    assert gmap.press("b") == ("escape", frozenset())
+    assert gmap.press("dpad_up") == ("up", frozenset())
+    assert gmap.press("y") == ("north", frozenset())
+    assert gmap.press("start") == ("start", frozenset())
+    assert gmap.press("unknown") is None
+
+
+def test_modifiers_are_held_until_released():
+    gmap = GamepadMap()
+    assert gmap.press("l1") is None
+    assert gmap.press("r1") is None
+    assert gmap.press("x") == ("west", frozenset({"l1", "r1"}))
+    gmap.release("r1")
+    assert gmap.press("dpad_up") == ("pageup", frozenset())
+    gmap.release("l1")
+    assert gmap.press("dpad_up") == ("up", frozenset())
+
+
+def test_the_layout_is_only_the_face_letters():
+    gmap = GamepadMap({"a": EAST, "b": SOUTH, "x": NORTH, "y": WEST})
+    assert gmap.press("a") == ("escape", frozenset())
+    assert gmap.press("l2") == ("l2", frozenset())     # fixed buttons unaffected

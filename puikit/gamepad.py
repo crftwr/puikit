@@ -1,95 +1,130 @@
-"""Gamepad buttons: where a button is, then what it means.
+"""Gamepad buttons: where a button is, then what keyboard key it stands for.
 
-A platform names its buttons after letters (Android's ``KEYCODE_BUTTON_A``),
-but which physical button carries which letter is not fixed: an Xbox-style
-pad has A at the bottom of the face buttons, a Nintendo-style one has it on
-the right, and handhelds let the user swap them. So a button press is
-resolved in two steps, each a plain table:
+A platform names its face buttons after letters (Android's
+``KEYCODE_BUTTON_A``), but which physical button carries which letter is not
+fixed - some pads have A at the bottom of the four, others on the right, and
+handhelds let the user swap them. So a press is resolved in two steps, each a
+plain table:
 
-1. **Layout** - platform button name -> physical position
-   (``"a"`` -> ``"face_south"``). Facts about the device.
-2. **Meanings** - position -> the key the app receives. The confirm and cancel
-   positions become ``"enter"`` and ``"escape"``, which every PuiKit widget
-   already answers; every other position arrives under its own name,
-   ``"gamepad_<position>"`` (``"gamepad_face_north"``, ``"gamepad_l2"``), for the
-   app's own key bindings.
+1. **Layout** - face-button letter -> physical position (``"a"`` ->
+   ``"south"``). Only the four face buttons vary; the shoulders, triggers,
+   START / SELECT, the stick clicks and the D-pad are named for where they are.
+2. **Keys** - a position, with the gamepad modifiers held, -> the keyboard key
+   it stands for. Widgets understand keyboard keys only, so this is what makes
+   a dialog answer the confirm button: ``"south"`` -> ``"enter"``,
+   ``"east"`` -> ``"escape"``, the D-pad -> the arrows, ``"l1-dpad_down"`` ->
+   ``"pagedown"``. A combination the table does not list arrives as itself -
+   the position as the event's key, the held gamepad modifiers in its
+   modifiers - for the app's own bindings (XeFM writes it ``L1-DPAD_LEFT``,
+   like ``Alt-LEFT``).
+
+**Gamepad modifiers.** L1 and R1 act as modifiers: held, they change what the
+next button means, and alone they produce no key. A combination is written
+modifier first, ``l1-dpad_down``, ``l1-r1-north``.
 
 Neither table is user-configurable yet. A backend holds a :class:`GamepadMap`
-built from the defaults, so choosing another layout or meaning later is
-handing it different tables, not changing the backend.
-
-The D-pad is not here: platforms deliver it as the arrow keys already.
+built from the defaults, so a setting later only hands it other tables.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 
-# --- physical positions ------------------------------------------------------
+# --- positions -----------------------------------------------------------------
 
-FACE_SOUTH = "face_south"   # bottom face button
-FACE_EAST = "face_east"     # right face button
-FACE_WEST = "face_west"     # left face button
-FACE_NORTH = "face_north"   # top face button
-L1 = "l1"                   # shoulder buttons, then the triggers behind them
+SOUTH = "south"     # the four face buttons, by where they sit
+EAST = "east"
+WEST = "west"
+NORTH = "north"
+DPAD_UP = "dpad_up"
+DPAD_DOWN = "dpad_down"
+DPAD_LEFT = "dpad_left"
+DPAD_RIGHT = "dpad_right"
+L1 = "l1"           # shoulder buttons, then the triggers behind them
 R1 = "r1"
 L2 = "l2"
 R2 = "r2"
 START = "start"
 SELECT = "select"
-THUMB_L = "thumb_l"         # pressing a stick in
+THUMB_L = "thumb_l"  # pressing a stick in
 THUMB_R = "thumb_r"
 
-POSITIONS = (FACE_SOUTH, FACE_EAST, FACE_WEST, FACE_NORTH, L1, R1, L2, R2,
-             START, SELECT, THUMB_L, THUMB_R)
+FACE = (SOUTH, EAST, WEST, NORTH)
+POSITIONS = (*FACE, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT,
+             L1, R1, L2, R2, START, SELECT, THUMB_L, THUMB_R)
 
-# --- layouts: platform button -> position --------------------------------------
+#: The buttons that act as modifiers, in the order a combination names them.
+MODIFIERS = (L1, R1)
 
-#: Shared by both Android layouts: everything but the four face buttons.
-_ANDROID_COMMON = {
+# --- layout: button -> position ---------------------------------------------
+
+#: Where the lettered face buttons sit: Android's own assumption (A at the
+#: bottom). A pad with A on the right is {"a": EAST, "b": SOUTH, "x": NORTH,
+#: "y": WEST}.
+DEFAULT_LAYOUT: dict[str, str] = {"a": SOUTH, "b": EAST, "x": WEST, "y": NORTH}
+
+#: The buttons whose name is already their position (platform name -> position).
+FIXED_BUTTONS: dict[str, str] = {
+    "dpad_up": DPAD_UP, "dpad_down": DPAD_DOWN,
+    "dpad_left": DPAD_LEFT, "dpad_right": DPAD_RIGHT,
     "l1": L1, "r1": R1, "l2": L2, "r2": R2,
     "start": START, "select": SELECT,
     "thumbl": THUMB_L, "thumbr": THUMB_R,
 }
 
-#: Android button names (``KEYCODE_BUTTON_<NAME>``, lower-cased) -> position.
-#: ``xbox`` is what Android itself assumes - A at the bottom - and the default.
-ANDROID_LAYOUTS: dict[str, dict[str, str]] = {
-    "xbox": {"a": FACE_SOUTH, "b": FACE_EAST, "x": FACE_WEST, "y": FACE_NORTH,
-             **_ANDROID_COMMON},
-    "nintendo": {"a": FACE_EAST, "b": FACE_SOUTH, "x": FACE_NORTH, "y": FACE_WEST,
-                 **_ANDROID_COMMON},
+# --- keys: (modifiers-)position -> keyboard key ----------------------------------
+
+#: What a widget needs to be driven by a pad alone: confirm and cancel, the
+#: arrows, and paging with L1 held.
+DEFAULT_KEYS: dict[str, str] = {
+    SOUTH: "enter",
+    EAST: "escape",
+    DPAD_UP: "up",
+    DPAD_DOWN: "down",
+    DPAD_LEFT: "left",
+    DPAD_RIGHT: "right",
+    "l1-dpad_up": "pageup",
+    "l1-dpad_down": "pagedown",
 }
 
-# --- meanings: position -> key ----------------------------------------------------
 
-#: The positions with a meaning every widget understands: confirm at the
-#: bottom, cancel on the right - the convention Android and most pads follow.
-DEFAULT_MEANINGS: dict[str, str] = {
-    FACE_SOUTH: "enter",
-    FACE_EAST: "escape",
-}
-
-#: Prefix of the key name a position without a meaning arrives under.
-KEY_PREFIX = "gamepad_"
+def combination(modifiers, position: str) -> str:
+    """The table key for ``position`` pressed with ``modifiers`` held."""
+    held = [m for m in MODIFIERS if m in modifiers]
+    return "-".join([*held, position])
 
 
 class GamepadMap:
-    """Resolves a platform button name to the key an app receives."""
+    """Resolves gamepad presses, keeping which modifiers are held."""
 
-    def __init__(self, layout: Mapping[str, str],
-                 meanings: Mapping[str, str] = DEFAULT_MEANINGS):
-        self.layout = dict(layout)
-        self.meanings = dict(meanings)
+    def __init__(self, layout: Mapping[str, str] = DEFAULT_LAYOUT,
+                 keys: Mapping[str, str] = DEFAULT_KEYS):
+        self.layout = {**FIXED_BUTTONS, **layout}
+        self.keys = dict(keys)
+        self.held: set[str] = set()
 
     def position(self, button: str) -> str | None:
         """The physical position of a platform button, None when unknown."""
         return self.layout.get(button)
 
-    def key(self, button: str) -> str | None:
-        """The key for a platform button: its position's meaning, else
-        ``gamepad_<position>``; None for a button the layout does not know."""
+    def press(self, button: str) -> tuple[str, frozenset[str]] | None:
+        """A button went down: ``(key, gamepad modifiers)`` to deliver, or
+        None (a modifier, or a button the layout does not know). A listed
+        combination becomes its keyboard key with no gamepad modifiers left; an
+        unlisted one is the position itself, the held modifiers beside it."""
         position = self.position(button)
         if position is None:
             return None
-        return self.meanings.get(position, KEY_PREFIX + position)
+        if position in MODIFIERS:
+            self.held.add(position)
+            return None
+        key = self.keys.get(combination(self.held, position))
+        if key is not None:
+            return key, frozenset()
+        return position, frozenset(self.held)
+
+    def release(self, button: str) -> None:
+        """A button went up: a modifier stops being held."""
+        position = self.position(button)
+        if position in MODIFIERS:
+            self.held.discard(position)

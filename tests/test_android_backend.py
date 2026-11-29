@@ -10,7 +10,7 @@ import threading
 
 import pytest
 
-from puikit import EventType, Panel
+from puikit import Event, EventType, Panel
 from puikit.backends import create_backend
 from puikit.backends.android_backend import PROFILE_ANDROID, AndroidBackend
 from puikit.widgets import Label
@@ -82,29 +82,56 @@ def test_open_waits_for_the_view_size_and_frames_go_to_the_bridge():
     assert bridge.texts() == ["Hello"]
 
 
-def test_gamepad_buttons_go_through_layout_then_meaning():
+def _pad(backend, button, up=False):
+    msg = {"type": "gamepad", "button": button, "mods": {}}
+    if up:
+        msg["up"] = True
+    backend.deliver(json.dumps(msg))
+
+
+def _drain(backend):
+    out = []
+    while not backend._queue.empty():
+        out.append(backend._queue.get_nowait())
+    return out
+
+
+def test_gamepad_buttons_go_through_layout_then_the_key_table():
     _, backend = make()
     with backend:
-        for button in ("a", "b", "y", "l2"):
-            backend.deliver(json.dumps({"type": "gamepad", "button": button, "mods": {}}))
+        for button in ("a", "b", "y", "l2", "dpad_down"):
+            _pad(backend, button)
         backend.deliver(json.dumps({"type": "key", "key": "ArrowDown", "mods": {"ctrl": True}}))
-        events = [backend._queue.get_nowait() for _ in range(5)]
-    # xbox layout: A is south = confirm, B is east = cancel; the rest by position
-    assert [(e.key, e.hints.get("gamepad")) for e in events[:4]] == [
-        ("enter", "face_south"), ("escape", "face_east"),
-        ("gamepad_face_north", "face_north"), ("gamepad_l2", "l2")]
-    assert (events[4].key, events[4].modifiers) == ("down", frozenset({"ctrl"}))
+        events = _drain(backend)
+    # A sits south = Enter, B east = Escape, the D-pad the arrows; the rest by position
+    assert [(e.key, e.hints.get("gamepad")) for e in events[:5]] == [
+        ("enter", "south"), ("escape", "east"), ("north", "north"), ("l2", "l2"),
+        ("down", "dpad_down")]
+    assert (events[5].key, events[5].modifiers) == ("down", frozenset({"ctrl"}))
+
+
+def test_l1_is_a_gamepad_modifier():
+    _, backend = make()
+    with backend:
+        _pad(backend, "l1")                      # alone: no key
+        _pad(backend, "dpad_down")               # listed: L1-DPAD_DOWN = PageDown
+        _pad(backend, "dpad_left")               # unlisted: dpad_left with l1 held
+        _pad(backend, "l1", up=True)
+        _pad(backend, "dpad_left")               # released: the plain arrow again
+        events = _drain(backend)
+    assert [(e.key, e.modifiers) for e in events] == [
+        ("pagedown", frozenset()), ("dpad_left", frozenset({"l1"})), ("left", frozenset())]
 
 
 def test_another_layout_is_another_table():
-    from puikit.gamepad import ANDROID_LAYOUTS, GamepadMap
+    from puikit.gamepad import EAST, NORTH, SOUTH, WEST, GamepadMap
 
     _, backend = make()
-    backend.gamepad = GamepadMap(ANDROID_LAYOUTS["nintendo"])
+    backend.gamepad = GamepadMap({"a": EAST, "b": SOUTH, "x": NORTH, "y": WEST})
     with backend:
-        backend.deliver(json.dumps({"type": "gamepad", "button": "a", "mods": {}}))
-        backend.deliver(json.dumps({"type": "gamepad", "button": "b", "mods": {}}))
-        a, b = backend._queue.get_nowait(), backend._queue.get_nowait()
+        _pad(backend, "a")
+        _pad(backend, "b")
+        a, b = _drain(backend)
     assert (a.key, b.key) == ("escape", "enter")   # A sits on the right there
 
 
@@ -213,7 +240,7 @@ def test_module_deliver_reaches_the_newest_backend():
 
     _, backend = make()
     android_backend.deliver(json.dumps({"type": "gamepad", "button": "x", "mods": {}}))
-    assert backend._queue.get_nowait().key == "gamepad_face_west"
+    assert backend._queue.get_nowait().key == "west"
 
 
 def test_an_image_file_is_announced_once_by_path(tmp_path):
@@ -249,3 +276,15 @@ def test_a_raster_is_written_to_a_file_off_the_ui_thread():
     asset = next(m for m in bridge.messages if m["type"] == "asset")
     assert asset["temp"] and os.path.getsize(asset["path"]) > 0
     os.unlink(asset["path"])
+
+
+def test_a_window_that_does_not_activate_passes_keys_to_the_main_window():
+    from puikit import WindowStyle
+
+    bridge, backend = make()
+    with backend:
+        window = backend.create_window(40, 10, style=WindowStyle(activates=False))
+        assert bridge.specs[-1]["focusable"] is False
+        backend.deliver(json.dumps({"type": "gamepad", "button": "y", "mods": {}}), window.window_id)
+        event = backend._queue.get_nowait()
+    assert isinstance(event, Event) and event.key == "north"   # a main-window event

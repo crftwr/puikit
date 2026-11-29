@@ -31,7 +31,7 @@ from typing import Any
 from ..backend import CapabilityNotSupported, WindowHandle, WindowStyle
 from ..capability import CapabilityProfile
 from ..event import Event, EventType
-from ..gamepad import ANDROID_LAYOUTS, DEFAULT_MEANINGS, GamepadMap
+from ..gamepad import GamepadMap
 from .web_backend import (_BROWSER_IMAGE_FORMATS, _FONT_DIR, _TICK, _WAKE, PROFILE_WEB, WebBackend,
                           _asset_id, _encode_raster, _modifier_names, translate_key)
 
@@ -97,6 +97,7 @@ class AndroidWindowHandle(WindowHandle):
         self.canvas_px: tuple[float, float] | None = None
         self.pending_key_t: float | None = None
         self.sized = threading.Event()
+        self.activates = True
         self._closed = False
 
     def close(self) -> None:
@@ -164,9 +165,10 @@ class AndroidBackend(WebBackend):
         # frame so the View can log key-to-draw latency (Phase 0 measurement).
         self._pending_key_t: float | None = None
         #: Gamepad buttons: Android button name -> physical position -> key
-        #: (puikit.gamepad). The defaults for now; another layout or meaning
-        #: table is a different GamepadMap here, nothing else.
-        self.gamepad = GamepadMap(ANDROID_LAYOUTS["xbox"], DEFAULT_MEANINGS)
+        #: (puikit.gamepad), with the held gamepad modifiers. The default
+        #: tables for now; another layout or key table is a different
+        #: GamepadMap here, nothing else.
+        self.gamepad = GamepadMap()
         self._windows: dict[str, AndroidWindowHandle] = {}
         # The main window's per-surface state while a secondary window is the
         # render target (see _window_scope); None in _active is the main window.
@@ -228,18 +230,22 @@ class AndroidBackend(WebBackend):
           exists.
 
         ``width`` is ignored on Android: a window takes its display's (or the
-        main screen's) full width. ``title`` and ``style`` are accepted and
-        ignored - there is no window frame to apply them to.
+        main screen's) full width, and ``title`` has no frame to go in. Of
+        ``style``, ``activates=False`` is honored: the window never takes
+        keyboard focus (touch still reaches it), so keys keep going to the main
+        window - a touch control surface on the other screen.
         """
         self._assert_ui_thread("create_window")
         if display not in self.WINDOW_DISPLAYS:
             raise ValueError(f"display must be one of {self.WINDOW_DISPLAYS!r}, not {display!r}")
         window_id = f"w{len(self._windows) + 1}"
-        spec = {"display": display, "h": height * self._base_h}
+        activates = style.activates if style is not None else True
+        spec = {"display": display, "h": height * self._base_h, "focusable": bool(activates)}
         bridge = self._bridge.openWindow(window_id, json.dumps(spec))
         if bridge is None:
             raise CapabilityNotSupported("multi_window")
         window = AndroidWindowHandle(self, window_id, bridge)
+        window.activates = bool(activates)
         self._windows[window_id] = window
         window.transport.send(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
         window.sized.wait(timeout=15.0)
@@ -262,6 +268,11 @@ class AndroidBackend(WebBackend):
             if changed:
                 event = Event(type=EventType.RESIZE)
         elif kind in ("key", "gamepad"):
+            if not window.activates:
+                # A window that takes no keyboard focus passes keys on to the
+                # main window (the platform may still have sent it some).
+                self._on_message(text)
+                return
             if "t" in msg:
                 window.pending_key_t = float(msg["t"])
             event = self._key_event(msg)
@@ -358,18 +369,28 @@ class AndroidBackend(WebBackend):
 
     def _key_event(self, msg: dict) -> Event | None:
         """A ``key`` message (a keyboard key, by its browser name) or a
-        ``gamepad`` one (a button, by its Android name: ``"a"``, ``"l2"``) as
-        a KEY event. A gamepad button goes through :attr:`gamepad` - layout,
-        then meanings - and carries its physical position in
-        ``hints["gamepad"]`` for an app that wants to tell it from the keyboard."""
+        ``gamepad`` one (a button by its Android name - ``"a"``, ``"l1"``,
+        ``"dpad_down"`` - going down, or up with ``"up": true``) as a KEY
+        event, or None.
+
+        A gamepad button goes through :attr:`gamepad`: layout, then the key
+        table, with L1 / R1 held as gamepad modifiers. What comes out is a
+        keyboard key (``enter``, ``pagedown``) or, for a combination the table
+        does not list, the position itself with the held gamepad modifiers in
+        ``modifiers`` beside any keyboard ones (``dpad_left`` + ``l1``). Its
+        position rides in ``hints["gamepad"]``."""
         mods = msg.get("mods", {})
         if msg.get("type") != "gamepad":
             return translate_key(msg.get("key", ""), mods)
         button = str(msg.get("button", ""))
-        key = self.gamepad.key(button)
-        if key is None:
+        if msg.get("up"):
+            self.gamepad.release(button)
             return None
-        return Event(type=EventType.KEY, key=key, modifiers=_modifier_names(mods),
+        pressed = self.gamepad.press(button)
+        if pressed is None:
+            return None
+        key, held = pressed
+        return Event(type=EventType.KEY, key=key, modifiers=_modifier_names(mods) | held,
                      hints={"gamepad": self.gamepad.position(button)})
 
     # --- images ------------------------------------------------------------
