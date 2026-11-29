@@ -647,3 +647,29 @@ class TestResizeCursors:
         assert cursors["nwse-resize"] == cursors["nw-resize"] == cursors["se-resize"]
         assert cursors["nesw-resize"] == cursors["ne-resize"] == cursors["sw-resize"]
         assert cursors["nwse-resize"] != cursors["nesw-resize"]
+
+
+class TestMainPanelRenderedFromAWindowHandler:
+    """A main-window Panel rendered while a secondary window's dispatch is on
+    the stack (a button in one window updating another) draws into the main
+    window, not into the window being dispatched."""
+
+    def test_render_targets_the_main_window(self):
+        from puikit import Panel
+        from puikit.widgets import Label
+
+        backend = MemoryBackend(width=30, height=4)
+        with backend:
+            main = Panel(backend)
+            status = Label("before")
+            main.add(status, x=0, y=0, w=20, h=1)
+            main.render()
+            window = backend.create_window(30, 4)
+            Panel(backend, window=window).render()
+
+            with backend._window_scope(window):  # as the window's dispatch does
+                status.text = "after"
+                main.render()
+
+            assert backend.snapshot()[0].startswith("after")
+            assert "after" not in "".join("".join(row) for row in window.snapshot())
