@@ -1,0 +1,321 @@
+"""Android backend (prototype, XeFM Pocket Phase 0 - crftwr/xefm#1059).
+
+The web backend's shape with the browser replaced by an Android View: Python
+keeps the display list and does every base-unit -> pixel and font decision
+(:class:`~puikit.backends.web_backend.WebBackend`), and a Kotlin replayer paints
+the resulting ops on an ``android.graphics.Canvas``. Only the transport differs:
+
+- frames go out through ``bridge.onMessage(json)``, a method of a JVM object the
+  app hands in (Chaquopy makes it callable from Python);
+- input comes back as the same normalized JSON messages ``client.js`` sends,
+  through :meth:`AndroidBackend.deliver`, called from the Android main thread.
+
+The Kotlin half lives with the app for now; it moves into PuiKit once the shape
+settles (as ``web/client.js`` lives with the web backend).
+
+Coordinates are in density-independent pixels (dp), which play the role of CSS
+pixels here: the View scales its canvas by the display density.
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any
+
+from ..backend import CapabilityNotSupported, WindowHandle, WindowStyle
+from ..capability import CapabilityProfile
+from ..event import Event, EventType
+from .web_backend import (_FONT_DIR, _TICK, _WAKE, PROFILE_WEB, WebBackend, _modifier_names,
+                          translate_key)
+
+PROFILE_ANDROID = CapabilityProfile(
+    {
+        **PROFILE_WEB,
+        # No WebGL here: the Kotlin replayer has no shader pass yet.
+        "background_shader": False,
+        "post_effects": False,
+        "ime": False,
+        "hover": False,
+        "pointer_shape": False,
+        "os_open": False,
+        "touch": True,
+        "virtual_keyboard": True,
+        "gamepad": True,
+        # create_window() opens a surface on the secondary display (an Android
+        # Presentation) - the bottom screen of a dual-screen handheld.
+        "multi_window": True,
+    }
+)
+
+#: Gamepad buttons arrive as their own key names (``gamepad_a``, ``gamepad_l1``,
+#: ...): a gamepad A is not Enter. What they do is the app's keymap's business.
+_GAMEPAD_PREFIX = "gamepad_"
+
+
+class _BridgeTransport:
+    """Stands in for the web backend's ``WebServer``: the only two calls the
+    backend makes on its transport are ``send`` and ``close``."""
+
+    def __init__(self, bridge: Any):
+        self._bridge = bridge
+
+    def send(self, text: str) -> None:
+        self._bridge.onMessage(text)
+
+    def close(self) -> None:
+        pass
+
+
+class _Surface:
+    """The main window's parked per-surface state (a window handle carries its
+    own copy of the same four fields)."""
+
+    def __init__(self) -> None:
+        self.back: list[tuple] = []
+        self.canvas_px: tuple[float, float] | None = None
+        self.transport: Any = None
+        self.pending_key_t: float | None = None
+
+
+class AndroidWindowHandle(WindowHandle):
+    """A secondary surface: a View on another display, with its own display
+    list, size and transport. The backend swaps these in while the window is
+    the render target (:meth:`AndroidBackend._window_scope`)."""
+
+    def __init__(self, backend: "AndroidBackend", window_id: str, bridge: Any):
+        self._backend = backend
+        self.window_id = window_id
+        self.transport = _BridgeTransport(bridge)
+        self.back: list[tuple] = []
+        self.canvas_px: tuple[float, float] | None = None
+        self.pending_key_t: float | None = None
+        self.sized = threading.Event()
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.transport.send(json.dumps({"type": "close"}))
+            self._backend._windows.pop(self.window_id, None)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def size_units(self) -> tuple[float, float]:
+        if self.canvas_px is None:
+            return (0.0, 0.0)
+        b = self._backend
+        return (self.canvas_px[0] / b._base_w, self.canvas_px[1] / b._base_h)
+
+
+class AndroidBackend(WebBackend):
+    PROFILE = PROFILE_ANDROID
+
+    def __init__(self, bridge: Any, width: int = 80, height: int = 24, **kwargs: Any):
+        kwargs.setdefault("open_browser", False)
+        super().__init__(width=width, height=height, **kwargs)
+        self._bridge = bridge
+        # uptimeMillis of the newest key not yet drawn, carried on the next
+        # frame so the View can log key-to-draw latency (Phase 0 measurement).
+        self._pending_key_t: float | None = None
+        self._windows: dict[str, AndroidWindowHandle] = {}
+        # The main window's per-surface state while a secondary window is the
+        # render target (see _window_scope); None in _active is the main window.
+        self._main_surface = _Surface()
+        self._active: AndroidWindowHandle | None = None
+
+    @property
+    def font_dir(self) -> str:
+        """Where the bundled font files live; the View loads the same files."""
+        return _FONT_DIR
+
+    # --- lifecycle ---------------------------------------------------------
+
+    def open(self) -> None:
+        self._note_ui_thread()
+        self._quit = False
+        self._server = _BridgeTransport(self._bridge)  # type: ignore[assignment]
+        self._main_surface.transport = self._server
+        self._on_connect()
+        # The View answers with a "resize" carrying its size in dp; wait for it
+        # so the first render() lays out for the real surface.
+        self._bridge.onMessage(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
+        self._connected.wait(timeout=15.0)
+
+    # --- input -------------------------------------------------------------
+
+    def deliver(self, text: str, window_id: str | None = None) -> None:
+        """Hand one input message from a View to the backend. Thread-safe: it
+        only parses and enqueues. ``window_id`` names a secondary window; None
+        is the main window."""
+        if window_id is None or window_id == "main":
+            self._on_message(text)
+            return
+        window = self._windows.get(window_id)
+        if window is not None:
+            self._on_window_message(window, text)
+
+    # --- secondary windows -------------------------------------------------
+
+    def create_window(self, width: int, height: int, title: str = "",
+                      style: WindowStyle | None = None) -> WindowHandle:
+        """Open a surface on the secondary display. The app's bridge decides
+        where it goes (``bridge.openWindow(id)`` returns that surface's bridge,
+        or None when there is nowhere to put it)."""
+        self._assert_ui_thread("create_window")
+        window_id = f"w{len(self._windows) + 1}"
+        bridge = self._bridge.openWindow(window_id)
+        if bridge is None:
+            raise CapabilityNotSupported("multi_window")
+        window = AndroidWindowHandle(self, window_id, bridge)
+        self._windows[window_id] = window
+        window.transport.send(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
+        window.sized.wait(timeout=15.0)
+        return window
+
+    def _on_window_message(self, window: AndroidWindowHandle, text: str) -> None:
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        kind = msg.get("type")
+        event: Event | None = None
+        if kind == "resize":
+            new_px = (float(msg.get("w", 0)) or 1.0, float(msg.get("h", 0)) or 1.0)
+            changed = new_px != window.canvas_px
+            window.canvas_px = new_px
+            if not window.sized.is_set():
+                window.sized.set()
+                return
+            if changed:
+                event = Event(type=EventType.RESIZE)
+        elif kind == "key":
+            if "t" in msg:
+                window.pending_key_t = float(msg["t"])
+            key = msg.get("key", "")
+            if key.startswith(_GAMEPAD_PREFIX):
+                event = Event(type=EventType.KEY, key=key,
+                              modifiers=_modifier_names(msg.get("mods", {})))
+            else:
+                event = translate_key(key, msg.get("mods", {}))
+        elif kind == "mouse":
+            event = self._mouse_event(msg)
+        if event is not None:
+            self._queue.put((window, event))
+
+    @contextmanager
+    def _window_scope(self, window: WindowHandle | None):
+        """Make ``window`` (None: the main window) the render target. The web
+        backend keeps one surface's state in ``_back`` / ``_canvas_px`` /
+        ``_server`` / ``_pending_key_t``; each surface's copy lives in its
+        :class:`_Surface` while another one is active, and is swapped in here."""
+        target = window if isinstance(window, AndroidWindowHandle) else None
+        previous = self._active
+        if target is previous:
+            yield
+            return
+        self._park(previous)
+        self._load(target)
+        try:
+            yield
+        finally:
+            self._park(target)
+            self._load(previous)
+
+    def _surface(self, window: "AndroidWindowHandle | None") -> Any:
+        return self._main_surface if window is None else window
+
+    def _park(self, window: "AndroidWindowHandle | None") -> None:
+        s = self._surface(window)
+        s.back, s.pending_key_t = self._back, self._pending_key_t
+
+    def _load(self, window: "AndroidWindowHandle | None") -> None:
+        s = self._surface(window)
+        self._back, self._pending_key_t = s.back, s.pending_key_t
+        self._canvas_px = s.canvas_px
+        self._server = s.transport  # type: ignore[assignment]
+        self._active = window
+
+    def _handle_resize(self, msg: dict) -> None:
+        # The web backend's resize, but recorded on the main surface: it
+        # arrives on the input thread, possibly while a secondary window is the
+        # render target, whose live size must not be overwritten.
+        new_px = (float(msg.get("w", 0)) or 1.0, float(msg.get("h", 0)) or 1.0)
+        changed = new_px != self._main_surface.canvas_px
+        self._main_surface.canvas_px = new_px
+        if self._active is None:
+            self._canvas_px = new_px
+        first = not self._connected.is_set()
+        self._connected.set()
+        if not first and changed:
+            self._queue.put(Event(type=EventType.RESIZE))
+
+    def _drain(self, first: Any, handler: Any) -> None:
+        """The web backend's drain, plus (window, event) pairs routed to that
+        window's on_event (a bound Panel scopes its own dispatch + render)."""
+        handler = self._watch_handler(handler)
+        items = [first]
+        while True:
+            try:
+                items.append(self._queue.get_nowait())
+            except queue.Empty:
+                break
+        tick = False
+        for item in items:
+            if item is _TICK:
+                tick = True
+            elif item is _WAKE:
+                pass
+            elif isinstance(item, Event):
+                handler(item)
+            elif isinstance(item, tuple) and len(item) == 2:
+                window, event = item
+                if window.on_event is not None and not window.closed:
+                    window.on_event(event)
+        if tick and not self._quit:
+            self._run_ticks()
+
+    def _on_message(self, text: str) -> None:
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return
+        if msg.get("type") == "key":
+            if "t" in msg:
+                self._pending_key_t = float(msg["t"])
+            key = msg.get("key", "")
+            if key.startswith(_GAMEPAD_PREFIX):
+                self._queue.put(Event(type=EventType.KEY, key=key,
+                                      modifiers=_modifier_names(msg.get("mods", {}))))
+                return
+            event = translate_key(key, msg.get("mods", {}))
+            if event is not None:
+                self._queue.put(event)
+            return
+        super()._on_message(text)
+
+    # --- output ------------------------------------------------------------
+
+    def present(self) -> None:
+        frame, self._back = self._back, []
+        server = self._server
+        if server is None:
+            return
+        t0 = time.perf_counter()
+        ops = self._serialize(frame)
+        w, h = self._canvas_px or (
+            self._initial_size[0] * self._base_w,
+            self._initial_size[1] * self._base_h,
+        )
+        msg: dict[str, Any] = {"type": "frame", "w": w, "h": h, "ops": ops,
+                               "ser_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+        if self._pending_key_t is not None:
+            msg["key_t"] = self._pending_key_t
+            self._pending_key_t = None
+        server.send(json.dumps(msg))

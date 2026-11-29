@@ -103,6 +103,10 @@ def create_backend(name: str, **kwargs) -> Backend:
         from .web_backend import WebBackend
 
         return WebBackend(**kwargs)
+    if name == "android":
+        from .android_backend import AndroidBackend
+
+        return AndroidBackend(**kwargs)
     if name == "macos":
         try:
             from .macos_backend import MacOSBackend
