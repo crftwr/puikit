@@ -44,7 +44,9 @@ PROFILE_ANDROID = CapabilityProfile(
         "ime": False,
         "hover": False,
         "pointer_shape": False,
-        "os_open": False,
+        # open_url hands a URL or a file to another app (an intent).
+        "os_open": True,
+        "system_notifications": True,
         "touch": True,
         "virtual_keyboard": True,
         "gamepad": True,
@@ -375,6 +377,11 @@ class AndroidBackend(WebBackend):
             # them at start and when one comes or goes).
             self._screens = [(float(w), float(h)) for w, h in msg.get("screens", [])]
             return
+        if msg.get("type") == "notification_clicked":
+            callback = getattr(self, "_notify_click", None)
+            if callback is not None:
+                self.call_later(0, callback)  # on the UI thread
+            return
         if msg.get("type") == "visibility":
             # The activity started or stopped (Back, Home, another app).
             self._main_visible = bool(msg.get("visible", True))
@@ -388,6 +395,58 @@ class AndroidBackend(WebBackend):
 
     _main_visible = True
     _screens: list[tuple[float, float]] = []
+
+    # --- the platform: other apps, the clipboard, notifications, the IME -----
+
+    def open_url(self, url: str) -> bool:
+        """Hand ``url`` - a link, or a file path - to the app Android picks
+        (an intent; a file goes through the app's FileProvider)."""
+        self._bridge.onMessage(json.dumps({"type": "open_url", "url": url}))
+        return True
+
+    def get_clipboard(self) -> str:
+        try:
+            return str(self._bridge.getClipboard() or "")
+        except Exception:  # an app bridge without the call
+            return super().get_clipboard()
+
+    def set_clipboard(self, text: str) -> None:
+        super().set_clipboard(text)
+        self._bridge.onMessage(json.dumps({"type": "clipboard", "text": text}))
+
+    def post_notification(self, title: str, text: str = "", on_click=None) -> bool:
+        """An Android notification; a tap on it brings the app forward
+        (``on_click`` runs then)."""
+        self._notify_click = on_click
+        self._bridge.onMessage(json.dumps({"type": "notify", "title": title, "text": text}))
+        return True
+
+    def set_soft_keyboard(self, visible: bool) -> None:
+        self._bridge.onMessage(json.dumps({"type": "soft_keyboard", "visible": bool(visible)}))
+
+    _work: dict = {}
+    _work_seq = 0
+
+    def begin_background_work(self, label: str = "") -> Any:
+        """A foreground service while any work is under way, so Android does
+        not stop the app when it goes out of sight; ``label`` is its
+        notification's text."""
+        self._work_seq += 1
+        token = self._work_seq
+        self._work = {**self._work, token: label}
+        self._send_work()
+        return token
+
+    def end_background_work(self, token: Any) -> None:
+        if token in self._work:
+            self._work = {k: v for k, v in self._work.items() if k != token}
+            self._send_work()
+
+    def _send_work(self) -> None:
+        labels = [label for label in self._work.values() if label]
+        self._bridge.onMessage(json.dumps({"type": "background_work",
+                                           "active": bool(self._work),
+                                           "text": labels[-1] if labels else ""}))
 
     def screen_frames(self) -> list:
         """[(frame, visible_frame)] per screen, main screen first, in dp: the
@@ -423,9 +482,9 @@ class AndroidBackend(WebBackend):
             return translate_key(msg.get("key", ""), mods)
         button = str(msg.get("button", ""))
         if msg.get("up"):
-            self.gamepad.release(button)
-            return None
-        pressed = self.gamepad.press(button)
+            pressed = self.gamepad.release(button)
+        else:
+            pressed = self.gamepad.press(button)
         if pressed is None:
             return None
         key, held = pressed

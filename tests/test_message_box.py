@@ -346,3 +346,12 @@ def test_a_plain_message_that_fits_is_left_as_written(backend):
     box = show_message_box(panel, "One line.\nAnother.", buttons=("OK",))
     assert box._lines() == ["One line.", "Another."]
 
+
+
+def test_press_answers_the_box_from_elsewhere(backend):
+    results = []
+    panel = Panel(backend)
+    box = show_message_box(panel, "Run it?", buttons=("Allow", "Deny"), on_result=results.append)
+    assert not box.press("Maybe")
+    assert box.press("Deny")
+    assert results == ["Deny"] and panel._layers == []

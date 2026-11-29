@@ -1038,6 +1038,31 @@ class Backend(ABC):
         self.set_clipboard(url)
         return False
 
+    # --- touch devices --------------------------------------------------------
+
+    def set_soft_keyboard(self, visible: bool) -> None:
+        """Show (or hide) the platform's on-screen keyboard - its IME, with
+        whatever input methods the user has, kana-kanji conversion included -
+        for the text widget that has focus (capability "virtual_keyboard").
+        What it types arrives as committed characters and
+        ``IME_COMPOSITION`` preedit, as from a desktop IME. An app with an
+        on-screen keyboard of its own calls it only when the user asks for
+        the platform's. The default no-ops."""
+
+    # --- work that must go on out of sight ----------------------------------
+
+    def begin_background_work(self, label: str = "") -> Any:
+        """Tell the platform that work is under way which must go on while
+        the app is out of sight - a copy, a download: on Android a foreground
+        service (the app keeps running, with ``label`` in its notification),
+        and on a desktop what keeps the process from being throttled. Returns
+        a token for :meth:`end_background_work`; the work ends when every
+        token has. The default does nothing and returns None."""
+        return None
+
+    def end_background_work(self, token: Any) -> None:
+        """The work :meth:`begin_background_work` announced is over."""
+
     # --- drag source (capability "os_drag_drop"; Panel gates the calls) ------
 
     def begin_file_drag(

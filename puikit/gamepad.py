@@ -19,8 +19,10 @@ plain table:
    like ``Alt-LEFT``).
 
 **Gamepad modifiers.** L1 and R1 act as modifiers: held, they change what the
-next button means, and alone they produce no key. A combination is written
-modifier first, ``l1-dpad_down``, ``l1-r1-north``.
+next button means. Pressed and released alone - no other button in between -
+one is a key of its own, ``l1`` / ``r1``, on the release (an app can step
+through its tabs with them). A combination is written modifier first,
+``l1-dpad_down``, ``l1-r1-north``.
 
 Neither table is user-configurable yet. A backend holds a :class:`GamepadMap`
 built from the defaults, so a setting later only hands it other tables.
@@ -102,6 +104,9 @@ class GamepadMap:
         self.layout = {**FIXED_BUTTONS, **layout}
         self.keys = dict(keys)
         self.held: set[str] = set()
+        #: Modifiers held with no other button pressed since they went down:
+        #: released, each is a key of its own.
+        self._alone: set[str] = set()
 
     def position(self, button: str) -> str | None:
         """The physical position of a platform button, None when unknown."""
@@ -117,14 +122,23 @@ class GamepadMap:
             return None
         if position in MODIFIERS:
             self.held.add(position)
+            self._alone = {position} if len(self.held) == 1 else set()
             return None
+        self._alone.clear()
         key = self.keys.get(combination(self.held, position))
         if key is not None:
             return key, frozenset()
         return position, frozenset(self.held)
 
-    def release(self, button: str) -> None:
-        """A button went up: a modifier stops being held."""
+    def release(self, button: str) -> tuple[str, frozenset[str]] | None:
+        """A button went up: a modifier stops being held. One pressed and
+        released alone is delivered now, as ``(its position, no modifiers)``
+        through the key table like any press; None otherwise."""
         position = self.position(button)
-        if position in MODIFIERS:
-            self.held.discard(position)
+        if position not in MODIFIERS:
+            return None
+        self.held.discard(position)
+        if position not in self._alone:
+            return None
+        self._alone.discard(position)
+        return self.keys.get(position, position), frozenset()

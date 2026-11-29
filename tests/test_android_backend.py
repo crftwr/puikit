@@ -321,3 +321,23 @@ def test_screens_and_a_docked_window_resize():
         window.resize_to_px(768, 120)
         child = bridge.children[window.window_id]
         assert {"type": "resize_to", "w": 768.0, "h": 120.0} in child.messages
+
+
+def test_platform_calls_go_to_the_app():
+    bridge, backend = make()
+    bridge.clipboard = "from android"
+    bridge.getClipboard = lambda: bridge.clipboard
+    with backend:
+        assert backend.capabilities.supports("os_open")
+        assert backend.open_url("/sdcard/a.pdf")
+        backend.set_clipboard("copied")
+        backend.post_notification("Copy done", "3 files")
+        backend.set_soft_keyboard(True)
+        token = backend.begin_background_work("Copying")
+        backend.end_background_work(token)
+        assert backend.get_clipboard() == "from android"
+    kinds = [m["type"] for m in bridge.messages]
+    for kind in ("open_url", "clipboard", "notify", "soft_keyboard"):
+        assert kind in kinds
+    work = [m for m in bridge.messages if m["type"] == "background_work"]
+    assert [w["active"] for w in work] == [True, False] and work[0]["text"] == "Copying"

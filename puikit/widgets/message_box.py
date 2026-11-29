@@ -238,6 +238,16 @@ class MessageBox:
             self._button_x.append((bx, bx + w, by, by + bh))
             bx += w + _BUTTON_GAP
 
+    def press(self, button: str) -> bool:
+        """Answer the box with ``button`` (one of its labels) as a click on it
+        would: close it and report the label. For a second place that offers
+        the same choice - a touch panel's buttons, a remote control. False
+        when the box has no such button."""
+        if button not in self.buttons:
+            return False
+        self._close(self.buttons.index(button))
+        return True
+
     # --- events --------------------------------------------------------------
 
     def _close(self, index: int) -> None:

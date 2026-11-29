@@ -45,3 +45,17 @@ def test_the_layout_is_only_the_face_letters():
     gmap = GamepadMap({"a": EAST, "b": SOUTH, "x": NORTH, "y": WEST})
     assert gmap.press("a") == ("escape", frozenset())
     assert gmap.press("l2") == ("l2", frozenset())     # fixed buttons unaffected
+
+
+def test_a_modifier_tapped_alone_is_a_key_of_its_own():
+    from puikit.gamepad import GamepadMap
+    pad = GamepadMap()
+    assert pad.press("l1") is None
+    assert pad.release("l1") == ("l1", frozenset())
+    # Used as a modifier, it stays one: no key of its own on release.
+    pad.press("l1")
+    assert pad.press("dpad_down") == ("pagedown", frozenset())
+    assert pad.release("l1") is None
+    # Both shoulders together: neither is alone.
+    pad.press("l1"); pad.press("r1")
+    assert pad.release("r1") is None and pad.release("l1") is None
