@@ -115,13 +115,49 @@ class AndroidWindowHandle(WindowHandle):
         return (self.canvas_px[0] / b._base_w, self.canvas_px[1] / b._base_h)
 
 
+_default_bridge: Any = None
+_current: "AndroidBackend | None" = None
+
+
+def set_bridge(bridge: Any) -> None:
+    """Register the app's bridge for backends created without one.
+
+    The Android app's launcher calls this before handing control to the
+    Python app, so an app that picks its backend by name -
+    ``create_backend("android")`` or the ``"gui"`` alias - needs no
+    Android-specific argument."""
+    global _default_bridge
+    _default_bridge = bridge
+
+
+def deliver(text: str, window_id: str | None = None) -> None:
+    """Hand an input message to the backend most recently created - the
+    entry point for the app's Kotlin side, which knows windows by id but not
+    the Python objects behind them. Dropped while no backend exists yet."""
+    backend = _current
+    if backend is not None:
+        backend.deliver(text, window_id)
+
+
 class AndroidBackend(WebBackend):
     PROFILE = PROFILE_ANDROID
 
-    def __init__(self, bridge: Any, width: int = 80, height: int = 24, **kwargs: Any):
+    def __init__(self, bridge: Any = None, width: int = 80, height: int = 24, *,
+                 style: WindowStyle | None = None, frame_autosave_name: str | None = None,
+                 **kwargs: Any):
+        # style / frame_autosave_name: what an app passes the "gui" alias for a
+        # desktop window. Accepted and ignored, as the window-style contract
+        # asks of a backend without the capability: an Android window has no
+        # frame to style and no position to restore.
         kwargs.setdefault("open_browser", False)
         super().__init__(width=width, height=height, **kwargs)
+        if bridge is None:
+            bridge = _default_bridge
+        if bridge is None:
+            raise RuntimeError("AndroidBackend needs the app's bridge: pass bridge= or call set_bridge() first")
         self._bridge = bridge
+        global _current
+        _current = self
         # uptimeMillis of the newest key not yet drawn, carried on the next
         # frame so the View can log key-to-draw latency (Phase 0 measurement).
         self._pending_key_t: float | None = None

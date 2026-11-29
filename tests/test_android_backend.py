@@ -163,3 +163,38 @@ def test_display_option_reaches_the_app_with_the_height_in_dp():
             backend.create_window(40, 6, display="bottom")
     assert [s["display"] for s in bridge.specs] == [None, "main"]
     assert bridge.specs[1]["h"] == pytest.approx(6 * backend.base_pixel_size[1])
+
+
+def test_a_registered_bridge_serves_backends_created_by_name(monkeypatch):
+    from puikit.backends import android_backend
+
+    bridge = FakeBridge()
+    monkeypatch.setattr(android_backend, "_default_bridge", None)
+    with pytest.raises(RuntimeError):
+        create_backend("android")
+    android_backend.set_bridge(bridge)
+    backend = create_backend("android")
+    bridge.backend = backend
+    with backend:
+        Panel(backend).render()
+    assert bridge.frames
+
+
+def test_the_gui_alias_is_android_on_android(monkeypatch):
+    from puikit.backends import android_backend
+
+    monkeypatch.setattr("sys.platform", "android")
+    monkeypatch.setattr(android_backend, "_default_bridge", FakeBridge())
+    from puikit import WindowStyle
+
+    backend = create_backend("gui", style=WindowStyle(takes_first_click=True),
+                             frame_autosave_name="Main")  # desktop-only, ignored
+    assert isinstance(backend, AndroidBackend)
+
+
+def test_module_deliver_reaches_the_newest_backend():
+    from puikit.backends import android_backend
+
+    _, backend = make()
+    android_backend.deliver(json.dumps({"type": "key", "key": "gamepad_b", "mods": {}}))
+    assert backend._queue.get_nowait().key == "gamepad_b"

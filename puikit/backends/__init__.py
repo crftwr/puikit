@@ -45,11 +45,11 @@ def _pyobjc_hint(err: ImportError) -> str | None:
 
 def create_backend(name: str, **kwargs) -> Backend:
     """Create a backend by name: "curses", "vt", "macos", "windows" (alias
-    "win32"), "web" (aliases "webbrowser"/"browser"), "memory", or one of the
-    two platform aliases:
+    "win32"), "web" (aliases "webbrowser"/"browser"), "android" (prototype),
+    "memory", or one of the two platform aliases:
 
     * "gui" — the native GUI backend for the running platform (MacOSBackend on
-      darwin, WindowsBackend on win32).
+      darwin, AndroidBackend on android, WindowsBackend on win32).
     * "tui" — the terminal backend: VTBackend, on every platform.
 
     An app written against an alias runs unmodified on either platform, while
@@ -60,7 +60,8 @@ def create_backend(name: str, **kwargs) -> Backend:
     """
     name = name.lower()
     if name == "gui":
-        name = "macos" if sys.platform == "darwin" else "windows"
+        name = ("macos" if sys.platform == "darwin"
+                else "android" if sys.platform == "android" else "windows")
     if name == "tui":
         # The terminal counterpart of the "gui" alias: one name per *kind* of
         # backend, resolved to the implementation that fits — which is now the

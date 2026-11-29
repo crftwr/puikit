@@ -116,7 +116,8 @@ def _process_name(pid: int) -> str | None:
     global _libproc
     if pid <= 0:
         return None
-    if sys.platform.startswith("linux"):
+    # Android ("android" since Python 3.13) has the Linux kernel's /proc.
+    if sys.platform.startswith("linux") or sys.platform == "android":
         try:
             with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
                 return f.read().strip() or None
