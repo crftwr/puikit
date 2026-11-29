@@ -308,3 +308,16 @@ def test_hiding_the_main_window_sends_the_task_back_and_visibility_follows():
         assert not backend.is_main_window_visible()
         backend.deliver(json.dumps({"type": "visibility", "visible": True}))
         assert backend.is_main_window_visible()
+
+
+def test_screens_and_a_docked_window_resize():
+    bridge, backend = make()
+    with backend:
+        assert backend.screen_frames() == []
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432], [472, 411]]}))
+        assert backend.screen_frames() == [((0.0, 0.0, 768.0, 432.0), (0.0, 0.0, 768.0, 432.0)),
+                                           ((768.0, 0.0, 472.0, 411.0), (768.0, 0.0, 472.0, 411.0))]
+        window = backend.create_window(60, 12)
+        window.resize_to_px(768, 120)
+        child = bridge.children[window.window_id]
+        assert {"type": "resize_to", "w": 768.0, "h": 120.0} in child.messages

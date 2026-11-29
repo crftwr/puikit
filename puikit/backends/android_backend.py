@@ -110,6 +110,11 @@ class AndroidWindowHandle(WindowHandle):
     def closed(self) -> bool:
         return self._closed
 
+    def resize_to_px(self, w: float, h: float) -> None:
+        """A window docked under the main screen takes ``h`` (dp) of it; one
+        on a screen of its own fills that screen and ignores this."""
+        self.transport.send(json.dumps({"type": "resize_to", "w": float(w), "h": float(h)}))
+
     @property
     def size_units(self) -> tuple[float, float]:
         if self.canvas_px is None:
@@ -365,6 +370,11 @@ class AndroidBackend(WebBackend):
             if event is not None:
                 self._queue.put(event)
             return
+        if msg.get("type") == "displays":
+            # Each screen's size in dp, the main one first (the app reports
+            # them at start and when one comes or goes).
+            self._screens = [(float(w), float(h)) for w, h in msg.get("screens", [])]
+            return
         if msg.get("type") == "visibility":
             # The activity started or stopped (Back, Home, another app).
             self._main_visible = bool(msg.get("visible", True))
@@ -377,6 +387,17 @@ class AndroidBackend(WebBackend):
     # keeps running; the launcher or Recents brings it back).
 
     _main_visible = True
+    _screens: list[tuple[float, float]] = []
+
+    def screen_frames(self) -> list:
+        """[(frame, visible_frame)] per screen, main screen first, in dp: the
+        main screen at the origin and each other one to its right (Android
+        gives screens no relative position)."""
+        frames, x = [], 0.0
+        for w, h in self._screens:
+            frames.append(((x, 0.0, w, h), (x, 0.0, w, h)))
+            x += w
+        return frames
 
     def hide_main_window(self) -> None:
         self._main_visible = False
