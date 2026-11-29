@@ -14,10 +14,13 @@ The model carries everything a menu needs and nothing about how it looks:
   evaluated each time the menu opens, so items enable/disable on custom
   conditions without the app rebuilding the tree.
 - ``mnemonic`` — the letter that picks the item from the keyboard (Alt+F for
-  File). By default it is the label's first letter; an app whose labels are
-  not in Latin script (a Japanese UI) names it, and the backends that show
-  mnemonics write it after the label the way Windows does in such languages:
-  ``ファイル(F)``, ``コピー(C)…``. macOS shows none.
+  File). By default it is the label's first letter. An app names another one
+  when two items would share a first letter (Spanish Archivo and Ayuda: Ayuda
+  takes ``u``), or when its labels are not in an alphabet at all (a Japanese
+  UI). A letter the label contains is its mnemonic where it stands - Win32
+  marks it ``Ay&uda``; one it does not contain is written after the label
+  the way Windows does in such languages: ``ファイル(F)``, ``コピー(C)…``.
+  macOS shows none.
 - ``MenuSeparator`` (and the shared ``SEPARATOR`` instance) — a divider line
   between groups of items.
 - ``Menu`` — an ordered list of items and separators, with an optional title
@@ -70,15 +73,25 @@ class MenuItem:
             return self.mnemonic[:1].lower()
         return self.label.lstrip()[:1].lower()
 
+    def mnemonic_index(self) -> int | None:
+        """Where in the label the mnemonic stands: the first occurrence of the
+        letter (case-insensitive), the label's first letter when no mnemonic is
+        named, or None when the label does not contain it."""
+        if not self.mnemonic:
+            stripped = self.label.lstrip()
+            return len(self.label) - len(stripped) if stripped else None
+        index = self.label.lower().find(self.mnemonic[:1].lower())
+        return index if index >= 0 else None
+
     def mnemonic_label(self) -> str:
         """The label as a menu that shows mnemonics draws it: unchanged when the
-        mnemonic is the label's own first letter, else with ``(M)`` after it,
-        ahead of a trailing ellipsis - ``コピー(C)…`` - as Windows writes a
-        mnemonic its label does not contain."""
+        label contains its mnemonic (``Ayuda`` picked by ``u``), else with
+        ``(M)`` after it, ahead of a trailing ellipsis - ``コピー(C)…`` - as
+        Windows writes a mnemonic its label does not contain."""
         if not self.mnemonic:
             return self.label
         letter = self.mnemonic[:1]
-        if self.label.lstrip()[:1].lower() == letter.lower():
+        if self.mnemonic_index() is not None:
             return self.label
         for tail in ("…", "..."):
             if self.label.endswith(tail):
