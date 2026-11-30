@@ -14,7 +14,7 @@ import logging
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntFlag
@@ -1339,13 +1339,48 @@ class Backend(ABC):
         """
         return ScreenMarker()
 
+    #: The key this backend reads in ``platform_options`` (see
+    #: :meth:`create_window`): the name :func:`create_backend` takes for it.
+    #: Empty for a backend that takes no platform options.
+    PLATFORM_NAME = ""
+
     def create_window(self, width: int, height: int, title: str = "",
-                      style: "WindowStyle | None" = None) -> WindowHandle:
+                      style: "WindowStyle | None" = None, *,
+                      platform_options: "Mapping[str, Mapping[str, Any]] | None" = None,
+                      ) -> WindowHandle:
         """Create a secondary window (base units). UI-thread-only. The main
         window (the backend itself) must be open first — secondary windows
         share its base unit and fonts. Bind a Panel with
-        ``Panel(backend, window=handle)``."""
+        ``Panel(backend, window=handle)``.
+
+        ``platform_options`` holds what only one platform understands, keyed
+        by the platform's backend name, so an app passes the same dict to
+        every backend and each reads its own entry, ignoring the others::
+
+            backend.create_window(40, 8, platform_options={
+                "android": {"display": "main"},
+            })
+
+        A backend refuses an option it does not know in its own entry
+        (``ValueError``), so a misspelling does not pass unnoticed. Which
+        options each backend takes is in its ``create_window``."""
         raise CapabilityNotSupported("multi_window")
+
+    def _own_platform_options(self, platform_options, known: tuple[str, ...]) -> dict:
+        """This backend's entry of ``platform_options`` (empty when there is
+        none), checked against the option names it takes."""
+        if platform_options is None:
+            return {}
+        if not isinstance(platform_options, Mapping):
+            raise TypeError("platform_options must be a mapping of platform name to options")
+        own = platform_options.get(self.PLATFORM_NAME) if self.PLATFORM_NAME else None
+        if own is None:
+            return {}
+        unknown = sorted(set(own) - set(known))
+        if unknown:
+            raise ValueError(f"unknown {self.PLATFORM_NAME} window option(s): {', '.join(unknown)}"
+                             f" (known: {', '.join(known) or 'none'})")
+        return dict(own)
 
     @contextmanager
     def _window_scope(self, window: WindowHandle | None):

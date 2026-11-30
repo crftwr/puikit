@@ -119,6 +119,15 @@ win.on_close = ...                       # user clicked close
 
 - `create_window` is UI-thread-only and requires the backend to be open
   (secondary windows share the main window's base unit and fonts).
+- What only one platform understands goes in `platform_options`, keyed by
+  the backend's name (`create_backend`'s, e.g. `"android"`). Each backend
+  reads its own entry and ignores the others, so one call serves every
+  platform; an unknown option in a backend's own entry is a `ValueError`.
+  Today only Android takes one - `{"android": {"display": "main" |
+  "secondary"}}`, which screen of a dual-screen device the window goes to
+  (left out: the second screen where there is one, else docked along the
+  bottom of the main one). A desktop window's monitor is not a platform
+  option: it is the window's position, which every backend understands.
 - A bound Panel installs itself as `win.on_event` (dispatch + render) unless
   the app set its own handler first.
 - Per-window fidelity today: each secondary window has its own display list,

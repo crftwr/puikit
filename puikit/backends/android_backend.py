@@ -218,14 +218,17 @@ class AndroidBackend(WebBackend):
     #: Accepted values of create_window's ``display``.
     WINDOW_DISPLAYS = (None, "secondary", "main")
 
+    PLATFORM_NAME = "android"
+
     def create_window(self, width: int, height: int, title: str = "",
                       style: WindowStyle | None = None, *,
-                      display: str | None = None) -> WindowHandle:
+                      platform_options=None) -> WindowHandle:
         """Open a secondary window: on a dual-screen device, the other screen.
 
-        ``display`` is Android's own optional argument (other backends do not
-        take it); left out, the window goes where a second window best fits
-        the device, so an app calls ``create_window`` the same everywhere:
+        Left to itself the window goes where a second window best fits the
+        device, so an app calls ``create_window`` the same everywhere. The one
+        Android option, in ``platform_options={"android": {"display": ...}}``,
+        says which screen:
 
         - ``None`` (default): the secondary (presentation) display when the
           device has one; otherwise docked along the bottom of the main
@@ -243,6 +246,7 @@ class AndroidBackend(WebBackend):
         window - a touch control surface on the other screen.
         """
         self._assert_ui_thread("create_window")
+        display = self._own_platform_options(platform_options, ("display",)).get("display")
         if display not in self.WINDOW_DISPLAYS:
             raise ValueError(f"display must be one of {self.WINDOW_DISPLAYS!r}, not {display!r}")
         window_id = f"w{len(self._windows) + 1}"

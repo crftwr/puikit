@@ -350,9 +350,13 @@ class MemoryBackend(Backend):
         self.tray_calls.append((title, menu, tooltip, image))
         self.tray_badges.append(badge)
 
+    PLATFORM_NAME = "memory"
+
     def create_window(self, width: int, height: int, title: str = "",
-                      style: WindowStyle | None = None) -> _MemoryWindowHandle:
+                      style: WindowStyle | None = None, *,
+                      platform_options=None) -> _MemoryWindowHandle:
         self._assert_ui_thread("create_window")
+        self._own_platform_options(platform_options, ())  # takes none yet
         handle = _MemoryWindowHandle(self, width, height, title, style)
         self.windows.append(handle)
         return handle

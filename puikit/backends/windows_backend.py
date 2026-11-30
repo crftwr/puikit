@@ -5013,12 +5013,16 @@ class WindowsBackend(Backend):
 
     # --- multi-window (capability "multi_window") --------------------------
 
+    PLATFORM_NAME = "windows"
+
     def create_window(self, width: int, height: int, title: str = "",
-                      style: WindowStyle | None = None) -> WinWindowHandle:
+                      style: WindowStyle | None = None, *,
+                      platform_options=None) -> WinWindowHandle:
         """A real secondary HWND sharing this backend's D3D device, device
         context, fonts and base unit. Bind a Panel with
         Panel(backend, window=handle)."""
         self._assert_ui_thread("create_window")
+        self._own_platform_options(platform_options, ())  # takes none yet
         if not self._hwnd or self._render_target is None:
             raise RuntimeError("open() the backend before create_window()")
 

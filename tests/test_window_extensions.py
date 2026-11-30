@@ -673,3 +673,19 @@ class TestMainPanelRenderedFromAWindowHandler:
 
             assert backend.snapshot()[0].startswith("after")
             assert "after" not in "".join("".join(row) for row in window.snapshot())
+
+
+def test_platform_options_are_read_per_platform():
+    """Each backend reads its own entry of platform_options and ignores the
+    others, so one dict serves every backend; an option it does not know in
+    its own entry is refused."""
+    backend = MemoryBackend()
+    backend.open()
+    try:
+        backend.create_window(10, 4, platform_options={"android": {"display": "main"}})
+        with pytest.raises(ValueError):
+            backend.create_window(10, 4, platform_options={"memory": {"display": "main"}})
+        with pytest.raises(TypeError):
+            backend.create_window(10, 4, platform_options=["android"])
+    finally:
+        backend.close()

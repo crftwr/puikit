@@ -2609,11 +2609,15 @@ class MacOSBackend(Backend):
         """The mark's size: what was asked for, or what the text needs."""
         return _screen_mark.size(spec, w, h)
 
+    PLATFORM_NAME = "macos"
+
     def create_window(self, width: int, height: int, title: str = "",
-                      style: WindowStyle | None = None) -> MacWindowHandle:
+                      style: WindowStyle | None = None, *,
+                      platform_options=None) -> MacWindowHandle:
         """A real secondary NSWindow sharing this backend's base unit and
         fonts. Bind a Panel with Panel(backend, window=handle)."""
         self._assert_ui_thread("create_window")
+        self._own_platform_options(platform_options, ())  # takes none yet
         if self._view is None:
             raise RuntimeError("open() the backend before create_window()")
 

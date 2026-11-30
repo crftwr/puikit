@@ -201,10 +201,14 @@ def test_display_option_reaches_the_app_with_the_height_in_dp():
     bridge, backend = make()
     with backend:
         backend.create_window(40, 10)
-        backend.create_window(40, 6, display="main")
+        backend.create_window(40, 6, platform_options={"android": {"display": "main"}})
         with pytest.raises(ValueError):
-            backend.create_window(40, 6, display="bottom")
-    assert [s["display"] for s in bridge.specs] == [None, "main"]
+            backend.create_window(40, 6, platform_options={"android": {"display": "bottom"}})
+        with pytest.raises(ValueError):    # a misspelt option name
+            backend.create_window(40, 6, platform_options={"android": {"dispaly": "main"}})
+        # Another platform's entry is not this backend's business.
+        backend.create_window(40, 6, platform_options={"windows": {"monitor": 2}})
+    assert [s["display"] for s in bridge.specs] == [None, "main", None]
     assert bridge.specs[1]["h"] == pytest.approx(6 * backend.base_pixel_size[1])
 
 
