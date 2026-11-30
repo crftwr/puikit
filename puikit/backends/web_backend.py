@@ -109,6 +109,9 @@ _DOM_KEYS = {
     "PageDown": "pagedown",
     "Insert": "insert",
     "ContextMenu": "apps",
+    # The platform's Back (Android's Back button or gesture, a browser's Back
+    # key): what it means - close what is on top, or leave - is the app's.
+    "BrowserBack": "back",
     **{f"F{i}": f"f{i}" for i in range(1, 13)},
 }
 
@@ -1179,6 +1182,16 @@ class WebBackend(Backend):
         if kind == "up":
             self._pressed_button = None
             return Event(EventType.MOUSE_UP, x=bx, y=by, button=button, modifiers=mods)
+        if kind == "cancel":
+            # The press stopped being one (a touch turned into a scroll or a
+            # long press; the DOM's pointercancel). A release off the window,
+            # so the Panel fires no click, flagged for a widget that tracks
+            # its own gesture and must not read the clamped point as a move.
+            if self._pressed_button is None:
+                return None
+            button, self._pressed_button = self._pressed_button, None
+            return Event(EventType.MOUSE_UP, x=-1e6, y=-1e6, button=button,
+                         modifiers=mods, hints={"cancel": True})
         if kind == "move":
             if self._pressed_button is not None:
                 return Event(EventType.MOUSE_DRAG, x=bx, y=by,

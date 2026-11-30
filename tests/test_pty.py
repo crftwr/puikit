@@ -50,6 +50,20 @@ def test_input_reaches_the_child():
     assert code == 0
 
 
+@pytest.mark.skipif(WINDOWS or not hasattr(os, "posix_openpt"),
+                    reason="the posix_openpt route is POSIX-only")
+def test_without_forkpty_the_child_still_gets_a_controlling_terminal(monkeypatch):
+    # Android's CPython has no os.forkpty; the fallback must give the same: a
+    # new session whose controlling terminal is the pty (/dev/tty opens).
+    monkeypatch.delattr(os, "forkpty", raising=False)
+    text, code = _run(["/bin/sh", "-c",
+                       "exec 3</dev/tty && echo ctty-ok; read l; echo got-$l; exit 4"],
+                      stdin=b"typed\r")
+    assert "ctty-ok" in text
+    assert "got-typed" in text
+    assert code == 4
+
+
 def test_close_hangs_up_a_running_child():
     done = threading.Event()
     argv = ["cmd.exe", "/d", "/q"] if WINDOWS else ["/bin/sh"]

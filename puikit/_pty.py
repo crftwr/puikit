@@ -116,7 +116,8 @@ def _process_name(pid: int) -> str | None:
     global _libproc
     if pid <= 0:
         return None
-    if sys.platform.startswith("linux"):
+    # Android ("android" since Python 3.13) has the Linux kernel's /proc.
+    if sys.platform.startswith("linux") or sys.platform == "android":
         try:
             with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
                 return f.read().strip() or None
@@ -139,6 +140,31 @@ def _process_name(pid: int) -> str | None:
 _libproc = None
 
 
+def _forkpty() -> tuple[int, int]:
+    """``os.forkpty``, or the same from its parts where Python was built
+    without it (Android: bionic has forkpty only from API 23, so its CPython
+    lacks ``os.forkpty`` and ``os.openpty`` but has ``posix_openpt``)."""
+    if hasattr(os, "forkpty"):
+        return os.forkpty()
+    master = os.posix_openpt(os.O_RDWR | os.O_NOCTTY)
+    try:
+        os.grantpt(master)
+        os.unlockpt(master)
+        name = os.ptsname(master)
+        pid = os.fork()
+    except BaseException:
+        os.close(master)
+        raise
+    if pid == 0:  # child: a new session with the pty as its terminal
+        try:
+            os.close(master)
+            os.login_tty(os.open(name, os.O_RDWR))
+        except BaseException:
+            os._exit(127)
+        return 0, -1
+    return pid, master
+
+
 class _PosixPty:
     def __init__(self, argv: list[str], *, cols: int, rows: int,
                  cwd: str | None, env: dict[str, str],
@@ -150,7 +176,7 @@ class _PosixPty:
         # at once. (A spawn-based launcher is the proper fix — see the report.)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
-            pid, fd = os.forkpty()
+            pid, fd = _forkpty()
         if pid == 0:  # child
             try:
                 if cwd:

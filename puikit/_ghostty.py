@@ -10,7 +10,8 @@ The library is optional. :func:`load` finds it, in order, at:
 1. ``_bin/`` inside the puikit package, where an application bundle puts the
    copy it ships (and ``scripts/fetch_libghostty.py`` puts one for a
    development checkout);
-2. the system's library path (``ctypes.util.find_library``).
+2. the system's library path (``ctypes.util.find_library``); on Android,
+   the app's own library path (the native libraries packed in its APK).
 
 Nothing per-user is searched, and no environment variable redirects it: the
 library is the one the app shipped, or one installed on the system.
@@ -472,6 +473,13 @@ def load():
     candidates = [os.path.join(bundled_dir(), n) for n in _lib_names()]
     found = ctypes.util.find_library("ghostty-vt")
     if found:
+        candidates.append(found)
+    if sys.platform == "android":
+        # An Android app ships native libraries in its APK (jniLibs), outside
+        # the Python tree, and find_library looks only in /system/lib64. A
+        # bare name makes dlopen search the app's own linker namespace - the
+        # app's library path, where the copy it shipped is.
+        found = "libghostty-vt.so"
         candidates.append(found)
     errors = []
     for path in candidates:

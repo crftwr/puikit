@@ -14,7 +14,7 @@ import logging
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntFlag
@@ -1038,6 +1038,38 @@ class Backend(ABC):
         self.set_clipboard(url)
         return False
 
+    # --- touch devices --------------------------------------------------------
+
+    def set_soft_keyboard(self, visible: bool) -> None:
+        """Show (or hide) the platform's on-screen keyboard - its IME, with
+        whatever input methods the user has, kana-kanji conversion included -
+        for the text widget that has focus (capability "virtual_keyboard").
+        What it types arrives as committed characters and
+        ``IME_COMPOSITION`` preedit, as from a desktop IME. An app with an
+        on-screen keyboard of its own calls it only when the user asks for
+        the platform's. The default no-ops."""
+
+    def hardware_keyboard(self) -> bool | None:
+        """Whether a physical keyboard is attached to a touch device (a
+        handheld's dock, a tablet's cover): an app with an on-screen keyboard
+        of its own can then keep it out of the way. None where unknown - the
+        default, and every desktop."""
+        return None
+
+    # --- work that must go on out of sight ----------------------------------
+
+    def begin_background_work(self, label: str = "") -> Any:
+        """Tell the platform that work is under way which must go on while
+        the app is out of sight - a copy, a download: on Android a foreground
+        service (the app keeps running, with ``label`` in its notification),
+        and on a desktop what keeps the process from being throttled. Returns
+        a token for :meth:`end_background_work`; the work ends when every
+        token has. The default does nothing and returns None."""
+        return None
+
+    def end_background_work(self, token: Any) -> None:
+        """The work :meth:`begin_background_work` announced is over."""
+
     # --- drag source (capability "os_drag_drop"; Panel gates the calls) ------
 
     def begin_file_drag(
@@ -1307,13 +1339,48 @@ class Backend(ABC):
         """
         return ScreenMarker()
 
+    #: The key this backend reads in ``platform_options`` (see
+    #: :meth:`create_window`): the name :func:`create_backend` takes for it.
+    #: Empty for a backend that takes no platform options.
+    PLATFORM_NAME = ""
+
     def create_window(self, width: int, height: int, title: str = "",
-                      style: "WindowStyle | None" = None) -> WindowHandle:
+                      style: "WindowStyle | None" = None, *,
+                      platform_options: "Mapping[str, Mapping[str, Any]] | None" = None,
+                      ) -> WindowHandle:
         """Create a secondary window (base units). UI-thread-only. The main
         window (the backend itself) must be open first — secondary windows
         share its base unit and fonts. Bind a Panel with
-        ``Panel(backend, window=handle)``."""
+        ``Panel(backend, window=handle)``.
+
+        ``platform_options`` holds what only one platform understands, keyed
+        by the platform's backend name, so an app passes the same dict to
+        every backend and each reads its own entry, ignoring the others::
+
+            backend.create_window(40, 8, platform_options={
+                "android": {"display": "main"},
+            })
+
+        A backend refuses an option it does not know in its own entry
+        (``ValueError``), so a misspelling does not pass unnoticed. Which
+        options each backend takes is in its ``create_window``."""
         raise CapabilityNotSupported("multi_window")
+
+    def _own_platform_options(self, platform_options, known: tuple[str, ...]) -> dict:
+        """This backend's entry of ``platform_options`` (empty when there is
+        none), checked against the option names it takes."""
+        if platform_options is None:
+            return {}
+        if not isinstance(platform_options, Mapping):
+            raise TypeError("platform_options must be a mapping of platform name to options")
+        own = platform_options.get(self.PLATFORM_NAME) if self.PLATFORM_NAME else None
+        if own is None:
+            return {}
+        unknown = sorted(set(own) - set(known))
+        if unknown:
+            raise ValueError(f"unknown {self.PLATFORM_NAME} window option(s): {', '.join(unknown)}"
+                             f" (known: {', '.join(known) or 'none'})")
+        return dict(own)
 
     @contextmanager
     def _window_scope(self, window: WindowHandle | None):

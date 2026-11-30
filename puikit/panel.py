@@ -2479,10 +2479,11 @@ class Panel:
         if self._defer_for_input():
             return
         self._frame_owed = False
-        if self._window is not None:
-            with self.backend._window_scope(self._window):
-                self._render_impl()
-        else:
+        # Always scope, the main window (None) included: a main-window Panel
+        # rendered from inside a secondary window's event handler (a button on
+        # one window updating another) must draw into the main window, not
+        # into the window whose dispatch is still on the stack.
+        with self.backend._window_scope(self._window):
             self._render_impl()
         self._last_frame_time = time.monotonic()
 
@@ -3644,12 +3645,11 @@ class Panel:
         a ``MOUSE_MOVE`` (which no widget receives), True when the move changes
         a hover cue or cursor the last frame drew, so the caller re-renders only
         then."""
-        if self._window is not None:
-            # Size-dependent handling (layer placement, hit testing helpers)
-            # must see the bound window's geometry, not the main window's.
-            with self.backend._window_scope(self._window):
-                return self._dispatch_event_impl(event)
-        return self._dispatch_event_impl(event)
+        # Size-dependent handling (layer placement, hit testing helpers) must
+        # see the bound window's geometry - the main window's (None) included,
+        # even when another window's handler is the one dispatching.
+        with self.backend._window_scope(self._window):
+            return self._dispatch_event_impl(event)
 
     def _dispatch_event_impl(self, event: Event) -> bool:
         # Track the pointer for hover/press styling on any positioned mouse event.

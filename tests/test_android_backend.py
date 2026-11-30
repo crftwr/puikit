@@ -1,0 +1,360 @@
+"""AndroidBackend (prototype, xefm#1059): the web backend's ops over a bridge.
+
+The Kotlin side is replaced by a fake bridge that answers ``hello`` with a
+``resize`` (as the View does) and records the frames it is sent.
+"""
+
+import json
+import os
+import threading
+
+import pytest
+
+from puikit import Event, EventType, Panel
+from puikit.backends import create_backend
+from puikit.backends.android_backend import PROFILE_ANDROID, AndroidBackend
+from puikit.widgets import Label
+
+
+class FakeBridge:
+    def __init__(self, window_id="main", size=(768.0, 432.0), can_open=True):
+        self.backend = None
+        self.window_id = window_id
+        self.size = size
+        self.can_open = can_open
+        self.frames = []
+        self.messages = []
+        self.children = {}
+        self.specs = []
+
+    def onMessage(self, text):
+        msg = json.loads(text)
+        self.messages.append(msg)
+        if msg["type"] == "hello":
+            self.backend.deliver(
+                json.dumps({"type": "resize", "w": self.size[0], "h": self.size[1]}),
+                self.window_id)
+        elif msg["type"] == "frame":
+            self.frames.append(msg)
+
+    def openWindow(self, window_id, spec):
+        self.specs.append(json.loads(spec))
+        if not self.can_open:
+            return None
+        child = FakeBridge(window_id, (472.0, 411.0))
+        child.backend = self.backend
+        self.children[window_id] = child
+        return child
+
+    def texts(self, frame=-1):
+        return [op[3] for op in self.frames[frame]["ops"] if op[0] == "text"]
+
+
+def make(**kwargs):
+    bridge = FakeBridge(**kwargs)
+    backend = create_backend("android", bridge=bridge)
+    bridge.backend = backend
+    return bridge, backend
+
+
+def run_briefly(backend, handler=lambda e: None):
+    threading.Timer(0.2, backend.quit).start()
+    backend.run_event_loop(handler)
+
+
+def test_registered_and_profiled():
+    _, backend = make()
+    assert isinstance(backend, AndroidBackend)
+    assert PROFILE_ANDROID.supports("multi_window")
+    assert PROFILE_ANDROID.supports("touch")
+    assert not PROFILE_ANDROID.supports("background_shader")
+
+
+def test_open_waits_for_the_view_size_and_frames_go_to_the_bridge():
+    bridge, backend = make()
+    with backend:
+        hello = [m for m in bridge.messages if m["type"] == "hello"]
+        assert len(hello) == 1 and hello[0]["font_dir"]
+        assert backend.size_units[0] == pytest.approx(768.0 / backend.base_pixel_size[0])
+        panel = Panel(backend)
+        panel.add(Label("Hello"), x=1, y=1, w=10, h=1)
+        panel.render()
+    assert bridge.texts() == ["Hello"]
+
+
+def _pad(backend, button, up=False):
+    msg = {"type": "gamepad", "button": button, "mods": {}}
+    if up:
+        msg["up"] = True
+    backend.deliver(json.dumps(msg))
+
+
+def _drain(backend):
+    out = []
+    while not backend._queue.empty():
+        out.append(backend._queue.get_nowait())
+    return out
+
+
+def test_gamepad_buttons_go_through_layout_then_the_key_table():
+    _, backend = make()
+    with backend:
+        for button in ("a", "b", "y", "l2", "dpad_down"):
+            _pad(backend, button)
+        backend.deliver(json.dumps({"type": "key", "key": "ArrowDown", "mods": {"ctrl": True}}))
+        events = _drain(backend)
+    # A sits south = Enter, B east = Escape, the D-pad the arrows; the rest by position
+    assert [(e.key, e.hints.get("gamepad")) for e in events[:5]] == [
+        ("enter", "south"), ("escape", "east"), ("north", "north"), ("l2", "l2"),
+        ("down", "dpad_down")]
+    assert (events[5].key, events[5].modifiers) == ("down", frozenset({"ctrl"}))
+
+
+def test_l1_is_a_gamepad_modifier():
+    _, backend = make()
+    with backend:
+        _pad(backend, "l1")                      # alone: no key
+        _pad(backend, "dpad_down")               # listed: L1-DPAD_DOWN = PageDown
+        _pad(backend, "dpad_left")               # unlisted: dpad_left with l1 held
+        _pad(backend, "l1", up=True)
+        _pad(backend, "dpad_left")               # released: the plain arrow again
+        events = _drain(backend)
+    assert [(e.key, e.modifiers) for e in events] == [
+        ("pagedown", frozenset()), ("dpad_left", frozenset({"l1"})), ("left", frozenset())]
+
+
+def test_another_layout_is_another_table():
+    from puikit.gamepad import EAST, NORTH, SOUTH, WEST, GamepadMap
+
+    _, backend = make()
+    backend.gamepad = GamepadMap({"a": EAST, "b": SOUTH, "x": NORTH, "y": WEST})
+    with backend:
+        _pad(backend, "a")
+        _pad(backend, "b")
+        a, b = _drain(backend)
+    assert (a.key, b.key) == ("escape", "enter")   # A sits on the right there
+
+
+def test_key_timestamp_rides_on_the_next_frame_only():
+    bridge, backend = make()
+    with backend:
+        panel = Panel(backend)
+        backend.deliver(json.dumps({"type": "key", "key": "a", "mods": {}, "t": 42}))
+        panel.render()
+        panel.render()
+    assert bridge.frames[-2]["key_t"] == 42
+    assert "key_t" not in bridge.frames[-1]
+
+
+def test_secondary_window_gets_its_own_frames_and_events():
+    bridge, backend = make()
+    with backend:
+        top = Panel(backend)
+        top.add(Label("top"), x=1, y=1, w=10, h=1)
+        top.render()
+        window = backend.create_window(40, 10)
+        bottom = Panel(backend, window=window)
+        bottom.add(Label("bottom"), x=1, y=1, w=10, h=1)
+        bottom.render()
+        assert window.size_units[0] == pytest.approx(472.0 / backend.base_pixel_size[0])
+        backend.deliver(json.dumps({"type": "key", "key": "x", "mods": {}, "t": 7}),
+                        window.window_id)
+        run_briefly(backend)
+    child = bridge.children[window.window_id]
+    assert bridge.texts() == ["top"]
+    assert child.texts() == ["bottom"]
+    assert child.frames[-1]["key_t"] == 7  # the bound Panel re-rendered on the key
+
+
+def test_main_panel_rendered_from_a_window_handler_goes_to_main():
+    bridge, backend = make()
+    with backend:
+        top = Panel(backend)
+        status = Label("before")
+        top.add(status, x=1, y=1, w=10, h=1)
+        top.render()
+        window = backend.create_window(40, 10)
+        bottom = Panel(backend, window=window)
+
+        def on_bottom(event):
+            status.text = "after"
+            top.render()
+            bottom.render()
+
+        window.on_event = on_bottom
+        backend.deliver(json.dumps({"type": "key", "key": "x", "mods": {}}), window.window_id)
+        run_briefly(backend)
+    assert bridge.texts() == ["after"]
+    assert "after" not in bridge.children[window.window_id].texts()
+
+
+def test_no_secondary_display_is_capability_not_supported():
+    from puikit.backend import CapabilityNotSupported
+
+    _, backend = make(can_open=False)
+    with backend:
+        with pytest.raises(CapabilityNotSupported):
+            backend.create_window(40, 10)
+
+
+def test_display_option_reaches_the_app_with_the_height_in_dp():
+    bridge, backend = make()
+    with backend:
+        backend.create_window(40, 10)
+        backend.create_window(40, 6, platform_options={"android": {"display": "main"}})
+        with pytest.raises(ValueError):
+            backend.create_window(40, 6, platform_options={"android": {"display": "bottom"}})
+        with pytest.raises(ValueError):    # a misspelt option name
+            backend.create_window(40, 6, platform_options={"android": {"dispaly": "main"}})
+        # Another platform's entry is not this backend's business.
+        backend.create_window(40, 6, platform_options={"windows": {"monitor": 2}})
+    assert [s["display"] for s in bridge.specs] == [None, "main", None]
+    assert bridge.specs[1]["h"] == pytest.approx(6 * backend.base_pixel_size[1])
+
+
+def test_a_registered_bridge_serves_backends_created_by_name(monkeypatch):
+    from puikit.backends import android_backend
+
+    bridge = FakeBridge()
+    monkeypatch.setattr(android_backend, "_default_bridge", None)
+    with pytest.raises(RuntimeError):
+        create_backend("android")
+    android_backend.set_bridge(bridge)
+    backend = create_backend("android")
+    bridge.backend = backend
+    with backend:
+        Panel(backend).render()
+    assert bridge.frames
+
+
+def test_the_gui_alias_is_android_on_android(monkeypatch):
+    from puikit.backends import android_backend
+
+    monkeypatch.setattr("sys.platform", "android")
+    monkeypatch.setattr(android_backend, "_default_bridge", FakeBridge())
+    from puikit import WindowStyle
+
+    backend = create_backend("gui", style=WindowStyle(takes_first_click=True),
+                             frame_autosave_name="Main")  # desktop-only, ignored
+    assert isinstance(backend, AndroidBackend)
+
+
+def test_module_deliver_reaches_the_newest_backend():
+    from puikit.backends import android_backend
+
+    _, backend = make()
+    android_backend.deliver(json.dumps({"type": "gamepad", "button": "x", "mods": {}}))
+    assert backend._queue.get_nowait().key == "west"
+
+
+def test_an_image_file_is_announced_once_by_path(tmp_path):
+    from PIL import Image as PILImage
+
+    path = tmp_path / "pic.png"
+    PILImage.new("RGB", (8, 4), (255, 0, 0)).save(path)
+    bridge, backend = make()
+    with backend:
+        backend.draw_image(0, 0, str(path), {"w": 4, "h": 2})
+        backend.present()
+        backend.draw_image(0, 0, str(path), {"w": 4, "h": 2})
+        backend.present()
+    assets = [m for m in bridge.messages if m["type"] == "asset"]
+    assert len(assets) == 1 and assets[0]["path"] == str(path)
+    img_ops = [op for op in bridge.frames[-1]["ops"] if op[0] == "img"]
+    assert img_ops and img_ops[0][1] == assets[0]["id"]
+
+
+def test_a_raster_is_written_to_a_file_off_the_ui_thread():
+    import time
+
+    from puikit.image import RasterImage
+
+    raster = RasterImage(4, 4, bytes([0, 255, 0, 255]) * 16)
+    bridge, backend = make()
+    with backend:
+        backend.draw_image(0, 0, raster, {"w": 2, "h": 2})
+        backend.present()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any(m["type"] == "asset" for m in bridge.messages):
+            time.sleep(0.01)
+    asset = next(m for m in bridge.messages if m["type"] == "asset")
+    assert asset["temp"] and os.path.getsize(asset["path"]) > 0
+    os.unlink(asset["path"])
+
+
+def test_a_window_that_does_not_activate_passes_keys_to_the_main_window():
+    from puikit import WindowStyle
+
+    bridge, backend = make()
+    with backend:
+        window = backend.create_window(40, 10, style=WindowStyle(activates=False))
+        assert bridge.specs[-1]["focusable"] is False
+        backend.deliver(json.dumps({"type": "gamepad", "button": "y", "mods": {}}), window.window_id)
+        event = backend._queue.get_nowait()
+    assert isinstance(event, Event) and event.key == "north"   # a main-window event
+
+
+
+def test_back_arrives_as_the_back_key():
+    _, backend = make()
+    with backend:
+        backend.deliver(json.dumps({"type": "key", "key": "BrowserBack", "mods": {}}))
+        events = _drain(backend)
+    assert [e.key for e in events] == ["back"]
+
+
+def test_hiding_the_main_window_sends_the_task_back_and_visibility_follows():
+    bridge, backend = make()
+    with backend:
+        assert backend.is_main_window_visible()
+        backend.hide_main_window()
+        assert {"type": "hide"} in bridge.messages
+        assert not backend.is_main_window_visible()
+        backend.deliver(json.dumps({"type": "visibility", "visible": True}))
+        assert backend.is_main_window_visible()
+
+
+def test_screens_and_a_docked_window_resize():
+    bridge, backend = make()
+    with backend:
+        assert backend.screen_frames() == []
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432], [472, 411]]}))
+        assert backend.screen_frames() == [((0.0, 0.0, 768.0, 432.0), (0.0, 0.0, 768.0, 432.0)),
+                                           ((768.0, 0.0, 472.0, 411.0), (768.0, 0.0, 472.0, 411.0))]
+        window = backend.create_window(60, 12)
+        window.resize_to_px(768, 120)
+        child = bridge.children[window.window_id]
+        assert {"type": "resize_to", "w": 768.0, "h": 120.0} in child.messages
+
+
+def test_platform_calls_go_to_the_app():
+    bridge, backend = make()
+    bridge.clipboard = "from android"
+    bridge.getClipboard = lambda: bridge.clipboard
+    with backend:
+        assert backend.capabilities.supports("os_open")
+        assert backend.open_url("/sdcard/a.pdf")
+        backend.set_clipboard("copied")
+        backend.post_notification("Copy done", "3 files")
+        backend.set_soft_keyboard(True)
+        token = backend.begin_background_work("Copying")
+        backend.end_background_work(token)
+        assert backend.get_clipboard() == "from android"
+    kinds = [m["type"] for m in bridge.messages]
+    for kind in ("open_url", "clipboard", "notify", "soft_keyboard"):
+        assert kind in kinds
+    work = [m for m in bridge.messages if m["type"] == "background_work"]
+    assert [w["active"] for w in work] == [True, False] and work[0]["text"] == "Copying"
+
+
+def test_a_screen_or_keyboard_coming_or_going_is_a_resize():
+    _, backend = make()
+    with backend:
+        assert backend.hardware_keyboard() is None
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432], [472, 411]]}))
+        backend.deliver(json.dumps({"type": "hardware_keyboard", "present": False}))
+        assert _drain(backend) == []                       # the first reports
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432]]}))
+        backend.deliver(json.dumps({"type": "hardware_keyboard", "present": True}))
+        assert [e.type for e in _drain(backend)] == [EventType.RESIZE, EventType.RESIZE]
+        assert backend.hardware_keyboard() is True
