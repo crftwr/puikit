@@ -320,12 +320,12 @@ def test_back_arrives_as_the_back_key():
 def test_hiding_the_main_window_sends_the_task_back_and_visibility_follows():
     bridge, backend = make()
     with backend:
-        assert backend.is_main_window_visible()
-        backend.hide_main_window()
+        assert backend.main_window.is_visible()
+        backend.main_window.hide()
         assert {"type": "hide"} in bridge.messages
-        assert not backend.is_main_window_visible()
+        assert not backend.main_window.is_visible()
         backend.deliver(json.dumps({"type": "visibility", "visible": True}))
-        assert backend.is_main_window_visible()
+        assert backend.main_window.is_visible()
 
 
 def test_screens_and_a_docked_window_resize():
@@ -412,13 +412,13 @@ def test_the_main_windows_platform_options_move_the_activity():
     with backend:
         backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432], [472, 411]],
                                     "device": _device()}))
-        backend.update_platform_options(platform_options={"android": {"screen": "other"},
+        backend.main_window.update_platform_options({"android": {"screen": "other"},
                                                      "macos": {"whatever": 1}})
-        backend.update_platform_options()                       # nothing to change
+        backend.main_window.update_platform_options()                     # nothing to change
         with pytest.raises(ValueError):
-            backend.update_platform_options(platform_options={"android": {"screen": "third"}})
+            backend.main_window.update_platform_options({"android": {"screen": "third"}})
         with pytest.raises(ValueError):
-            backend.update_platform_options(platform_options={"android": {"display": "main"}})
+            backend.main_window.update_platform_options({"android": {"display": "main"}})
     assert [m for m in bridge.messages if m["type"] == "place_main"] == [
         {"type": "place_main", "screen": "other"}]
 
@@ -427,7 +427,7 @@ def test_a_backend_without_device_screens_takes_main_window_options_unguarded():
     from puikit.backends import create_backend
     backend = create_backend("memory")
     assert backend.device_screens() == []
-    backend.update_platform_options(platform_options={"android": {"screen": "other"}})
+    backend.main_window.update_platform_options({"android": {"screen": "other"}})
 
 
 def test_a_secondary_window_moves_and_keeps_its_handle():
@@ -459,6 +459,6 @@ def test_other_backends_take_window_options_unguarded():
     try:
         window = backend.create_window(40, 10)
         window.update_platform_options({"android": {"display": "main"}})
-        backend.update_platform_options(platform_options={"android": {"screen": "other"}})
+        backend.main_window.update_platform_options({"android": {"screen": "other"}})
     finally:
         backend.close()

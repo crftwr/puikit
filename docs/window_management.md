@@ -128,6 +128,10 @@ win.on_close = ...                       # user clicked close
   (left out: the second screen where there is one, else docked along the
   bottom of the main one). A desktop window's monitor is not a platform
   option: it is the window's position, which every backend understands.
+- `win.update_platform_options(...)` changes a window's platform options
+  after it is open, in the same shape. On Android a new `display` moves the
+  window: its surface is opened again where it now goes, the handle (its
+  Panel, `on_event`) stays, and a RESIZE follows.
 - A bound Panel installs itself as `win.on_event` (dispatch + render) unless
   the app set its own handler first.
 - Per-window fidelity today: each secondary window has its own display list,
@@ -146,7 +150,7 @@ win.on_close = ...                       # user clicked close
   now: shown, and the key window of the active app (macOS; a panel that takes
   keys without activating the app counts while it is key) or the foreground
   window (Windows). A text caret blinks only in the active window, the main
-  one included (`Backend.is_main_window_active()`). Elsewhere it is drawn
+  one included (`backend.main_window.is_active()`). Elsewhere it is drawn
   steady, so a field left focused in a hidden or covered window costs no
   redraws. A window that never takes keyboard focus (`activates=False`, with
   an `overlay_input` other than `"keyboard"` on macOS) counts as active while
@@ -230,6 +234,52 @@ Consequences of the mapping:
 - Modality stays consistent everywhere: the topmost interactive surface owns
   input, so a chooser popup behaves identically whether it is an OS window,
   a browser window, or a layer.
+
+### The main window as a handle: `Backend.main_window`
+
+`backend.main_window` is the window the backend opened itself, as a
+`WindowHandle` (a `MainWindowHandle`), so an app treats it like the ones
+`create_window` returns:
+
+| | |
+|---|---|
+| `show()` / `hide()` | hide it without closing it (the programmatic counterpart of the close button under `main_window_close="hide"`) and show it again |
+| `is_visible()` | shown on screen; True where the backend cannot hide it |
+| `is_active()` | shown and taking keyboard input now (not merely visible); the same as `is_visible()` without window activation |
+| `update_platform_options(...)` | the backend's own options for it, in `create_window`'s shape - Android: `{"android": {"screen": id}}` moves the activity to one of `device_screens()` |
+| `size_units` | the backend's |
+| `close()` | nothing: the main window closes with the app (`quit()`); `closed` is always False |
+
+Its events still go to the handler `run_event_loop` was given; `on_event` /
+`on_close` are not used. `set_title`, `frame_px` and the other geometry calls
+are the base's (nothing, None) until a backend gives its main window them.
+
+**Deprecated** (removed in PuiKit 2.0, warning since 1.39): the main-window
+methods on `Backend` itself.
+
+| Deprecated | Use |
+|---|---|
+| `backend.show_main_window()` | `backend.main_window.show()` |
+| `backend.hide_main_window()` | `backend.main_window.hide()` |
+| `backend.is_main_window_visible()` | `backend.main_window.is_visible()` |
+| `backend.is_main_window_active()` | `backend.main_window.is_active()` |
+
+A backend subclass that overrides the old names keeps working through the
+handle until then; PuiKit's own backends implement `_show_main_window` and the
+other hooks the handle calls.
+
+### A device's screens: `Backend.device_screens()`
+
+Every screen the device has, used or not, the main window's first, as
+`DeviceScreen(id, size, inches, position, main)`. Empty where the backend
+cannot say (the desktop backends, whose monitors `screen_frames()` reports).
+On Android the ids are `"default"` (display 0) and `"other"`, and `position`
+("top" / "bottom") comes from the backend's table of known models, keyed by
+Build.MANUFACTURER and Build.MODEL, as a terminal emulator is told by its
+TERM_PROGRAM: Android itself never says which screen is on top. An app picks
+where its windows go from this list - the main window with
+`main_window.update_platform_options`, a secondary one with its `display`
+option.
 
 ## `Backend.call_later(delay_seconds, callback) -> cancel`
 

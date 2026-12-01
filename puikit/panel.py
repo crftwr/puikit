@@ -2421,7 +2421,7 @@ class Panel:
     def _window_active(self) -> bool:
         if self._window is not None:
             return self._window.is_active()
-        return self.backend.is_main_window_active()
+        return self.backend.main_window.is_active()
 
     def reset_caret_blink(self) -> None:
         """Restart the caret blink cycle with the caret on. A field calls this

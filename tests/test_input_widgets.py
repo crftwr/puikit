@@ -408,7 +408,7 @@ def test_caret_holds_still_in_a_window_that_is_not_active(monkeypatch, secondary
     backend = MemoryBackend(width=20, height=6, capabilities=PROFILE_GUI_DESKTOP)
     window = backend.create_window(20, 6) if secondary else None
     if not secondary:
-        backend.show_main_window()
+        backend.main_window.show()
     panel = Panel(backend, window=window)
     field = TextEdit("hi")
     panel.add(field, x=1, y=1, w=10, h=1)

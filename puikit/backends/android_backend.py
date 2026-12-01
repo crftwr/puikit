@@ -504,13 +504,13 @@ class AndroidBackend(WebBackend):
         found.sort(key=lambda s: not s.main)
         return found
 
-    def update_platform_options(self, *, platform_options=None) -> None:
-        """The main window's one Android option, ``{"android": {"screen":
-        id}}``: move it - the activity - to that screen (an id from
-        :meth:`device_screens`). A secondary window stays where it is until
-        it is told otherwise (its own ``update_platform_options``);
-        ``screen_frames()`` then reports the screens with the new main one
-        first, and a RESIZE follows."""
+    def _update_main_platform_options(self, platform_options) -> None:
+        """``main_window.update_platform_options``: the main window's one
+        Android option, ``{"android": {"screen": id}}``, moves it - the
+        activity - to that screen (an id from :meth:`device_screens`). A
+        secondary window stays where it is until it is told otherwise (its
+        own ``update_platform_options``); ``screen_frames()`` then reports
+        the screens with the new main one first, and a RESIZE follows."""
         screen = self._own_platform_options(platform_options, ("screen",)).get("screen")
         if screen is None:
             return
@@ -558,11 +558,11 @@ class AndroidBackend(WebBackend):
             x += w
         return frames
 
-    def hide_main_window(self) -> None:
+    def _hide_main_window(self) -> None:
         self._main_visible = False
         self._bridge.onMessage(json.dumps({"type": "hide"}))
 
-    def is_main_window_visible(self) -> bool:
+    def _is_main_window_visible(self) -> bool:
         return self._main_visible
 
     def _key_event(self, msg: dict) -> Event | None:

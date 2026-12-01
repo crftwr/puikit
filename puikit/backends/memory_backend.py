@@ -410,16 +410,16 @@ class MemoryBackend(Backend):
     def close(self) -> None:
         pass
 
-    def show_main_window(self) -> None:
+    def _show_main_window(self) -> None:
         self._main_window_visible = True
 
-    def hide_main_window(self) -> None:
+    def _hide_main_window(self) -> None:
         self._main_window_visible = False
 
-    def is_main_window_visible(self) -> bool:
+    def _is_main_window_visible(self) -> bool:
         return self._main_window_visible
 
-    def is_main_window_active(self) -> bool:
+    def _is_main_window_active(self) -> bool:
         # Tests set this to model "visible but covered by another window".
         return self._main_window_visible and self.main_window_active
 

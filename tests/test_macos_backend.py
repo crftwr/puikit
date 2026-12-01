@@ -1142,7 +1142,7 @@ class TestOverlayInputWindow:
         from puikit.backend import WindowStyle
         b = MacOSBackend(activation_policy="accessory")
         b.open()
-        b.hide_main_window()
+        b.main_window.hide()
         yield b, WindowStyle
         b.close()
 
@@ -1221,7 +1221,7 @@ class TestPointerShapeIsPerWindow:
         from puikit.backend import WindowStyle
         b = MacOSBackend(activation_policy="accessory")
         b.open()
-        b.hide_main_window()
+        b.main_window.hide()
         yield b, WindowStyle
         b.close()
 
@@ -1280,7 +1280,7 @@ class TestScreenMarkers:
     def backend(self):
         b = MacOSBackend(activation_policy="accessory")
         b.open()
-        b.hide_main_window()
+        b.main_window.hide()
         yield b
         b.close()
 
@@ -1393,7 +1393,7 @@ class TestScreenMarkers:
         screen with nothing left to remove them."""
         b = MacOSBackend(activation_policy="accessory")
         b.open()
-        b.hide_main_window()
+        b.main_window.hide()
         mark = b.mark_screen(300, 300, 200, 100)
         b.close()
         assert mark.closed
@@ -1509,7 +1509,7 @@ def test_set_tray_image_without_an_item_does_nothing(tmp_path):
 
 
 def test_main_window_active_needs_a_window():
-    assert MacOSBackend().is_main_window_active() is False
+    assert MacOSBackend().main_window.is_active() is False
 
 
 # --- one line box for the two default faces (docs/font_system.md §3.1) -------

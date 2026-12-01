@@ -68,16 +68,16 @@ def test_main_window_active_defaults_to_visible():
     """An additive Backend method: a backend without window activation
     answers as it does for visibility."""
     backend = MemoryBackend(width=20, height=5)
-    assert Backend.is_main_window_active(backend) == backend.is_main_window_visible()
+    assert Backend._is_main_window_active(backend) == backend.main_window.is_visible()
 
 
 def test_memory_backend_models_a_covered_window():
     backend = MemoryBackend(width=20, height=5)
     backend.open()
-    assert backend.is_main_window_visible() and backend.is_main_window_active()
+    assert backend.main_window.is_visible() and backend.main_window.is_active()
     backend.main_window_active = False          # shown, but behind another
-    assert backend.is_main_window_visible()
-    assert not backend.is_main_window_active()
+    assert backend.main_window.is_visible()
+    assert not backend.main_window.is_active()
 
 
 def test_post_notification_is_a_base_no_op_reporting_nothing_was_posted():

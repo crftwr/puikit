@@ -21,6 +21,7 @@ from enum import IntFlag
 from typing import TYPE_CHECKING, Any
 
 from . import _watchdog
+from ._deprecation import warn_deprecated
 from .capability import CapabilityProfile
 from .event import Event
 from .font import Font, FontMetrics
@@ -109,7 +110,7 @@ class DeviceScreen:
     other apps still counts.
 
     - ``id``: the backend's name for it, stable across starts; what
-      the main window's ``update_platform_options`` takes to move it there.
+      ``Backend.main_window.update_platform_options`` takes to move it there.
     - ``size``: its size in the units ``screen_frames()`` reports (dp on
       Android).
     - ``inches``: its physical width and height, or None where unknown - the
@@ -281,6 +282,11 @@ class WindowHandle:
     def hide(self) -> None: ...
     def close(self) -> None: ...
 
+    def is_visible(self) -> bool:
+        """Whether the window is shown on screen. Base: while not closed -
+        a backend that can say more (hidden, never shown) does."""
+        return not self.closed
+
     def update_platform_options(self, platform_options=None) -> None:
         """Change what ``create_window(platform_options=...)`` gave this
         window, after it is open - the same shape, read the same way. The
@@ -419,6 +425,70 @@ def _run_tick_callbacks(callbacks: list) -> list:
         _watchdog.leave()
     return survivors
 
+
+
+class MainWindowHandle(WindowHandle):
+    """The main window as a :class:`WindowHandle` (``Backend.main_window``).
+
+    - ``show()`` / ``hide()``: hide it without closing it - the programmatic
+      counterpart of the close button under ``main_window_close="hide"`` -
+      and show it again.
+    - ``is_visible()``: shown on screen (False while hidden, or when opened
+      with ``start_hidden=True``). True where the backend cannot hide it.
+    - ``is_active()``: shown *and* the window taking keyboard input now - not
+      merely visible, which a covered window also is; for acting on "the
+      user has looked at it". Where the backend has no window activation,
+      the same as ``is_visible()``.
+    - ``update_platform_options()``: what the backend's ``create_window``
+      takes for a secondary window, for this one; each backend lists its
+      options (Android: ``{"screen": id}``).
+    - ``size_units``: the backend's.
+    - ``close()`` does nothing: closing the main window is ending the app,
+      which is ``Backend.quit()``. ``closed`` is always False.
+    - ``on_event`` / ``on_close`` are not used: the main window's events go
+      to the handler ``run_event_loop`` was given.
+    - ``set_title``, ``frame_px`` and the other geometry calls are the base's
+      (nothing, None) until a backend gives its main window them.
+    """
+
+    def __init__(self, backend: "Backend"):
+        self._backend = backend
+
+    # An override of a deprecated public name is an app's (PuiKit's own
+    # backends override the hooks), and it wins: a backend subclass written
+    # before main_window keeps working through the handle.
+    def _call(self, legacy_name: str, hook: str):
+        legacy = self._backend._legacy(legacy_name)
+        return legacy(self._backend) if legacy is not None else getattr(self._backend, hook)()
+
+    def show(self) -> None:
+        self._call("show_main_window", "_show_main_window")
+
+    def hide(self) -> None:
+        self._call("hide_main_window", "_hide_main_window")
+
+    def close(self) -> None:
+        """Nothing: the main window closes when the app ends (``quit()``)."""
+
+    @property
+    def closed(self) -> bool:
+        return False
+
+    def is_visible(self) -> bool:
+        return bool(self._call("is_main_window_visible", "_is_main_window_visible"))
+
+    def is_active(self) -> bool:
+        if self._backend._legacy("is_main_window_active") is None \
+                and self._backend._legacy("is_main_window_visible") is not None:
+            return self.is_visible()     # an older backend: visibility is the answer
+        return bool(self._call("is_main_window_active", "_is_main_window_active"))
+
+    def update_platform_options(self, platform_options=None) -> None:
+        self._backend._update_main_platform_options(platform_options)
+
+    @property
+    def size_units(self) -> tuple[float, float]:
+        return self._backend.size_units
 
 class Backend(ABC):
     """Abstract base class for all PuiKit backends."""
@@ -1254,29 +1324,28 @@ class Backend(ABC):
         so an animation driver can call it unconditionally."""
 
     def show_main_window(self) -> None:
-        """Re-show the main window (used with main_window_close="hide").
-        Base is a no-op."""
+        """Deprecated: ``main_window.show()``. Removed in PuiKit 2.0."""
+        warn_deprecated("Backend.show_main_window()", use="Backend.main_window.show()",
+                        removed_in="2.0")
+        self._show_main_window()
 
     def hide_main_window(self) -> None:
-        """Hide the main window without closing it — the programmatic
-        counterpart of the close button under main_window_close="hide";
-        show_main_window() re-shows it. Base is a no-op."""
+        """Deprecated: ``main_window.hide()``. Removed in PuiKit 2.0."""
+        warn_deprecated("Backend.hide_main_window()", use="Backend.main_window.hide()",
+                        removed_in="2.0")
+        self._hide_main_window()
 
     def is_main_window_visible(self) -> bool:
-        """Whether the main window is currently shown on screen (False while
-        hidden via hide_main_window() / a main_window_close="hide" close, or
-        when opened with start_hidden=True). Base returns True, matching
-        backends that cannot hide their surface."""
-        return True
+        """Deprecated: ``main_window.is_visible()``. Removed in PuiKit 2.0."""
+        warn_deprecated("Backend.is_main_window_visible()",
+                        use="Backend.main_window.is_visible()", removed_in="2.0")
+        return self._is_main_window_visible()
 
     def is_main_window_active(self) -> bool:
-        """Whether the main window is the one the user is working in now:
-        shown *and* the active window taking keyboard input - not merely
-        visible, which a window covered by others also is. For acting on
-        "the user has looked at it", such as marking messages read. Base
-        returns is_main_window_visible(), the closest answer a backend
-        without window activation can give."""
-        return self.is_main_window_visible()
+        """Deprecated: ``main_window.is_active()``. Removed in PuiKit 2.0."""
+        warn_deprecated("Backend.is_main_window_active()",
+                        use="Backend.main_window.is_active()", removed_in="2.0")
+        return self._is_main_window_active()
 
     def set_base_font(self, font: Font) -> None:
         """Replace the base font while the app runs: what ``base_font=`` at the
@@ -1395,16 +1464,48 @@ class Backend(ABC):
         desktop backend today, whose monitors ``screen_frames()`` reports."""
         return []
 
-    def update_platform_options(self, *,
-                                platform_options: "Mapping[str, Mapping[str, Any]] | None" = None,
-                                ) -> None:
-        """Change the main window's platform options after it is open - the
-        main window being the backend itself; a secondary window has
-        :meth:`WindowHandle.update_platform_options`. Same shape as
-        :meth:`create_window` takes: keyed by platform, an unknown option in
-        this backend's own entry a ``ValueError``. Each backend's
-        ``update_platform_options`` lists what it takes; the base takes none,
-        so an app can pass its options to every backend unguarded."""
+    # --- the main window as a WindowHandle ----------------------------------
+
+    @property
+    def main_window(self) -> "MainWindowHandle":
+        """The main window - the one the backend opened itself - as a
+        :class:`WindowHandle`, so an app handles it the way it handles the
+        windows ``create_window`` gives it: ``show()``, ``hide()``,
+        ``is_visible()``, ``is_active()``, ``update_platform_options()``,
+        ``size_units``. The same object every time. See
+        :class:`MainWindowHandle` for what differs."""
+        handle = self.__dict__.get("_main_window_handle")
+        if handle is None:
+            handle = self.__dict__["_main_window_handle"] = MainWindowHandle(self)
+        return handle
+
+    # What MainWindowHandle calls; a backend overrides these. Each base falls
+    # back to an override of the deprecated public name, so a backend written
+    # before main_window keeps working through the handle.
+
+    def _legacy(self, name: str):
+        own = getattr(type(self), name, None)
+        return None if own is getattr(Backend, name) else own
+
+    def _show_main_window(self) -> None:
+        legacy = self._legacy("show_main_window")
+        if legacy is not None:
+            legacy(self)
+
+    def _hide_main_window(self) -> None:
+        legacy = self._legacy("hide_main_window")
+        if legacy is not None:
+            legacy(self)
+
+    def _is_main_window_visible(self) -> bool:
+        legacy = self._legacy("is_main_window_visible")
+        return bool(legacy(self)) if legacy is not None else True
+
+    def _is_main_window_active(self) -> bool:
+        legacy = self._legacy("is_main_window_active")
+        return bool(legacy(self)) if legacy is not None else self._is_main_window_visible()
+
+    def _update_main_platform_options(self, platform_options) -> None:
         self._own_platform_options(platform_options, ())
 
     def create_window(self, width: int, height: int, title: str = "",
