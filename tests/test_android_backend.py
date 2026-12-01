@@ -17,8 +17,11 @@ from puikit.widgets import Label
 
 
 class FakeBridge:
-    def __init__(self, window_id="main", size=(768.0, 432.0), can_open=True):
+    def __init__(self, window_id="main", size=(768.0, 432.0), can_open=True, silent=False):
         self.backend = None
+        #: A View that cannot lay out yet (its screen is off): no answer to hello.
+        self.silent = silent
+        self.child_silent = False
         self.window_id = window_id
         self.size = size
         self.can_open = can_open
@@ -30,7 +33,7 @@ class FakeBridge:
     def onMessage(self, text):
         msg = json.loads(text)
         self.messages.append(msg)
-        if msg["type"] == "hello":
+        if msg["type"] == "hello" and not self.silent:
             self.backend.deliver(
                 json.dumps({"type": "resize", "w": self.size[0], "h": self.size[1]}),
                 self.window_id)
@@ -41,7 +44,7 @@ class FakeBridge:
         self.specs.append(json.loads(spec))
         if not self.can_open:
             return None
-        child = FakeBridge(window_id, (472.0, 411.0))
+        child = FakeBridge(window_id, (472.0, 411.0), silent=self.child_silent)
         child.backend = self.backend
         self.children[window_id] = child
         return child
@@ -550,3 +553,43 @@ def test_a_post_effect_goes_to_the_main_window():
     assert msg["on"] and msg["bloom"] == 0.5 and msg["scanline"] == 0.3
     assert msg["drop_shadow"] == 0.0
     assert not [m for m in bridge.children[window.window_id].messages if m["type"] == "posteffect"]
+
+
+def test_a_window_opened_with_the_screen_off_is_resized_when_its_size_comes(monkeypatch):
+    # Started with the screen off, a View lays out only when the screen comes
+    # on - after create_window gave up waiting. That first size must reach the
+    # window as a RESIZE, or what was drawn at no size stays (a blank panel).
+    monkeypatch.setattr(AndroidBackend, "_SIZE_TIMEOUT", 0.05)
+    bridge, backend = make()
+    bridge.child_silent = True
+    events = []
+    with backend:
+        window = backend.create_window(40, 10)
+        window.on_event = events.append
+        assert window.size_units == (0.0, 0.0) or window.canvas_px is None
+        backend.deliver(json.dumps({"type": "resize", "w": 472.0, "h": 65.0}), window.window_id)
+        run_briefly(backend)
+    assert [e.type for e in events] == [EventType.RESIZE]
+    assert window.size_units[1] == pytest.approx(65.0 / backend.base_pixel_size[1])
+
+
+def test_a_first_size_the_opener_waited_for_is_no_resize():
+    bridge, backend = make()
+    events = []
+    with backend:
+        window = backend.create_window(40, 10)
+        window.on_event = events.append
+        run_briefly(backend)
+    assert events == []
+
+
+def test_a_main_window_opened_with_the_screen_off_is_resized_when_its_size_comes(monkeypatch):
+    import threading as _t
+    real_wait = _t.Event.wait
+    bridge, backend = make(silent=True)
+    monkeypatch.setattr(backend._connected, "wait", lambda timeout=None: real_wait(backend._connected, 0.05))
+    events = []
+    with backend:
+        backend.deliver(json.dumps({"type": "resize", "w": 768.0, "h": 432.0}))
+        run_briefly(backend, events.append)
+    assert [e.type for e in events] == [EventType.RESIZE]

@@ -112,6 +112,11 @@ class AndroidWindowHandle(WindowHandle):
         self.canvas_px: tuple[float, float] | None = None
         self.pending_key_t: float | None = None
         self.sized = threading.Event()
+        # Whether create_window / update_platform_options is still waiting for
+        # the View's first size. Off once it gave up (a View that cannot lay
+        # out: the screen is off), so a first size that comes later is a
+        # RESIZE, not an answer nobody reads.
+        self.awaiting_size = False
         self.activates = True
         self._closed = False
 
@@ -217,8 +222,11 @@ class AndroidBackend(WebBackend):
         self._on_connect()
         # The View answers with a "resize" carrying its size in dp; wait for it
         # so the first render() lays out for the real surface.
+        # Started with the screen off, it answers only when the screen comes
+        # on - then as a RESIZE (_handle_resize).
+        self._awaiting_connect = True
         self._bridge.onMessage(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
-        self._connected.wait(timeout=15.0)
+        self._wait_connect()
 
     # --- input -------------------------------------------------------------
 
@@ -278,8 +286,7 @@ class AndroidBackend(WebBackend):
         window = AndroidWindowHandle(self, window_id, bridge)
         window.activates = bool(activates)
         self._windows[window_id] = window
-        window.transport.send(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
-        window.sized.wait(timeout=15.0)
+        self._await_size(window)
         window._height = height
         return window
 
@@ -305,9 +312,28 @@ class AndroidBackend(WebBackend):
         window.sized.clear()
         # The new View knows no image yet: every asset is told again.
         self._sent_images.clear()
-        window.transport.send(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
-        window.sized.wait(timeout=15.0)
+        self._await_size(window)
         self._queue.put((window, Event(type=EventType.RESIZE)))
+
+    #: How long a new View gets to report its size before the window opens
+    #: without it (seconds).
+    _SIZE_TIMEOUT = 15.0
+
+    def _await_size(self, window: "AndroidWindowHandle") -> None:
+        """Say hello to a new View and wait (a while) for its first size. A View lays out only
+        while its screen is on: started with the screen off, it answers when
+        the screen comes on, long after this gave up - and then as a RESIZE
+        (see _on_window_message), so what was drawn at no size is drawn again."""
+        # Waiting before the hello goes: the View may answer at once.
+        window.awaiting_size = True
+        try:
+            window.transport.send(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
+            answered = window.sized.wait(timeout=self._SIZE_TIMEOUT)
+        finally:
+            window.awaiting_size = False
+        if not answered and window.sized.is_set():
+            # The size landed as this gave up, taken for the waiter's: say it.
+            self._queue.put((window, Event(type=EventType.RESIZE)))
 
     def _on_window_message(self, window: AndroidWindowHandle, text: str) -> None:
         try:
@@ -322,7 +348,8 @@ class AndroidBackend(WebBackend):
             window.canvas_px = new_px
             if not window.sized.is_set():
                 window.sized.set()
-                return
+                if window.awaiting_size:
+                    return          # the waiter reads it
             if changed:
                 event = Event(type=EventType.RESIZE)
         elif kind in ("key", "gamepad"):
@@ -381,7 +408,7 @@ class AndroidBackend(WebBackend):
         self._main_surface.canvas_px = new_px
         if self._active is None:
             self._canvas_px = new_px
-        first = not self._connected.is_set()
+        first = not self._connected.is_set() and self._awaiting_connect
         self._connected.set()
         if not first and changed:
             self._queue.put(Event(type=EventType.RESIZE))

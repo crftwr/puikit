@@ -395,6 +395,7 @@ class WebBackend(Backend):
         self._quit = False
         server = WebServer(_ASSET_DIR, _FONT_DIR, self._on_message, self._on_connect,
                            image=self._image_response)
+        self._awaiting_connect = True      # the page may answer as soon as it is served
         self._port = server.start()
         self._server = server
         url = f"http://127.0.0.1:{self._port}/"
@@ -404,7 +405,21 @@ class WebBackend(Backend):
         # first render() sizes to the real window instead of the seed size. If
         # the browser never opens (headless CI), proceed after a timeout — the
         # app still runs; it just has nowhere to draw.
-        self._connected.wait(timeout=15.0)
+        self._wait_connect()
+
+    #: Whether open() is still waiting for the page's first size. Off once it
+    #: gave up, so a first size that comes later is a RESIZE - the app has
+    #: rendered for the seed size by then - not an answer nobody reads.
+    _awaiting_connect = False
+
+    def _wait_connect(self) -> None:
+        self._awaiting_connect = True
+        try:
+            answered = self._connected.wait(timeout=15.0)
+        finally:
+            self._awaiting_connect = False
+        if not answered and self._connected.is_set():
+            self._queue.put(Event(type=EventType.RESIZE))   # landed as this gave up
 
     def close(self) -> None:
         self._quit = True
@@ -1265,13 +1280,14 @@ class WebBackend(Backend):
         new_px = (w, h)
         changed = new_px != self._canvas_px
         self._canvas_px = new_px
-        first = not self._connected.is_set()
+        first = not self._connected.is_set() and self._awaiting_connect
         self._connected.set()
         # Fire on any *pixel* size change, not just a whole-base-unit one: the
         # client resizes (and thereby clears) the canvas on every resize, so
         # without a re-render even a sub-cell resize leaves it black until the
-        # next event. The first resize is the connect handshake (open()'s own
-        # first render() paints it), so it enqueues nothing.
+        # next event. The first resize open() waited for is the connect
+        # handshake (open()'s own first render() paints it), so it enqueues
+        # nothing; one that comes after open() gave up is a resize.
         if not first and changed:
             self._queue.put(Event(type=EventType.RESIZE))
 
