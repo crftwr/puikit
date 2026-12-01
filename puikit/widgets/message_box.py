@@ -59,6 +59,7 @@ class MessageBox:
         on_result: Callable[[str], None] | None = None,
         markdown: bool = False,
         dismissable: bool = True,
+        on_link: Callable[[str], bool] | None = None,
     ):
         self.message = message
         self.title = title
@@ -70,6 +71,10 @@ class MessageBox:
         # draw() once the theme is known, so its spans sit on the popup surface.
         self.markdown = markdown
         self._md: MarkdownView | None = None
+        # A markdown message's links go to the MarkdownView's ``on_link`` first:
+        # True when the caller handled the href (an in-app page), False to let
+        # the view open it through the Panel as usual.
+        self.on_link = on_link
         # The default button (initially focused, so the one a bare Enter
         # presses) and the one escape chooses (defaults to the last button, the
         # conventional Cancel slot). None for a box that may appear while the
@@ -214,7 +219,7 @@ class MessageBox:
             # virtualizes, so extra space is just blank surface.
             md_style = Style(bg=surface_bg)
             if self._md is None:
-                self._md = MarkdownView(self.message, style=md_style)
+                self._md = MarkdownView(self.message, style=md_style, on_link=self.on_link)
             elif self._md.style != md_style:
                 self._md.style = md_style
                 self._md.set_source(self.message)
@@ -317,6 +322,7 @@ def show_message_box(
     dim_below: bool = False,
     markdown: bool = False,
     dismissable: bool = True,
+    on_link: Callable[[str], bool] | None = None,
 ) -> MessageBox:
     """Push a modal MessageBox layer over ``panel`` and return it.
 
@@ -334,6 +340,12 @@ def show_message_box(
     with a backslash (a hard break), since consecutive non-blank lines otherwise
     fold into one wrapped paragraph.
 
+    Pass ``on_link`` to give a markdown message's links a meaning of the
+    caller's own - an in-app page behind ``[Licenses](app:licenses)``: it sees
+    every href first and returns True when it handled it, False to have the
+    link opened through the Panel as usual (``MarkdownView``'s ``on_link``). The
+    box stays up either way; call ``press`` from the callback to close it.
+
     Pass ``dismissable=False`` for a question that must be answered: escape
     then does nothing, and only a button closes the box.
 
@@ -345,7 +357,7 @@ def show_message_box(
     box = MessageBox(
         message, title=title, buttons=buttons, icon=icon,
         default=default, cancel=cancel, on_result=on_result, markdown=markdown,
-        dismissable=dismissable,
+        dismissable=dismissable, on_link=on_link,
     )
     # Size the box to the text as it will actually render: measure through the
     # backend with the proportional UI font (the GUI default) — the title bold,
