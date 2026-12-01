@@ -543,15 +543,8 @@ _ATTR_CACHE_MAX = 8192
 #: a glyph's ink can stand a little outside its row.
 _BAND_MARGIN_PT = 3.0
 
-
-def _rects_being_drawn(view: Any, rect: Any) -> list:
-    """What -[NSView getRectsBeingDrawn:count:] reports: the rectangles of
-    the dirty region, not just its bounding box. ``[rect]`` if it cannot."""
-    try:
-        rects, count = view.getRectsBeingDrawn_count_(None, None)
-        return list(rects[:count]) if count else [rect]
-    except Exception:  # noqa: BLE001 - a bridge without the call
-        return [rect]
+#: ``PUIKIT_FULL_REDRAW=1``: every frame repaints the whole view (_dirty_bands).
+_FULL_REDRAW = os.environ.get("PUIKIT_FULL_REDRAW") == "1"
 
 
 def _bands_of(commands: list) -> "tuple[dict[int, list], list]":
@@ -992,9 +985,11 @@ class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
         if self.backend is None:
             return
         window_handle = getattr(self, "pk_window", None)
-        # The rectangles AppKit asks for (MacOSBackend.present marks only the
-        # rows that changed); it clips the drawing to them.
-        rects = _rects_being_drawn(self, rect)
+        # What AppKit asks for: the bounds of the rows MacOSBackend.present
+        # marked. It clips the drawing to the marked rows themselves. (Their
+        # list, -getRectsBeingDrawn:count:, brought the process down through
+        # the bridge.)
+        rects = [rect]
         if window_handle is not None:
             # A secondary window's view renders its own display list.
             with self.backend._window_scope(window_handle):
@@ -3561,8 +3556,16 @@ class MacOSBackend(Backend):
 
         None - a full repaint - when something drawn is not in the list: an
         animation (its transform moves with the clock), a post effect (its roll
-        and scanlines), the first frame, or a different set of other commands."""
-        if (not old or self._animations
+        and scanlines), what the frame is painted with (_paint_state: the
+        clear colour, the background, the surface opacity, the fonts, the
+        view's size), the first frame, or a different set of other commands -
+        and always with ``PUIKIT_FULL_REDRAW=1``, for telling whether a drawing
+        fault comes from this."""
+        state = self._paint_state()
+        states = self.__dict__.setdefault("_painted_states", {})
+        same_state = states.get(self._active_win) == state
+        states[self._active_win] = state
+        if (not old or not same_state or self._animations or _FULL_REDRAW
                 or (self._active_win is None and self._post_effect is not None)):
             return None
         o_rows, o_rest = _bands_of(old)
@@ -3578,6 +3581,16 @@ class MacOSBackend(Backend):
             else:
                 bands.append((r, r + 1))
         return bands
+
+    def _paint_state(self) -> tuple:
+        """What _render_frame paints with besides the display list, for
+        _dirty_bands: a change here repaints the whole view. Add to it
+        whatever a render path starts to read from the backend."""
+        view = self._target_view()
+        size = (view.bounds().size.width, view.bounds().size.height) if view is not None else None
+        return (size, self._clear_colors.get(self._active_win), id(self._background),
+                self._surface_opacity, self._base_w, self._base_h, self._grid_kern,
+                id(self._fonts.get(TextAttribute.NORMAL)), self._metal_layer is not None)
 
     # --- pixel rendering (called from the view's drawRect) --------------------
 

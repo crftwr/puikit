@@ -16,8 +16,9 @@ All times are milliseconds from the key event reaching the view:
   ``read()`` chunks the answer came in until the next key, their size, and
   ``sync`` if it used synchronized output (mode 2026).
 - ``drain``: the first output fed to libghostty on the UI thread.
-- ``frame``: the first frame drawn after that - the one that shows the answer
-  - and how long its libghostty row update and its draw took.
+- ``frame``: the first frame drawn after that, not held by synchronized
+  output, whose rows changed - the one that shows the answer - and how long
+  its libghostty row update and its draw took.
 - ``shown``: where the backend reports its rasterization (macOS: the view's
   ``drawRect_``), when the first one after that frame ended - the answer on
   screen - and how long it took.
@@ -94,6 +95,7 @@ class KeyTrace:
             self._raster_ms = 0.0
             self._frames = 0
             self._before = 0
+            self._held = 0
 
     def written(self) -> None:
         if self._t0 is not None and self._write is None:
@@ -116,7 +118,8 @@ class KeyTrace:
             if self._t0 is not None and self._out is not None and self._drain is None:
                 self._drain = time.perf_counter()
 
-    def frame(self, update_ms: float, draw_ms: float) -> None:
+    def frame(self, update_ms: float, draw_ms: float, held: bool = False,
+              rebuilt: int = 1) -> None:
         now = time.perf_counter()
         with self._lock:
             if self._t0 is None:
@@ -125,7 +128,9 @@ class KeyTrace:
             self._last = now
             if self._drain is None:
                 self._before += 1
-            elif self._frame is None:
+            elif held:
+                self._held += 1     # mode 2026: the previous screen, on purpose
+            elif self._frame is None and rebuilt:
                 self._frame = now
                 self._frame_cost = (update_ms, draw_ms)
 
@@ -155,7 +160,7 @@ class KeyTrace:
                 f"drain {at(self._drain)} | frame {at(self._frame)} "
                 f"(upd {upd:.2f} draw {drw:.2f}) | "
                 f"shown {at(self._shown)} (raster {self._raster_ms:.2f}) | last {at(self._last)} | "
-                f"frames {self._frames} ({self._before} before out)"
+                f"frames {self._frames} ({self._before} before out, {self._held} held)"
                 + (f" | gap {gap:.0f}" if gap is not None else "") + "\n")
         try:
             with open(self._path, "a", encoding="utf-8") as f:

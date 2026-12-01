@@ -575,7 +575,7 @@ class TerminalView(Widget):
         st["last_update_ms"] = (t1 - t0) * 1000
         st["last_draw_ms"] = (t2 - t1) * 1000
         if self._trace is not None:
-            self._trace.frame(st["last_update_ms"], st["last_draw_ms"])
+            self._trace.frame(st["last_update_ms"], st["last_draw_ms"], held, rebuilt)
 
     def _run_style(self, run, dfg, dbg, page_bg, sel_bg) -> Style:
         style = self._style(run, dfg, dbg, page_bg)
