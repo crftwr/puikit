@@ -54,6 +54,10 @@ PROFILE_ANDROID = CapabilityProfile(
         # Presentation) - the bottom screen of a dual-screen handheld - or,
         # on a single screen, docks it along the bottom of the main one.
         "multi_window": True,
+        # choose_screens(): the app's own chooser on both screens - which one
+        # holds the main window, and whether the other is the app's or left
+        # to Android.
+        "screen_chooser": True,
     }
 )
 
@@ -382,6 +386,8 @@ class AndroidBackend(WebBackend):
             screens = [(float(w), float(h)) for w, h in msg.get("screens", [])]
             changed = bool(self._screens) and screens != self._screens
             self._screens = screens
+            # Every screen the device has, used or not (choose_screens).
+            self._all_screens = int(msg.get("all", len(screens)))
             if changed:
                 self._queue.put(Event(type=EventType.RESIZE))
             return
@@ -438,6 +444,14 @@ class AndroidBackend(WebBackend):
 
     def set_soft_keyboard(self, visible: bool) -> None:
         self._bridge.onMessage(json.dumps({"type": "soft_keyboard", "visible": bool(visible)}))
+
+    _all_screens = 0
+
+    def choose_screens(self) -> bool:
+        if self._all_screens < 2:
+            return False
+        self._bridge.onMessage(json.dumps({"type": "choose_screens"}))
+        return True
 
     _hw_keyboard: bool | None = None
 

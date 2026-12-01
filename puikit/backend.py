@@ -1068,6 +1068,16 @@ class Backend(ABC):
         default, and every desktop."""
         return None
 
+    def choose_screens(self) -> bool:
+        """Let the user choose how the app spreads over a device's screens
+        (capability "screen_chooser"): which screen holds the main window,
+        and whether the others hold the app's other windows or are left to
+        the system for other apps. The platform shows its own chooser and
+        moves the windows; ``screen_frames()`` then reports the screens the
+        app now uses, main first, and a RESIZE follows. False where there is
+        nothing to choose - the default, and a device with one screen."""
+        return False
+
     # --- work that must go on out of sight ----------------------------------
 
     def begin_background_work(self, label: str = "") -> Any:

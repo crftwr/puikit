@@ -372,3 +372,23 @@ def test_a_screen_or_keyboard_coming_or_going_is_a_resize():
         backend.deliver(json.dumps({"type": "hardware_keyboard", "present": True}))
         assert [e.type for e in _drain(backend)] == [EventType.RESIZE, EventType.RESIZE]
         assert backend.hardware_keyboard() is True
+
+
+def test_choose_screens_asks_the_app_only_with_a_second_screen():
+    bridge, backend = make()
+    with backend:
+        assert backend.capabilities.supports("screen_chooser")
+        assert backend.choose_screens() is False             # nothing reported yet
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432]], "all": 1}))
+        assert backend.choose_screens() is False
+        # One screen used (the other left to Android), two on the device.
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432]], "all": 2}))
+        assert backend.choose_screens() is True
+    assert {"type": "choose_screens"} in bridge.messages
+
+
+def test_a_backend_without_screens_to_choose_says_so():
+    from puikit.backends import create_backend
+    backend = create_backend("memory")
+    assert backend.choose_screens() is False
+    assert not backend.capabilities.supports("screen_chooser")
