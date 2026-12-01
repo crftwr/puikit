@@ -200,8 +200,8 @@ uniform float time;        // seconds since the background was set, scaled by sp
 uniform float opacity;     // the descriptor's opacity, 0..1
 uniform vec4 ink;          // theme foreground, rgba 0..1
 uniform vec4 backdrop;     // theme background, rgba 0..1
-uniform float seed;        // see SHADER_PRELUDE; the web client leaves these
-uniform float seed_prev;   //   at 0, so a web scene sees one fixed composition
+uniform float seed;        // see SHADER_PRELUDE
+uniform float seed_prev;
 uniform float seed_mix;
 uniform float pixel_scale; // render pixels per CSS pixel (point)
 out vec4 fragColor;
