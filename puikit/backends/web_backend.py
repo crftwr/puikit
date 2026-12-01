@@ -1033,6 +1033,9 @@ class WebBackend(Backend):
             "tint": list(eff.tint[:3]) if eff.tint else None,
             "bloom": eff.bloom, "scanline": eff.scanline, "vignette": eff.vignette,
             "glow": eff.glow, "flicker": eff.flicker, "roll": eff.roll,
+            # Drawn with the glyphs, not composited (PostEffect.drop_shadow): a
+            # client that draws text itself applies it there.
+            "drop_shadow": eff.drop_shadow,
         }))
 
     # --- text input / IME --------------------------------------------------
