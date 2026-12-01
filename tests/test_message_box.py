@@ -355,3 +355,49 @@ def test_press_answers_the_box_from_elsewhere(backend):
     assert not box.press("Maybe")
     assert box.press("Deny")
     assert results == ["Deny"] and panel._layers == []
+
+
+def _click_first_link(panel, box):
+    panel.render()
+    rect = panel._layers[0].rect
+    x0, y0, x1, y1, url = box._md._link_hits[0]
+    mx0, my0, _mx1, _my1 = box._md_rect
+    panel.dispatch_event(Event(
+        type=EventType.MOUSE_CLICK,
+        x=rect.x + mx0 + (x0 + x1) / 2, y=rect.y + my0 + (y0 + y1) / 2,
+        button="left",
+    ))
+    return url
+
+
+@pytest.mark.parametrize("handled", [True, False])
+def test_on_link_sees_a_link_first_and_can_keep_it_from_the_panel(backend, handled):
+    panel = Panel(backend)
+    opened, seen = [], []
+    panel.open_url = opened.append
+
+    def on_link(url):
+        seen.append(url)
+        return handled
+
+    box = show_message_box(panel, "See [the licenses](app:licenses).",
+                           markdown=True, on_link=on_link)
+    assert _click_first_link(panel, box) == "app:licenses"
+    assert seen == ["app:licenses"]
+    assert opened == ([] if handled else ["app:licenses"])
+
+
+def test_on_link_can_close_the_box_through_press(backend):
+    panel = Panel(backend)
+    results = []
+    box = None
+
+    def on_link(url):
+        box.press("OK")
+        return True
+
+    box = show_message_box(panel, "[Licenses](app:licenses)", markdown=True,
+                           on_link=on_link, on_result=results.append)
+    _click_first_link(panel, box)
+    assert results == ["OK"]
+    assert panel._layers == []
