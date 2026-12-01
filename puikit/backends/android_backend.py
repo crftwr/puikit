@@ -38,8 +38,10 @@ from .web_backend import (_BROWSER_IMAGE_FORMATS, _FONT_DIR, _TICK, _WAKE, PROFI
 PROFILE_ANDROID = CapabilityProfile(
     {
         **PROFILE_WEB,
-        # No WebGL here: the Kotlin replayer has no shader pass yet.
-        "background_shader": False,
+        # A shader background: the app runs the scene's GLSL ES 3.00 program (the
+        # one the web backend ships) on an OpenGL ES 3 surface behind the main
+        # window. Textures and passes are not bound, as on the web.
+        "background_shader": True,
         "post_effects": False,
         "ime": False,
         "hover": False,
@@ -564,6 +566,12 @@ class AndroidBackend(WebBackend):
 
     def _is_main_window_visible(self) -> bool:
         return self._main_visible
+
+    def _send_background(self) -> None:
+        """The background belongs to the main window: sent on its transport
+        even when a secondary window is the render target."""
+        with self._window_scope(None):
+            super()._send_background()
 
     def _key_event(self, msg: dict) -> Event | None:
         """A ``key`` message (a keyboard key, by its browser name) or a

@@ -67,7 +67,7 @@ def test_registered_and_profiled():
     assert isinstance(backend, AndroidBackend)
     assert PROFILE_ANDROID.supports("multi_window")
     assert PROFILE_ANDROID.supports("touch")
-    assert not PROFILE_ANDROID.supports("background_shader")
+    assert PROFILE_ANDROID.supports("background_shader")
 
 
 def test_open_waits_for_the_view_size_and_frames_go_to_the_bridge():
@@ -462,3 +462,24 @@ def test_other_backends_take_window_options_unguarded():
         backend.main_window.update_platform_options({"android": {"screen": "other"}})
     finally:
         backend.close()
+
+
+def test_a_shader_background_goes_to_the_main_window_with_its_idle_rest():
+    from puikit.background import Shader
+    bridge, backend = make()
+    with backend:
+        window = backend.create_window(60, 12)
+        glsl = "vec4 puikit_bg_fragment(vec2 p){return vec4(1.0);}"
+        with backend._window_scope(window):      # even while the panel renders
+            backend.set_background(Shader(source="msl", source_glsl=glsl, idle="fade"))
+        assert backend.has_wallpaper
+        child = bridge.children[window.window_id]
+        assert not [m for m in child.messages if m["type"] == "background"]
+        msg = [m for m in bridge.messages if m["type"] == "background"][-1]
+        assert msg["kind"] == "shader" and msg["idle"] == "fade"
+        assert msg["source"].startswith("#version 300 es")
+        # Textures or passes: not bound here, so nothing is drawn.
+        from puikit.background import ShaderTexture
+        backend.set_background(Shader(source="msl", source_glsl=glsl,
+                                      textures=(ShaderTexture(path="/x.png"),)))
+        assert [m for m in bridge.messages if m["type"] == "background"][-1]["kind"] == "none"

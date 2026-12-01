@@ -976,6 +976,10 @@ class WebBackend(Backend):
             "resolution_scale": float(bg.resolution_scale),
             "pixel_density": float(bg.pixel_density),
             "reduced_motion": self.reduced_motion,
+            # What the scene rests as when the app goes idle (Shader.idle):
+            # a client that parks the animation honours it.
+            "idle": "fade" if bg.fades_when_idle else "freeze",
+            "frame_rate": float(bg.frame_rate),
         }))
 
     def _shader_program(self) -> str | None:

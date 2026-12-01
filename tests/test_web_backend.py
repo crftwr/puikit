@@ -272,6 +272,7 @@ def test_shader_background_capability_and_message():
     assert msg["kind"] == "shader"
     assert msg["source"].startswith("#version 300 es")  # GLSL ES 3.00 prelude prepended
     assert msg["speed"] == 2.0
+    assert msg["idle"] == "freeze"                       # Shader's default rest
     assert msg["ink"][0] == pytest.approx(90 / 255)
     # A scene with no web (GLSL) translation clears — nothing to render on web.
     b.set_background(Shader(source="msl", source_hlsl="hlsl"))

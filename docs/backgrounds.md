@@ -91,7 +91,7 @@ client does not set the seed uniforms yet (they read 0).
 |---|---|
 | `source` | **MSL** (Metal), defining `puikit_bg_fragment`. Compiled at `set_background` time; source that fails to compile draws nothing and reports the compiler error rather than raising. |
 | `source_hlsl` | The same scene in **HLSL** for Direct3D 11. `None` → the Windows backend draws the plain backdrop. |
-| `source_glsl` | The same scene in **GLSL ES 3.00** for WebGL2. `None` → the web backend draws the plain backdrop. |
+| `source_glsl` | The same scene in **GLSL ES 3.00** for WebGL2 and Android's OpenGL ES 3. `None` → the web and Android backends draw the plain backdrop. |
 | `speed` | Multiplier on `time`. `0` freezes the scene. |
 | `opacity` | Passed through as a uniform — **advisory**: the shader decides how to use it (unlike `Wallpaper`, where the backend applies it). |
 | `ink` | Line/particle color. `None` lets the backend fill in the theme foreground, so a shader stays on-palette by default; a shader may ignore it. |
@@ -293,6 +293,7 @@ Two prelude details worth knowing before editing one:
 | macOS | The shader gets its own `CAMetalLayer` behind a transparent view, so it advances **without repainting the UI**. `_metal.py`. |
 | Windows | Renders into an offscreen texture that the D2D device context wraps as a bitmap and draws as the frame's backdrop. The texture lives on the backend's own D3D device precisely so D2D wraps it with no copy. `_d3d_shader.py`; see [`windows_backend.md`](windows_backend.md) §9. |
 | Web | WebGL2 in the canvas replayer; see [`web_backend.md`](web_backend.md) §6. |
+| Android | The app's own OpenGL ES 3 surface under the main window's view (XeFM Pocket: `BackgroundView.kt`), running the same GLSL program and uniforms the web client gets. The background message goes to the main window only. Like the web, textures and passes are not bound, so such a scene draws the plain backdrop. The client parks as the desktop backends do (§4.1) - it gets `idle` and `frame_rate` in the message - and, to spare a handheld's battery, renders at no more than 1.5 pixels per dp unless the scene names a `pixel_density`, and at most 60 frames a second unless it names a `frame_rate`. |
 | Curses | No sub-cell pixels — no-op. |
 
 Both GPU paths gate the capability at runtime on whether the shader-compile path
@@ -378,7 +379,8 @@ where the two ramps diverge, and the reason the fade is tracked separately from
 the rate.
 
 The web backend runs its scene from `requestAnimationFrame` with no idle logic,
-so nothing there parks and `idle` is inert on web.
+so nothing there parks and `idle` is inert on web. The Android client parks with
+these same timings and rules (15 s, 40 s down, 15 s up; reduced motion freezes).
 
 ---
 
