@@ -215,6 +215,62 @@ void main() {
 """
 
 
+#: The prelude of one :class:`Pass`'s GLSL program, for a shader with passes or
+#: textures (the GLSL counterpart of the Metal/HLSL ``PassUniforms``). Each pass
+#: is its own program: :meth:`Shader.pass_program_glsl` puts
+#: ``#define PUIKIT_ENTRY <entry>`` and ``#define PUIKIT_PASS_<entry> 1`` after
+#: this, then ``source_glsl``, then :data:`GLSL_PASS_MAIN`. The source's entries
+#: take ``vec4 pos`` (the fragment's position, top-left origin like Metal and
+#: Direct3D) and return ``vec4``; a pass declares the samplers it reads itself,
+#: named ``puikit_s<N>_<anything>`` for input slot N (the renderer binds that
+#: uniform to unit N), so a source whose passes read different kinds of texture
+#: in one slot guards each declaration with its ``PUIKIT_PASS_<entry>``.
+#: ``glsl_from_hlsl`` writes HLSL in this form. Only the screen pass flips Y: an
+#: offscreen target is written and sampled in the same orientation, so the
+#: mapping from ``pos`` to texture coordinates is the one Metal and Direct3D have.
+GLSL_PASS_PRELUDE = """\
+#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp sampler3D;
+uniform vec2 resolution;
+uniform float time;
+uniform float opacity;
+uniform vec4 ink;
+uniform vec4 backdrop;
+uniform float seed;
+uniform float seed_prev;
+uniform float seed_mix;
+uniform float pixel_scale;
+uniform vec4 pass_params;      // Pass.params
+uniform vec4 pass_target;      // the output's width, height, depth (1 if 2D), slice written
+uniform vec4 pass_inputs[8];   // each input's width, height, depth (1 if 2D), 0
+out vec4 fragColor;
+"""
+
+#: The ``main`` closing a pass program (see :data:`GLSL_PASS_PRELUDE`).
+GLSL_PASS_MAIN = """
+void main() {
+    vec2 p = gl_FragCoord.xy;
+#ifdef PUIKIT_SCREEN
+    p.y = pass_target.y - p.y;
+#endif
+    fragColor = PUIKIT_ENTRY(vec4(p, gl_FragCoord.z, 1.0));
+}
+"""
+
+
+def glsl_from_hlsl(source: str) -> str:
+    """``source`` - a scene's ``source_hlsl`` - respelled as GLSL ES 3.00 in the
+    form :data:`GLSL_PASS_PRELUDE` expects, for ``Shader.source_glsl`` of a
+    scene with passes or textures. Textual and best effort: HLSL that relies on
+    implicit int -> float or scalar -> vector conversions must spell them out
+    first (see ``puikit._hlsl_glsl``); check the result with a GLSL compiler."""
+    from ._hlsl_glsl import glsl_from_hlsl as convert
+    return convert(source)
+
+
 #: Sampler address modes a :class:`ShaderTexture` may name per axis.
 _WRAP_MODES = ("repeat", "clamp")
 
@@ -580,6 +636,16 @@ class Shader:
     def program(self) -> str:
         """The full MSL translation unit: the prelude followed by the app's source."""
         return SHADER_PRELUDE + "\n" + self.source
+
+    def pass_program_glsl(self, entry: str, screen: bool) -> str | None:
+        """The GLSL program of one pass running ``entry`` (``screen`` for the
+        pass that draws to the window), or None without ``source_glsl``.
+        See :data:`GLSL_PASS_PRELUDE`."""
+        if not self.source_glsl:
+            return None
+        return (GLSL_PASS_PRELUDE + f"#define PUIKIT_ENTRY {entry}\n"
+                f"#define PUIKIT_PASS_{entry} 1\n" + ("#define PUIKIT_SCREEN 1\n" if screen else "")
+                + self.source_glsl + GLSL_PASS_MAIN)
 
     @property
     def program_glsl(self) -> str | None:

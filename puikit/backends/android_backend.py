@@ -19,7 +19,9 @@ pixels here: the View scales its canvas by the display density.
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import os
 import queue
 import tempfile
@@ -33,14 +35,18 @@ from ..capability import CapabilityProfile
 from ..event import Event, EventType
 from ..gamepad import GamepadMap
 from .web_backend import (_BROWSER_IMAGE_FORMATS, _FONT_DIR, _TICK, _WAKE, PROFILE_WEB, WebBackend,
-                          _asset_id, _encode_raster, _modifier_names, translate_key)
+                          _asset_id, _encode_raster, _modifier_names, _rgba01, translate_key)
 
 PROFILE_ANDROID = CapabilityProfile(
     {
         **PROFILE_WEB,
-        # No WebGL here: the Kotlin replayer has no shader pass yet.
-        "background_shader": False,
-        "post_effects": False,
+        # A shader background: the app runs the scene's GLSL ES 3.00 program (the
+        # one the web backend ships) on an OpenGL ES 3 surface behind the main
+        # window. Textures and passes are not bound, as on the web.
+        "background_shader": True,
+        # set_post_effect: the app draws the main window into a texture and
+        # composites the web client's CRT pass over it and the background.
+        "post_effects": True,
         "ime": False,
         "hover": False,
         "pointer_shape": False,
@@ -56,6 +62,16 @@ PROFILE_ANDROID = CapabilityProfile(
         "multi_window": True,
     }
 )
+
+logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=8)
+def _translated(hlsl: str) -> str:
+    """A scene with passes and no ``source_glsl`` runs here as its HLSL
+    respelled (``glsl_from_hlsl``), translated once per source."""
+    from ..background import glsl_from_hlsl
+    return glsl_from_hlsl(hlsl)
 
 _ANDROID_IMAGE_FORMATS = frozenset(_BROWSER_IMAGE_FORMATS) - {".svg", ".ico", ".cur"}
 
@@ -564,6 +580,99 @@ class AndroidBackend(WebBackend):
 
     def _is_main_window_visible(self) -> bool:
         return self._main_visible
+
+    def _send_background(self) -> None:
+        """The background belongs to the main window: sent on its transport
+        even when a secondary window is the render target. A scene with passes
+        or textures goes as its resolved graph (:meth:`_graph_message`); one
+        that is a single GLSL program goes the web backend's way."""
+        with self._window_scope(None):
+            message = self._graph_message()
+            if message is None:
+                super()._send_background()
+            else:
+                self._server.send(json.dumps(message))
+
+    def _send_post_effect(self) -> None:
+        """The main window's, like the background (see _send_background)."""
+        with self._window_scope(None):
+            super()._send_post_effect()
+
+    def _shader_program(self) -> "str | None":
+        # A scene with passes or textures renders here too (see _graph_message),
+        # so has_wallpaper is true for it as well.
+        if self._graph_message() is not None:
+            return "graph"
+        return super()._shader_program()
+
+    _graph_cache: "tuple[Any, bool, dict | None] | None" = None
+
+    def _graph_message(self) -> "dict | None":
+        """:meth:`_build_graph_message`, kept per background: has_wallpaper asks
+        on every render, and building every pass's program is not free."""
+        key = (self._background, self.reduced_motion)
+        cache = self._graph_cache
+        if cache is not None and cache[0] is key[0] and cache[1] == key[1]:
+            return cache[2]
+        message = self._build_graph_message()
+        self._graph_cache = (key[0], key[1], message)
+        return message
+
+    def _build_graph_message(self) -> "dict | None":
+        """The ``background`` message for a :class:`Shader` with passes or
+        textures and a ``source_glsl`` in the pass form (``GLSL_PASS_PRELUDE``):
+        every pass's program, the textures (by path, decoded by the app), the
+        targets and the steps of ``_bg_graph.plan``. None for any other
+        background, or for a graph that does not hold together (logged)."""
+        from ..background import Shader
+        from ._bg_graph import plan
+
+        bg = self._background
+        if not (isinstance(bg, Shader) and not bg.is_noop and (bg.passes or bg.textures)):
+            return None
+        glsl = bg.source_glsl or (_translated(bg.source_hlsl) if bg.source_hlsl else None)
+        if not glsl:
+            return None
+        if glsl is not bg.source_glsl:
+            from dataclasses import replace
+            bg = replace(bg, source_glsl=glsl)
+        resolved = plan(bg)
+        if resolved.error:
+            logger.warning("background shader not drawn: %s", resolved.error)
+            return None
+        programs: "list[str]" = []
+        index: "dict[tuple[str, bool], int]" = {}
+
+        def step(s) -> dict:
+            key = (s.entry, s.output is None)
+            if key not in index:
+                index[key] = len(programs)
+                programs.append(bg.pass_program_glsl(s.entry, s.output is None))
+            return {"program": index[key], "output": s.output,
+                    "inputs": [list(r) for r in s.inputs],
+                    "params": list(s.params) + [0.0] * (4 - len(s.params))}
+
+        once = [step(s) for s in resolved.once]
+        frame = [step(s) for s in resolved.frame]
+        return {
+            "type": "background", "kind": "graph",
+            "programs": programs, "once": once, "frame": frame,
+            "textures": [{"path": str(t.path), "srgb": bool(t.srgb), "wrap_u": t.wrap_u,
+                          "wrap_v": t.wrap_v, "mipmaps": bool(t.mipmaps)}
+                         for t in bg.textures],
+            "targets": [{"scale": float(t.scale),
+                         "size": list(t.size) if t.size is not None else None,
+                         "format": t.format} for t in resolved.targets],
+            "speed": float(bg.speed),
+            "opacity": float(bg.opacity),
+            "ink": _rgba01(bg.ink, (255, 255, 255)),
+            "backdrop": _rgba01(bg.backdrop, (10, 10, 14)),
+            "resolution_scale": float(bg.resolution_scale),
+            "pixel_density": float(bg.pixel_density),
+            "reduced_motion": self.reduced_motion,
+            "idle": "fade" if bg.fades_when_idle else "freeze",
+            "frame_rate": float(bg.frame_rate),
+        }
 
     def _key_event(self, msg: dict) -> Event | None:
         """A ``key`` message (a keyboard key, by its browser name) or a

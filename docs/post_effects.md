@@ -131,6 +131,19 @@ in `WindowsBackend.PROFILE`).
 
 ---
 
+### Android
+
+The Android backend sends the effect to the app (`posteffect`, with
+`drop_shadow`), which realizes the web client's composite: the main window's
+view draws each frame into a bitmap, the app uploads it, renders the shader
+background into an offscreen texture, and runs the web pass over the two on its
+GL surface under the (now transparent) view (XeFM Pocket: `BackgroundView.kt`).
+The surface is full size under an effect, so text stays crisp, and the
+background alone renders small. `drop_shadow` is drawn with the glyphs
+(`Paint.setShadowLayer`, the macOS shadow's depth, blur and alpha), so an effect
+that has nothing else composites nothing. Roll and flicker stop when the app
+parks, as on the desktop.
+
 ## 5. Relationship to other systems
 
 - [`backgrounds.md`](backgrounds.md) — the same descriptor model, applied

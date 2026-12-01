@@ -67,7 +67,7 @@ def test_registered_and_profiled():
     assert isinstance(backend, AndroidBackend)
     assert PROFILE_ANDROID.supports("multi_window")
     assert PROFILE_ANDROID.supports("touch")
-    assert not PROFILE_ANDROID.supports("background_shader")
+    assert PROFILE_ANDROID.supports("background_shader")
 
 
 def test_open_waits_for_the_view_size_and_frames_go_to_the_bridge():
@@ -462,3 +462,91 @@ def test_other_backends_take_window_options_unguarded():
         backend.main_window.update_platform_options({"android": {"screen": "other"}})
     finally:
         backend.close()
+
+
+def test_a_shader_background_goes_to_the_main_window_with_its_idle_rest():
+    from puikit.background import Shader
+    bridge, backend = make()
+    with backend:
+        window = backend.create_window(60, 12)
+        glsl = "vec4 puikit_bg_fragment(vec2 p){return vec4(1.0);}"
+        with backend._window_scope(window):      # even while the panel renders
+            backend.set_background(Shader(source="msl", source_glsl=glsl, idle="fade"))
+        assert backend.has_wallpaper
+        child = bridge.children[window.window_id]
+        assert not [m for m in child.messages if m["type"] == "background"]
+        msg = [m for m in bridge.messages if m["type"] == "background"][-1]
+        assert msg["kind"] == "shader" and msg["idle"] == "fade"
+        assert msg["source"].startswith("#version 300 es")
+        # With textures (or passes) it goes as a graph, in the pass form.
+        from puikit.background import ShaderTexture
+        backend.set_background(Shader(source="msl", source_glsl=glsl,
+                                      textures=(ShaderTexture(path="/x.png"),)))
+        assert [m for m in bridge.messages if m["type"] == "background"][-1]["kind"] == "graph"
+
+
+def test_a_scene_with_passes_goes_as_its_graph():
+    from puikit.background import Pass, Shader, ShaderTexture, Target
+    bridge, backend = make()
+    glsl = ("vec4 scene(vec4 pos) { return vec4(1.0); }\n"
+            "vec4 show(vec4 pos) { return vec4(0.5); }\n")
+    shader = Shader(source="msl", source_glsl=glsl,
+                    textures=(ShaderTexture(path="/data/day.jpg", srgb=True, name="day"),),
+                    targets=(Target("hdr", scale=0.5),),
+                    passes=(Pass("scene", "hdr", inputs=("day",)),
+                            Pass("show", None, inputs=("hdr",), params=(2.0,))))
+    with backend:
+        backend.set_background(shader)
+        assert backend.has_wallpaper
+    msg = [m for m in bridge.messages if m["type"] == "background"][-1]
+    assert msg["kind"] == "graph" and msg["once"] == []
+    assert [s["output"] for s in msg["frame"]] == [0, None]
+    assert msg["frame"][0]["inputs"] == [["texture", 0]]
+    assert msg["frame"][1]["inputs"] == [["target", 0]] and msg["frame"][1]["params"][0] == 2.0
+    assert msg["textures"][0] == {"path": "/data/day.jpg", "srgb": True, "wrap_u": "repeat",
+                                  "wrap_v": "clamp", "mipmaps": True}
+    assert msg["targets"] == [{"scale": 0.5, "size": None, "format": "rgba16f"}]
+    screen = msg["programs"][msg["frame"][1]["program"]]
+    assert "#define PUIKIT_ENTRY show" in screen and "#define PUIKIT_SCREEN 1" in screen
+    assert "PUIKIT_SCREEN" not in msg["programs"][msg["frame"][0]["program"]].split("void main")[0] \
+        .replace("#ifdef PUIKIT_SCREEN", "")
+
+
+def test_a_broken_graph_draws_the_backdrop():
+    from puikit.background import Pass, Shader
+    bridge, backend = make()
+    with backend:
+        backend.set_background(Shader(source="msl", source_glsl="x",
+                                      passes=(Pass("a", "nowhere"), Pass("b", None))))
+        assert not backend.has_wallpaper
+    assert [m for m in bridge.messages if m["type"] == "background"][-1]["kind"] == "none"
+
+
+def test_a_scene_with_only_hlsl_runs_as_its_translation():
+    from puikit.background import Pass, Shader, Target
+    bridge, backend = make()
+    hlsl = ("float4 scene(float4 pos : SV_Position) : SV_Target { return float4(1, 1, 1, 1); }\n"
+            "Texture2D src : register(t0); SamplerState s : register(s0);\n"
+            "float4 show(float4 pos : SV_Position) : SV_Target "
+            "{ return src.SampleLevel(s, pos.xy / pass_target.xy, 0); }\n")
+    with backend:
+        backend.set_background(Shader(source="msl", source_hlsl=hlsl,
+                                      targets=(Target("hdr"),),
+                                      passes=(Pass("scene", "hdr"), Pass("show", None, inputs=("hdr",)))))
+    msg = [m for m in bridge.messages if m["type"] == "background"][-1]
+    assert msg["kind"] == "graph"
+    assert any("uniform sampler2D puikit_s0_src;" in p for p in msg["programs"])
+
+
+def test_a_post_effect_goes_to_the_main_window():
+    from puikit.posteffect import PostEffect
+    bridge, backend = make()
+    with backend:
+        assert backend.capabilities.supports("post_effects")
+        window = backend.create_window(60, 12)
+        with backend._window_scope(window):
+            backend.set_post_effect(PostEffect(bloom=0.5, scanline=0.3))
+    msg = [m for m in bridge.messages if m["type"] == "posteffect"][-1]
+    assert msg["on"] and msg["bloom"] == 0.5 and msg["scanline"] == 0.3
+    assert msg["drop_shadow"] == 0.0
+    assert not [m for m in bridge.children[window.window_id].messages if m["type"] == "posteffect"]
