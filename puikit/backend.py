@@ -109,7 +109,7 @@ class DeviceScreen:
     other apps still counts.
 
     - ``id``: the backend's name for it, stable across starts; what
-      :meth:`Backend.update_main_window` takes to move the main window there.
+      the main window's ``update_platform_options`` takes to move it there.
     - ``size``: its size in the units ``screen_frames()`` reports (dp on
       Android).
     - ``inches``: its physical width and height, or None where unknown - the
@@ -280,6 +280,14 @@ class WindowHandle:
     def show(self) -> None: ...
     def hide(self) -> None: ...
     def close(self) -> None: ...
+
+    def update_platform_options(self, platform_options=None) -> None:
+        """Change what ``create_window(platform_options=...)`` gave this
+        window, after it is open - the same shape, read the same way. The
+        handle stays the same: its Panel, ``on_event`` and contents carry
+        over, and a RESIZE follows when the window's size changed. Each
+        backend's ``create_window`` lists what it takes; one that takes none
+        ignores this."""
     def set_title(self, title: str) -> None: ...
 
     def frame_px(self) -> tuple[float, float, float, float] | None:
@@ -1387,15 +1395,16 @@ class Backend(ABC):
         desktop backend today, whose monitors ``screen_frames()`` reports."""
         return []
 
-    def update_main_window(self, *,
-                           platform_options: "Mapping[str, Mapping[str, Any]] | None" = None,
-                           ) -> None:
-        """Change the main window's platform options after it is open: what
-        :meth:`create_window` takes for a secondary window, for the window
-        the backend opened itself. Same shape - keyed by platform, an unknown
-        option in this backend's own entry a ``ValueError`` - and each
-        backend's ``update_main_window`` lists what it takes. The base takes
-        none, so an app can pass its options to every backend unguarded."""
+    def update_platform_options(self, *,
+                                platform_options: "Mapping[str, Mapping[str, Any]] | None" = None,
+                                ) -> None:
+        """Change the main window's platform options after it is open - the
+        main window being the backend itself; a secondary window has
+        :meth:`WindowHandle.update_platform_options`. Same shape as
+        :meth:`create_window` takes: keyed by platform, an unknown option in
+        this backend's own entry a ``ValueError``. Each backend's
+        ``update_platform_options`` lists what it takes; the base takes none,
+        so an app can pass its options to every backend unguarded."""
         self._own_platform_options(platform_options, ())
 
     def create_window(self, width: int, height: int, title: str = "",

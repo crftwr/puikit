@@ -121,6 +121,14 @@ class AndroidWindowHandle(WindowHandle):
     def closed(self) -> bool:
         return self._closed
 
+    def update_platform_options(self, platform_options=None) -> None:
+        """``{"android": {"display": ...}}`` as :meth:`AndroidBackend.create_window`
+        takes it: the window moves - to the other screen, or docked under the
+        main one. The surface is opened again where it now goes and the old
+        one closed; this handle, its Panel and ``on_event`` stay, the next
+        render sends everything again, and a RESIZE follows."""
+        self._backend._replace_surface(self, platform_options)
+
     def resize_to_px(self, w: float, h: float) -> None:
         """A window docked under the main screen takes ``h`` (dp) of it; one
         on a screen of its own fills that screen and ignores this."""
@@ -268,7 +276,34 @@ class AndroidBackend(WebBackend):
         self._windows[window_id] = window
         window.transport.send(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
         window.sized.wait(timeout=15.0)
+        window._height = height
         return window
+
+    def _replace_surface(self, window: "AndroidWindowHandle", platform_options) -> None:
+        """WindowHandle.update_platform_options: a new surface where the
+        window now goes, under the same id and handle."""
+        self._assert_ui_thread("update_platform_options")
+        display = self._own_platform_options(platform_options, ("display",)).get("display")
+        if display not in self.WINDOW_DISPLAYS:
+            raise ValueError(f"display must be one of {self.WINDOW_DISPLAYS!r}, not {display!r}")
+        if window.closed:
+            return
+        spec = {"display": display, "h": getattr(window, "_height", 0) * self._base_h,
+                "focusable": bool(window.activates)}
+        # The old surface goes first, so the new one never stacks on it.
+        window.transport.send(json.dumps({"type": "close"}))
+        bridge = self._bridge.openWindow(window.window_id, json.dumps(spec))
+        if bridge is None:
+            raise CapabilityNotSupported("multi_window")
+        window.transport = _BridgeTransport(bridge)
+        window.back = []
+        window.canvas_px = None
+        window.sized.clear()
+        # The new View knows no image yet: every asset is told again.
+        self._sent_images.clear()
+        window.transport.send(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
+        window.sized.wait(timeout=15.0)
+        self._queue.put((window, Event(type=EventType.RESIZE)))
 
     def _on_window_message(self, window: AndroidWindowHandle, text: str) -> None:
         try:
@@ -469,12 +504,13 @@ class AndroidBackend(WebBackend):
         found.sort(key=lambda s: not s.main)
         return found
 
-    def update_main_window(self, *, platform_options=None) -> None:
-        """One Android option, ``{"android": {"screen": id}}``: move the main
-        window - the activity - to that screen (an id from
-        :meth:`device_screens`). Secondary windows stay where they are until
-        the app opens them again; ``screen_frames()`` then reports the
-        screens with the new main one first, and a RESIZE follows."""
+    def update_platform_options(self, *, platform_options=None) -> None:
+        """The main window's one Android option, ``{"android": {"screen":
+        id}}``: move it - the activity - to that screen (an id from
+        :meth:`device_screens`). A secondary window stays where it is until
+        it is told otherwise (its own ``update_platform_options``);
+        ``screen_frames()`` then reports the screens with the new main one
+        first, and a RESIZE follows."""
         screen = self._own_platform_options(platform_options, ("screen",)).get("screen")
         if screen is None:
             return

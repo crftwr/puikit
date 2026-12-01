@@ -406,19 +406,19 @@ def test_a_known_model_says_which_screen_is_on_top(monkeypatch):
         assert [s.position for s in backend.device_screens()] == ["bottom", "top"]
 
 
-def test_update_main_window_moves_the_activity():
+def test_the_main_windows_platform_options_move_the_activity():
     import pytest
     bridge, backend = make()
     with backend:
         backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432], [472, 411]],
                                     "device": _device()}))
-        backend.update_main_window(platform_options={"android": {"screen": "other"},
+        backend.update_platform_options(platform_options={"android": {"screen": "other"},
                                                      "macos": {"whatever": 1}})
-        backend.update_main_window()                       # nothing to change
+        backend.update_platform_options()                       # nothing to change
         with pytest.raises(ValueError):
-            backend.update_main_window(platform_options={"android": {"screen": "third"}})
+            backend.update_platform_options(platform_options={"android": {"screen": "third"}})
         with pytest.raises(ValueError):
-            backend.update_main_window(platform_options={"android": {"display": "main"}})
+            backend.update_platform_options(platform_options={"android": {"display": "main"}})
     assert [m for m in bridge.messages if m["type"] == "place_main"] == [
         {"type": "place_main", "screen": "other"}]
 
@@ -427,4 +427,38 @@ def test_a_backend_without_device_screens_takes_main_window_options_unguarded():
     from puikit.backends import create_backend
     backend = create_backend("memory")
     assert backend.device_screens() == []
-    backend.update_main_window(platform_options={"android": {"screen": "other"}})
+    backend.update_platform_options(platform_options={"android": {"screen": "other"}})
+
+
+def test_a_secondary_window_moves_and_keeps_its_handle():
+    import pytest
+    bridge, backend = make()
+    with backend:
+        window = backend.create_window(60, 12, platform_options={"android": {"display": "secondary"}})
+        first = bridge.children[window.window_id]
+        _drain(backend)
+        window.update_platform_options({"android": {"display": "main"}, "macos": {"x": 1}})
+        second = bridge.children[window.window_id]
+        assert second is not first                       # a new surface ...
+        assert {"type": "close"} in first.messages       # ... the old one closed
+        assert bridge.specs[-1]["display"] == "main" and bridge.specs[-1]["h"] > 0
+        assert backend._windows[window.window_id] is window   # the same handle
+        queued = []
+        while not backend._queue.empty():
+            queued.append(backend._queue.get_nowait())
+        assert any(isinstance(q, tuple) and q[0] is window and q[1].type is EventType.RESIZE
+                   for q in queued)
+        with pytest.raises(ValueError):
+            window.update_platform_options({"android": {"display": "third"}})
+
+
+def test_other_backends_take_window_options_unguarded():
+    from puikit.backends import create_backend
+    backend = create_backend("memory")
+    backend.open()
+    try:
+        window = backend.create_window(40, 10)
+        window.update_platform_options({"android": {"display": "main"}})
+        backend.update_platform_options(platform_options={"android": {"screen": "other"}})
+    finally:
+        backend.close()
