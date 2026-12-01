@@ -139,6 +139,13 @@ class TerminalView(Widget):
         self._lock = threading.Lock()
         self._pending: list[bytes] = []
         self._posted = False
+        # Output seen by the reader thread, for _await_answer: how many chunks,
+        # and whether the last one left synchronized output (mode 2026) open.
+        self._answer = threading.Condition(self._lock)
+        self._out_seq = 0
+        self._out_sync_open = False
+        self._out_sync_done = False     # the last chunk ended a synchronized frame
+        self._edge_cache: dict = {}             # _extend_edges: strip per row
         self._use_ticks = False
         self._ticking = False
         self._exited: int | None | bool = False
@@ -241,6 +248,12 @@ class TerminalView(Widget):
             self._trace.output(data)
         with self._lock:
             self._pending.append(data)
+            self._out_seq += 1
+            opened, closed = data.rfind(b"\x1b[?2026h"), data.rfind(b"\x1b[?2026l")
+            if opened != closed:
+                self._out_sync_open = opened > closed
+            self._out_sync_done = closed > opened
+            self._answer.notify_all()
             if self._posted or self._use_ticks:
                 return
             self._posted = True
@@ -283,8 +296,16 @@ class TerminalView(Widget):
         return True
 
     def _drain_and_render(self) -> None:
-        if self._drain() and self._panel is not None:
+        if self._drain() and self._panel is not None and not self._holding():
             self._panel.render()
+
+    def _holding(self) -> bool:
+        """Synchronized output is open: a frame now would show the screen as
+        it was (see _render_hold), so output that leaves it open draws
+        nothing - the frame comes with the output that ends it, or from the
+        HOLD_MAX_SECONDS timer."""
+        return (self._held_since is not None and self._last_frame is not None
+                and time.monotonic() - self._held_since < self.HOLD_MAX_SECONDS)
 
     def _tick(self) -> bool:
         done = self._exit_pending
@@ -308,10 +329,15 @@ class TerminalView(Widget):
         program started its redraw — eosh clears the line and writes it
         again, and a frame in between showed it blank."""
         if held:
-            self._held_since = time.monotonic()
+            since = self._held_since = time.monotonic()
             self._settle_until = None
             if self._panel is not None:
-                self._panel.call_later(self.HOLD_MAX_SECONDS + 0.01, self._panel.render)
+                # Only for a program that never ends the hold: one that did
+                # has had its frame drawn already.
+                def expired() -> None:
+                    if self._held_since == since and self._panel is not None:
+                        self._panel.render()
+                self._panel.call_later(self.HOLD_MAX_SECONDS + 0.01, expired)
             return
         settle = getattr(self._proc, "sync_settle_seconds", 0.0)
         if settle <= 0 or self._held_since is None:
@@ -320,9 +346,12 @@ class TerminalView(Widget):
         # The pty's renderer may still owe the frame (ConPTY: see
         # PtyProcess.sync_settle_seconds) - keep the held one up until its
         # next output, or ``settle`` seconds without any.
-        self._settle_until = time.monotonic() + settle
+        until = self._settle_until = time.monotonic() + settle
         if self._panel is not None:
-            self._panel.call_later(settle + 0.005, self._panel.render)
+            def settled() -> None:
+                if self._settle_until == until and self._panel is not None:
+                    self._panel.render()
+            self._panel.call_later(settle + 0.005, settled)
 
     def _end_hold(self) -> None:
         self._held_since = None
@@ -630,13 +659,31 @@ class TerminalView(Widget):
                 c = 0 if side == "l" else cols - 1
                 for a, b, color in sides(c, r, side):
                     fill(x, oy + (r + a) * pitch, w, (b - a) * pitch, color)
-        for c in range(cols):
-            for side, y, h in (("t", 0.0, oy), ("b", y1, bottom_h)):
-                if h <= 0:
-                    continue
-                r = 0 if side == "t" else rows - 1
-                for a, b, color in sides(c, r, side):
-                    fill(ox + (c + a) * cw, y, (b - a) * cw, h, color)
+        # The top and bottom strips, merged into one fill per colour run (a
+        # cell each would be some 300 fills a frame) and kept while their row
+        # is: the left and right strips stay a fill per row, so a change in
+        # one row's edge redraws that row alone.
+        for side, y, h, r in (("t", 0.0, oy, 0), ("b", y1, bottom_h, rows - 1)):
+            if h <= 0:
+                continue
+            runs = term.row_cache[r] if r < len(term.row_cache) else None
+            key = (dfg, dbg, page_bg, sel_bg, ox, cw, cols)
+            hit = self._edge_cache.get(side)
+            if hit is not None and hit[0] is runs and hit[1] == key:
+                segments = hit[2]
+            else:
+                segments = []
+                for c in range(cols):
+                    for a, b, color in sides(c, r, side):
+                        x0, x1_ = ox + (c + a) * cw, ox + (c + b) * cw
+                        if (segments and segments[-1][2] == color
+                                and abs(segments[-1][1] - x0) < 1e-9):
+                            segments[-1][1] = x1_
+                        else:
+                            segments.append([x0, x1_, color])
+                self._edge_cache[side] = (runs, key, segments)
+            for x0, x1_, color in segments:
+                fill(x0, y, x1_ - x0, h, color)
         # Corners: the colour at the corner of the corner cell.
         for (c, r, side, pick, x, y, w, h) in (
                 (0, 0, "l", 0, 0.0, 0.0, ox, oy),
@@ -765,10 +812,57 @@ class TerminalView(Widget):
         if data:
             if self._trace is not None:
                 self._trace.key(event.char or event.key or "", len(data))
+            with self._lock:
+                seq = self._out_seq
             self.send(data)
             if self._trace is not None:
                 self._trace.written()
+            self._await_answer(seq)
         return True
+
+    #: How long a key waits for the program's first output, and for the whole
+    #: answer once it began (synchronized output closed, then no more output
+    #: for ANSWER_QUIET_SECONDS). 0 turns the wait off.
+    ANSWER_WAIT_SECONDS = 0.004
+    ANSWER_MAX_SECONDS = 0.012
+    ANSWER_QUIET_SECONDS = 0.0005
+
+    def _await_answer(self, seq: int) -> None:
+        """Hold the UI thread a moment for the program's answer to a key.
+
+        The app draws a frame right after handling the key; a program like an
+        editor answers well within a millisecond, but that frame is already
+        being built and the answer waits behind it for the next one - a whole
+        frame later. Waiting here lets the frame after the key show the answer
+        (draw drains the output). A program that does not answer costs
+        ANSWER_WAIT_SECONDS, one that answers at most ANSWER_MAX_SECONDS; with
+        more input already waiting (a held key outpacing the frames) there is
+        no wait, as Panel.render skips that frame anyway."""
+        if self.ANSWER_WAIT_SECONDS <= 0 or self._proc is None:
+            return
+        backend = getattr(self._panel, "backend", None)
+        if backend is not None and backend.input_pending():
+            return      # the next key is already here: this frame is skipped
+        start = time.monotonic()
+        first = start + self.ANSWER_WAIT_SECONDS
+        last = start + self.ANSWER_MAX_SECONDS
+        with self._lock:
+            while self._out_seq == seq:
+                left = first - time.monotonic()
+                if left <= 0:
+                    return
+                self._answer.wait(left)
+            while True:
+                if self._out_sync_done:
+                    return      # a whole synchronized frame: nothing follows
+                now = time.monotonic()
+                if now >= last:
+                    return
+                seen = self._out_seq
+                quiet = min(last - now, self.ANSWER_QUIET_SECONDS)
+                self._answer.wait(last - now if self._out_sync_open else quiet)
+                if self._out_seq == seen and not self._out_sync_open:
+                    return
 
     def _clipboard_key(self, event: Event) -> bool:
         """Copy or paste for a clipboard key; False for any other key, and

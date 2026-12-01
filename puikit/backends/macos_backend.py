@@ -52,6 +52,15 @@ from AppKit import (
     NSDraggingItem,
     NSEvent,
     NSEventMaskAny,
+    NSEventMaskKeyDown,
+    NSEventMaskKeyUp,
+    NSEventMaskLeftMouseDown,
+    NSEventMaskLeftMouseUp,
+    NSEventMaskOtherMouseDown,
+    NSEventMaskOtherMouseUp,
+    NSEventMaskRightMouseDown,
+    NSEventMaskRightMouseUp,
+    NSEventMaskScrollWheel,
     NSEventModifierFlagCommand,
     NSEventModifierFlagControl,
     NSEventModifierFlagOption,
@@ -543,6 +552,15 @@ _ATTR_CACHE_MAX = 8192
 #: a glyph's ink can stand a little outside its row.
 _BAND_MARGIN_PT = 3.0
 
+# MacOSBackend.input_pending: the events that count as waiting input, and the
+# run-loop mode it looks in - one nothing is scheduled in, so the look runs no
+# timer or callback.
+_INPUT_EVENT_MASK = (
+    NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskLeftMouseDown
+    | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp
+    | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp | NSEventMaskScrollWheel)
+_INPUT_PEEK_MODE = "PuiKitInputPeek"
+
 #: ``PUIKIT_FULL_REDRAW=1``: every frame repaints the whole view (_dirty_bands).
 _FULL_REDRAW = os.environ.get("PUIKIT_FULL_REDRAW") == "1"
 
@@ -986,9 +1004,8 @@ class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
             return
         window_handle = getattr(self, "pk_window", None)
         # What AppKit asks for: the bounds of the rows MacOSBackend.present
-        # marked. It clips the drawing to the marked rows themselves. (Their
-        # list, -getRectsBeingDrawn:count:, brought the process down through
-        # the bridge.)
+        # marked - one rectangle around them all, as the view is layer-backed
+        # (-needsToDrawRect: answers yes for the rows between, too).
         rects = [rect]
         if window_handle is not None:
             # A secondary window's view renders its own display list.
@@ -3386,6 +3403,22 @@ class MacOSBackend(Backend):
         if callback not in self._tick_callbacks:
             self._tick_callbacks.append(callback)
         self._ensure_animation_timer()
+
+    def input_pending(self) -> bool:
+        """A key, mouse button or wheel event waits in the application's
+        queue, not yet dispatched - Panel.render skips a frame the next event
+        would replace. Looked at without removing it, in a run-loop mode of
+        its own: in the default mode the look could run a timer or a
+        callAfter callback in the middle of the frame. Pointer moves are left
+        out, so a moving mouse does not starve the frame."""
+        if NSApp is None or self._view is None:
+            return False
+        try:
+            event = NSApp.nextEventMatchingMask_untilDate_inMode_dequeue_(
+                _INPUT_EVENT_MASK, None, _INPUT_PEEK_MODE, False)
+        except Exception:   # noqa: BLE001 - never let a peek break a frame
+            return False
+        return event is not None
 
     def call_on_main_thread(self, callback) -> None:
         # callAfter posts via performSelectorOnMainThread, which signals a run-loop

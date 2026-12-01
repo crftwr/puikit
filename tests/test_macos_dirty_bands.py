@@ -96,7 +96,7 @@ def test_what_is_not_in_the_list_draws_it_all(state):
 # --- partial == full, pixel for pixel -------------------------------------------
 
 def _render(backend, commands, rep, bands=None):
-    from AppKit import NSGraphicsContext, NSMakeRect, NSRectClipList
+    from AppKit import NSGraphicsContext, NSMakeRect, NSRectClipList, NSUnionRect
     import types
     w, h = rep.pixelsWide(), rep.pixelsHigh()
     backend._target_view = lambda: types.SimpleNamespace(bounds=lambda: NSMakeRect(0, 0, w, h))
@@ -111,7 +111,11 @@ def _render(backend, commands, rep, bands=None):
                                 (y1 - y0) * backend._base_h + 2 * mb._BAND_MARGIN_PT)
                      for y0, y1 in bands]
             NSRectClipList(rects, len(rects))   # what AppKit does around drawRect_
-            rows = backend._drawn_rows(rects)
+            # A layer-backed view is handed one rectangle around them all.
+            union = rects[0]
+            for r in rects[1:]:
+                union = NSUnionRect(union, r)
+            rows = backend._drawn_rows([union])
         backend._render_frame(rows)
     finally:
         NSGraphicsContext.restoreGraphicsState()
