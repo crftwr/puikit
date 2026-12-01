@@ -46,6 +46,7 @@ from ..font import Font
 from ..panel import DrawContext
 from ..text import display_width
 from . import _cell_glyphs
+from . import _terminal_trace
 from .base import Widget
 
 
@@ -163,6 +164,8 @@ class TerminalView(Widget):
         # Prototype instrumentation, shown by the demo page.
         self.stats = {"frames": 0, "rows_rebuilt": 0, "last_update_ms": 0.0,
                       "last_draw_ms": 0.0, "bytes": 0}
+        #: PUIKIT_TERM_TRACE: each keystroke's timeline (_terminal_trace.py).
+        self._trace = _terminal_trace.KeyTrace() if _terminal_trace.wanted() else None
 
     # --- lifecycle ---------------------------------------------------------------
     def start(self, panel: Any) -> None:
@@ -216,6 +219,8 @@ class TerminalView(Widget):
             self._on_child_exit(gen, 127)
 
     def close(self) -> None:
+        if self._trace is not None:
+            self._trace.close()
         # A child hung up here exits later; that exit is not news to whoever
         # closed it.
         self._gen += 1
@@ -232,6 +237,8 @@ class TerminalView(Widget):
 
     # --- worker-thread side ---------------------------------------------------------
     def _on_output(self, data: bytes) -> None:
+        if self._trace is not None:
+            self._trace.output(data)
         with self._lock:
             self._pending.append(data)
             if self._posted or self._use_ticks:
@@ -267,6 +274,8 @@ class TerminalView(Widget):
         data = b"".join(chunks)
         self.stats["bytes"] += len(data)
         settling = self._settle_until is not None
+        if self._trace is not None:
+            self._trace.drained()
         self._term.write(data)
         if settling and self._settle_until is not None:
             # Output after the hold ended: the redraw it was waiting for.
@@ -565,6 +574,8 @@ class TerminalView(Widget):
         st["rows_rebuilt"] = rebuilt
         st["last_update_ms"] = (t1 - t0) * 1000
         st["last_draw_ms"] = (t2 - t1) * 1000
+        if self._trace is not None:
+            self._trace.frame(st["last_update_ms"], st["last_draw_ms"])
 
     def _run_style(self, run, dfg, dbg, page_bg, sel_bg) -> Style:
         style = self._style(run, dfg, dbg, page_bg)
@@ -752,7 +763,11 @@ class TerminalView(Widget):
             return False  # Cmd chords stay the app's
         data = self._encode(event)
         if data:
+            if self._trace is not None:
+                self._trace.key(event.char or event.key or "", len(data))
             self.send(data)
+            if self._trace is not None:
+                self._trace.written()
         return True
 
     def _clipboard_key(self, event: Event) -> bool:

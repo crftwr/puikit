@@ -149,6 +149,7 @@ from ..capability import PROFILE_GUI_DESKTOP, CapabilityProfile
 from ..image import is_raster, source_key
 from ._image_cache import MISS, ImageCache
 from . import _image_loader as _loader
+from ..widgets import _terminal_trace
 from ._macos_image_loader import decode as _decode_image
 from ._macos_image_loader import pixel_size as _imageio_pixel_size
 from ..easing import resolve as _resolve_easing
@@ -3443,11 +3444,14 @@ class MacOSBackend(Backend):
     # --- pixel rendering (called from the view's drawRect) --------------------
 
     def _render_into_view(self) -> None:
-        self._image_wait_deadline = time.perf_counter() + _loader.FRAME_WAIT
+        start = time.perf_counter()
+        self._image_wait_deadline = start + _loader.FRAME_WAIT
         try:
             self._render_frame()
         finally:
             self._image_wait_deadline = None
+        # PUIKIT_TERM_TRACE (xefm#1034): when this frame reached the screen.
+        _terminal_trace.rasterized(start, time.perf_counter())
 
     def _render_frame(self) -> None:
         frame_start = time.perf_counter() if _BG_PROFILE else 0.0
