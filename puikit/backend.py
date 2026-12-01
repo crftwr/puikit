@@ -1049,6 +1049,18 @@ class Backend(ABC):
         on-screen keyboard of its own calls it only when the user asks for
         the platform's. The default no-ops."""
 
+    def set_gamepad(self, *, modifiers=None, layout=None) -> None:
+        """Choose how a gamepad's buttons read (capability "gamepad"):
+        ``modifiers``, the buttons that act as modifiers (positions from
+        ``puikit.gamepad.MODIFIER_CHOICES``, L1 and R1 when None), and
+        ``layout``, where the lettered face buttons sit (``{"a": "south",
+        ...}``, Android's when None). The key table follows the modifiers
+        (``puikit.gamepad.default_keys``). Held keys are let go. A backend
+        with no gamepad keeps the setting and does nothing with it."""
+        from .gamepad import DEFAULT_LAYOUT, MODIFIERS, GamepadMap
+        self.gamepad = GamepadMap(DEFAULT_LAYOUT if layout is None else layout,
+                                  modifiers=MODIFIERS if modifiers is None else modifiers)
+
     def hardware_keyboard(self) -> bool | None:
         """Whether a physical keyboard is attached to a touch device (a
         handheld's dock, a tablet's cover): an app with an on-screen keyboard

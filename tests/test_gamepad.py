@@ -59,3 +59,44 @@ def test_a_modifier_tapped_alone_is_a_key_of_its_own():
     # Both shoulders together: neither is alone.
     pad.press("l1"); pad.press("r1")
     assert pad.release("r1") is None and pad.release("l1") is None
+
+
+def test_the_triggers_can_be_the_modifiers():
+    gmap = GamepadMap(modifiers=("l2", "r2"))
+    assert gmap.press("l2") is None
+    assert gmap.press("dpad_down") == ("pagedown", frozenset())  # paging follows
+    assert gmap.press("x") == ("west", frozenset({"l2"}))
+    assert gmap.release("l2") is None
+    # L1 is a plain button now, a key on the press.
+    assert gmap.press("l1") == ("l1", frozenset())
+    assert gmap.press("l2") is None
+    assert gmap.release("l2") == ("l2", frozenset())             # tapped alone
+
+
+def test_combinations_follow_the_maps_own_order():
+    gmap = GamepadMap(modifiers=("r2", "l2"))
+    gmap.press("l2"); gmap.press("r2")
+    assert gmap.press("y") == ("north", frozenset({"l2", "r2"}))
+    assert combination({"l2", "r2"}, NORTH, ("r2", "l2")) == "r2-l2-north"
+
+
+def test_no_modifiers_at_all():
+    gmap = GamepadMap(modifiers=())
+    assert gmap.press("l1") == ("l1", frozenset())
+    assert gmap.press("dpad_down") == ("down", frozenset())
+
+
+def test_a_face_button_or_the_dpad_cannot_be_a_modifier():
+    import pytest
+    for wrong in (("south",), ("dpad_up",), ("start",), ("l1", "l1")):
+        with pytest.raises(ValueError):
+            GamepadMap(modifiers=wrong)
+
+
+def test_set_gamepad_on_any_backend():
+    from puikit.backends.memory_backend import MemoryBackend
+    backend = MemoryBackend(width=10, height=5)
+    backend.set_gamepad(modifiers=("l2", "r2"))
+    assert backend.gamepad.modifiers == ("l2", "r2")
+    backend.set_gamepad()
+    assert backend.gamepad.modifiers == ("l1", "r1")

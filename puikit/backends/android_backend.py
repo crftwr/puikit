@@ -172,9 +172,8 @@ class AndroidBackend(WebBackend):
         # frame so the View can log key-to-draw latency (Phase 0 measurement).
         self._pending_key_t: float | None = None
         #: Gamepad buttons: Android button name -> physical position -> key
-        #: (puikit.gamepad), with the held gamepad modifiers. The default
-        #: tables for now; another layout or key table is a different
-        #: GamepadMap here, nothing else.
+        #: (puikit.gamepad), with the held gamepad modifiers; set_gamepad
+        #: puts another map here.
         self.gamepad = GamepadMap()
         self._windows: dict[str, AndroidWindowHandle] = {}
         # The main window's per-surface state while a secondary window is the
@@ -493,7 +492,8 @@ class AndroidBackend(WebBackend):
         event, or None.
 
         A gamepad button goes through :attr:`gamepad`: layout, then the key
-        table, with L1 / R1 held as gamepad modifiers. What comes out is a
+        table, with its modifiers (L1 / R1 unless ``set_gamepad`` chose
+        others) held as gamepad modifiers. What comes out is a
         keyboard key (``enter``, ``pagedown``) or, for a combination the table
         does not list, the position itself with the held gamepad modifiers in
         ``modifiers`` beside any keyboard ones (``dpad_left`` + ``l1``). Its
