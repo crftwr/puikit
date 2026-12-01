@@ -84,14 +84,14 @@ unfocused window re-arms the tick on each move without anyone coming back
 (`backends/_bg_seed.py`). On that return `seed_prev` keeps the old seed and
 `seed_mix` eases 0 → 1 over six seconds of wall time, so a scene can blend the
 old composition into the new one instead of cutting — hashing `floor(time /
-period)` with the seed is how a scene picks what each period shows. The web
-client does not set the seed uniforms yet (they read 0).
+period)` with the seed is how a scene picks what each period shows. The web and
+Android clients keep the seed the same way on their side.
 
 | Field | Meaning |
 |---|---|
 | `source` | **MSL** (Metal), defining `puikit_bg_fragment`. Compiled at `set_background` time; source that fails to compile draws nothing and reports the compiler error rather than raising. |
 | `source_hlsl` | The same scene in **HLSL** for Direct3D 11. `None` → the Windows backend draws the plain backdrop. |
-| `source_glsl` | The same scene in **GLSL ES 3.00** for WebGL2 and Android's OpenGL ES 3: the single-pass form (`GLSL_PRELUDE`), or for a scene with passes or textures the pass form (§3.5). `None` → the web backend draws the plain backdrop; the Android backend runs a scene with passes or textures as its `source_hlsl` translated (`glsl_from_hlsl`). |
+| `source_glsl` | The same scene in **GLSL ES 3.00** for WebGL2 and Android's OpenGL ES 3: the single-pass form (`GLSL_PRELUDE`), or for a scene with passes or textures the pass form (§3.5). `None` → a single-pass scene draws the plain backdrop on web; a scene with passes or textures runs on the web and Android backends as its `source_hlsl` translated (`glsl_from_hlsl`). |
 | `speed` | Multiplier on `time`. `0` freezes the scene. |
 | `opacity` | Passed through as a uniform — **advisory**: the shader decides how to use it (unlike `Wallpaper`, where the backend applies it). |
 | `ink` | Line/particle color. `None` lets the backend fill in the theme foreground, so a shader stays on-palette by default; a shader may ignore it. |
@@ -154,10 +154,6 @@ frame.
 Sample at an explicit level (`level(l)` / `SampleLevel`) where the scene can:
 screen derivatives jump wherever a map's `u` wraps, which picks the smallest mip
 along a visible seam, and HLSL rejects implicit-derivative samples in loops.
-
-The web backend binds no textures and runs no passes yet; it draws the
-backdrop for a textured or multi-pass scene rather than run it without its
-inputs.
 
 ### 3.2 Passes and targets
 
@@ -316,8 +312,8 @@ Two prelude details worth knowing before editing one:
 |---|---|
 | macOS | The shader gets its own `CAMetalLayer` behind a transparent view, so it advances **without repainting the UI**. `_metal.py`. |
 | Windows | Renders into an offscreen texture that the D2D device context wraps as a bitmap and draws as the frame's backdrop. The texture lives on the backend's own D3D device precisely so D2D wraps it with no copy. `_d3d_shader.py`; see [`windows_backend.md`](windows_backend.md) §9. |
-| Web | WebGL2 in the canvas replayer; see [`web_backend.md`](web_backend.md) §6. |
-| Android | The app's own OpenGL ES 3 surface under the main window's view (XeFM Pocket: `BackgroundView.kt`, `ShaderGraph.kt`). A single-pass scene runs the same GLSL program and uniforms the web client gets; a scene with passes or textures goes as its resolved graph (`_bg_graph.plan`: every pass's program in the pass form of §3.5, the textures by path, the targets, the once and frame steps) and the app runs it as Metal and Direct3D do - half-float targets where the GPU renders to them, 3D targets baked slice by slice, the seeds (`seed`, `seed_prev`, `seed_mix`) kept as `SceneSeed` keeps them. The messages go to the main window only. The client parks as the desktop backends do (§4.1) - it gets `idle` and `frame_rate` in the message - and renders at no more than 1.5 pixels per dp unless the scene names a `pixel_density`, and at most 60 frames a second unless it names a `frame_rate`. |
+| Web | WebGL2 in the canvas replayer; see [`web_backend.md`](web_backend.md) §6. A single-pass scene goes as its GLSL program; a scene with passes or textures as its resolved graph (`_bg_graph.plan`: every pass's program in the pass form of §3.5, the textures by URL, the targets, the once and frame steps), which the client runs as Metal and Direct3D do - half-float targets where the GPU renders to them, 3D targets baked slice by slice, the seeds (`seed`, `seed_prev`, `seed_mix`) kept as `SceneSeed` keeps them. The client parks as the desktop backends do (§4.1) - it gets `idle` and `frame_rate` in the message - and draws at most 60 frames a second unless the scene names a `frame_rate`. |
+| Android | The app's own OpenGL ES 3 surface under the main window's view (XeFM Pocket: `BackgroundView.kt`, `ShaderGraph.kt`), sent the web backend's messages - the graph's textures by path instead of URL - and running them the same way. The messages go to the main window only. It renders at no more than 1.5 pixels per dp unless the scene names a `pixel_density`. |
 | Curses | No sub-cell pixels — no-op. |
 
 Both GPU paths gate the capability at runtime on whether the shader-compile path
@@ -402,9 +398,9 @@ asks to be rid of, so its rest state is the still frame. That is the one case
 where the two ramps diverge, and the reason the fade is tracked separately from
 the rate.
 
-The web backend runs its scene from `requestAnimationFrame` with no idle logic,
-so nothing there parks and `idle` is inert on web. The Android client parks with
-these same timings and rules (15 s, 40 s down, 15 s up; reduced motion freezes).
+The web and Android clients park with these same timings and rules (15 s,
+40 s down, 15 s up; reduced motion freezes), counting input on their own side:
+in the browser, keys, pointer and wheel events on the page.
 
 ---
 

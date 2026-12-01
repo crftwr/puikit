@@ -302,13 +302,24 @@ use) is prepended, so a scene is just the one `puikit_bg_fragment(vec2 pos)`
 function. A scene with no `source_glsl` draws nothing on web (the plain page
 background), just as a missing `source_hlsl` does on Windows.
 
-- **Client** — a second `<canvas>` sits behind the UI canvas (`z-index: -1`) with
-  a WebGL context. `set_background` sends the compiled GLSL program plus uniforms
-  (`ink` / `backdrop` / `opacity` / `speed` / `resolution_scale`); the client
-  compiles it (a broken shader degrades to no background, never throws), runs its
-  own `requestAnimationFrame` clock, and draws a fullscreen triangle each frame.
-  The clock is client-side, so the scene animates with no server round-trip;
-  `reduced_motion` freezes it.
+- **Client** — a second `<canvas>` sits behind the UI canvas (`z-index: 0`) with
+  a WebGL2 context. `set_background` sends the compiled GLSL program plus uniforms
+  (`ink` / `backdrop` / `opacity` / `speed` / `resolution_scale` / `idle` /
+  `frame_rate`); the client compiles it (a broken shader degrades to no
+  background, never throws), runs its own `requestAnimationFrame` clock, and
+  draws a fullscreen triangle each frame. The clock is client-side, so the scene
+  animates with no server round-trip; it parks after 15 s without input on the
+  page, as the desktop backends do ([`backgrounds.md`](backgrounds.md) §4.1),
+  and `reduced_motion` freezes it.
+- **Passes and textures** — a scene with either goes as a `graph` message
+  instead: every pass's program (from `source_glsl` in the pass form, or its
+  `source_hlsl` translated by `glsl_from_hlsl`), the targets, the once and
+  frame steps of `_bg_graph.plan`, and each texture as a URL (`/image/<token>`,
+  fetched like an image on a connection of its own; its token is never evicted,
+  so a reloaded page finds it again). The client decodes the textures with no
+  colour management, bakes the once passes and runs the frame passes in order
+  every frame, the last one to the canvas; until the textures arrive it draws
+  nothing over the page background.
 - **Showing through** — the UI canvas clears transparent, so the scene shows
   wherever the UI doesn't paint. `set_surface_opacity(<1)` dissolves the flat
   **surface fills** (`fill_rect`) to that alpha so the scene shows through the
@@ -335,8 +346,11 @@ re-renders (a dirty flag); the pass runs its own clock so the animated fields
 move. `reduced_motion` drops `roll`/`flicker` (the backend sends
 `PostEffect.without_motion()`), matching macOS/Windows. `bloom` is an
 approximation (a ring-sampled bright-pass halo, not the native Core Image /
-Direct2D blur) and `curvature` (barrel distortion) and the text-only
-`drop_shadow` are not yet applied. XeFM's **Phosphor** theme pairs its
+Direct2D blur) and `curvature` (barrel distortion) is not applied. The
+text-only `drop_shadow` is a canvas shadow on the text ops (the macOS shadow's
+depth, blur and alpha), so an effect with nothing else opens no WebGL canvas.
+Roll and flicker stop while the page is idle, and the pass composites again
+only when the UI, the background or its own motion changed. XeFM's **Phosphor** theme pairs its
 `post_effect: 'crt'` with the rain shader background, so both render together on
 web (`make run-web`, switch to Phosphor).
 

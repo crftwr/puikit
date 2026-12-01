@@ -131,6 +131,16 @@ in `WindowsBackend.PROFILE`).
 
 ---
 
+### Web
+
+The web client composites in WebGL: a canvas over the UI samples the UI canvas
+and the shader background's canvas as textures and runs one fragment shader
+(see [`web_backend.md`](web_backend.md) §6, "Post effects"). `drop_shadow` is
+drawn with the glyphs (a canvas text shadow, the macOS shadow's depth, blur and
+alpha), so an effect that has nothing else composites nothing. Roll and flicker
+stop when the page parks, and nothing is composited again until the UI, the
+background or the effect's own motion changes.
+
 ### Android
 
 The Android backend sends the effect to the app (`posteffect`, with

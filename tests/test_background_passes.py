@@ -132,15 +132,14 @@ class TestDescriptors:
                    **{k: v for k, v in CHAIN.items() if k != "source"})
         assert Shader(**dataclasses.asdict(s)) == s
 
-    def test_the_web_backend_declines_a_textured_or_multi_pass_scene(self):
+    def test_the_web_backend_sends_a_textured_or_multi_pass_scene_as_a_graph(self):
         from puikit.backends.web_backend import WebBackend
-        backend = WebBackend.__new__(WebBackend)
-        backend._background = Shader(source_glsl="vec4 f;", **CHAIN)
-        assert backend._shader_program() is None
+        backend = WebBackend(open_browser=False)
         backend._background = Shader(source="x", source_glsl="vec4 f;", textures=["a.png"])
         assert backend._shader_program() is None
+        assert backend._graph_message()["kind"] == "graph"
         backend._background = Shader(source="x", source_glsl="vec4 f;")
-        assert backend._shader_program() is not None
+        assert backend._shader_program() is not None and backend._graph_message() is None
 
 
 class TestPlan:

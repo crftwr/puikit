@@ -17,7 +17,7 @@ import pytest
 
 from puikit import Font, FontSlant, FontWeight, Panel, Style, TextAttribute
 from puikit.backends import create_backend
-from puikit.backends import _ttf
+from puikit.backends import _ttf, web_backend
 from puikit.backends._web_server import WebServer
 from puikit.backends.web_backend import (
     PROFILE_WEB,
@@ -700,3 +700,83 @@ def test_the_server_streams_a_registered_image_and_nothing_else(tmp_path):
         assert _http_get(port, "/image/../" + str(secret))[0] == 404
     finally:
         server.close()
+
+
+# --- background scenes with passes and textures ---------------------------------
+
+
+def _graph_shader(tmp_path):
+    from puikit.background import Pass, Shader, ShaderTexture, Target
+    day = tmp_path / "day.jpg"
+    day.write_bytes(b"\xff\xd8\xff" + b"x" * 100)
+    glsl = ("vec4 scene(vec4 pos) { return vec4(1.0); }\n"
+            "vec4 show(vec4 pos) { return vec4(0.5); }\n")
+    return day, Shader(source="msl", source_glsl=glsl, idle="fade",
+                       textures=(ShaderTexture(path=str(day), srgb=True, name="day"),),
+                       targets=(Target("hdr", scale=0.5),),
+                       passes=(Pass("scene", "hdr", inputs=("day",)),
+                               Pass("show", None, inputs=("hdr",))))
+
+
+def test_a_scene_with_passes_goes_as_its_graph_with_texture_urls(tmp_path):
+    day, shader = _graph_shader(tmp_path)
+    b = _backend()
+    b._server = _FakeServer()
+    b.set_background(shader)
+    assert b.has_wallpaper
+    (msg,) = b._server.sent
+    assert msg["kind"] == "graph" and msg["idle"] == "fade"
+    assert [s["output"] for s in msg["frame"]] == [0, None]
+    (tex,) = msg["textures"]
+    assert set(tex) == {"url", "srgb", "wrap_u", "wrap_v", "mipmaps"} and tex["srgb"]
+    assert str(day) not in json.dumps(msg)
+    assert b._image_response(tex["url"][len("/image/"):]) == (str(day), "image/jpeg")
+
+
+def test_a_texture_url_outlives_the_image_tokens(tmp_path):
+    day, shader = _graph_shader(tmp_path)
+    b = _backend()
+    b._server = _FakeServer()
+    b.set_background(shader)
+    url = b._server.sent[-1]["textures"][0]["url"]
+    for i in range(web_backend._IMAGE_TOKENS_MAX + 5):
+        photo = tmp_path / f"p{i}.png"
+        photo.write_bytes(b"x")
+        b._ensure_image(str(photo))
+    b._on_connect()                       # a reload: the same scene, the same URL
+    graph = [m for m in b._server.sent if m.get("type") == "background"][-1]
+    assert graph["textures"][0]["url"] == url
+    assert b._image_response(url[len("/image/"):]) == (str(day), "image/jpeg")
+
+
+def test_a_scene_with_only_hlsl_runs_on_web_as_its_translation():
+    from puikit.background import Pass, Shader, Target
+    hlsl = ("float4 scene(float4 pos : SV_Position) : SV_Target { return float4(1, 1, 1, 1); }\n"
+            "Texture2D src : register(t0); SamplerState s : register(s0);\n"
+            "float4 show(float4 pos : SV_Position) : SV_Target "
+            "{ return src.SampleLevel(s, pos.xy / pass_target.xy, 0); }\n")
+    b = _backend()
+    b._server = _FakeServer()
+    b.set_background(Shader(source="msl", source_hlsl=hlsl, targets=(Target("hdr"),),
+                            passes=(Pass("scene", "hdr"), Pass("show", None, inputs=("hdr",)))))
+    msg = b._server.sent[-1]
+    assert msg["kind"] == "graph"
+    assert any("uniform sampler2D puikit_s0_src;" in p for p in msg["programs"])
+
+
+def test_the_post_effect_carries_drop_shadow():
+    from puikit.posteffect import PostEffect
+    b = _backend()
+    b._server = _FakeServer()
+    b.set_post_effect(PostEffect(drop_shadow=0.8))
+    assert b._server.sent[-1] == {**b._server.sent[-1], "type": "posteffect", "on": True,
+                                  "drop_shadow": 0.8}
+
+
+def test_the_client_runs_graphs_and_draws_the_text_shadow():
+    # The page's side of the two messages above (client.js is not run here).
+    with open(os.path.join(os.path.dirname(web_backend.__file__), "web", "client.js"),
+              encoding="utf-8") as f:
+        js = f.read()
+    assert 'msg.kind === "graph"' in js and "puikit_s(\\d)_" in js
+    assert "msg.drop_shadow" in js and "shadowOffsetY = textShadow.dy" in js

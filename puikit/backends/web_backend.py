@@ -29,7 +29,9 @@ drop. Everything the demo catalog exercises otherwise runs.
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import os
 import queue
 import secrets
@@ -240,6 +242,16 @@ _IMAGE_CONTENT_TYPES = {
 #: right after it is first drawn, so this only has to outlast that.
 _IMAGE_TOKENS_MAX = 512
 
+logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=8)
+def _translated(hlsl: str) -> str:
+    """A scene with passes and no ``source_glsl`` runs on GLSL as its HLSL
+    respelled (``glsl_from_hlsl``), translated once per source."""
+    from ..background import glsl_from_hlsl
+    return glsl_from_hlsl(hlsl)
+
 
 def _encode_raster(raster: Any) -> tuple[bytes, str] | None:
     """A raster as an image file the browser reads: PNG when any pixel is
@@ -352,6 +364,9 @@ class WebBackend(Backend):
         self._image_tokens: dict[str, str] = {}
         self._image_sources: "OrderedDict[str, tuple[str, Any]]" = OrderedDict()
         self._image_lock = threading.Lock()
+        # A background scene's textures, by path and by token (_texture_source).
+        self._texture_tokens: dict[str, str] = {}
+        self._texture_paths: dict[str, str] = {}
         self._pointer_shape: str | None = None
         # Active background (a Shader, or None), and the surface-reveal machinery
         # that lets it show through: fills recorded inside a reveal-exempt
@@ -917,6 +932,8 @@ class WebBackend(Backend):
         or a raster that has since died."""
         with self._image_lock:
             entry = self._image_sources.get(token)
+            if entry is None and token in self._texture_paths:
+                entry = ("path", self._texture_paths[token])
         if entry is None:
             return None
         kind, ref = entry
@@ -952,23 +969,34 @@ class WebBackend(Backend):
 
     def set_background(self, background: Any) -> None:
         """Install a shader background rendered in WebGL behind the UI canvas, or
-        clear it with ``None`` / a scene with no ``source_glsl``. Only the
-        ``Shader`` kind is handled (a scene ships GLSL like it ships HLSL for
-        Windows); anything else clears to solid."""
+        clear it with ``None`` / a scene with no GLSL. Only the ``Shader`` kind
+        is handled (a scene ships GLSL like it ships HLSL for Windows); anything
+        else clears to solid. A scene of one program goes as that program; one
+        with passes or textures as its resolved graph (:meth:`_graph_message`),
+        translated from its HLSL when it has no GLSL of its own."""
         self._background = background
         self._send_background()
 
     def _send_background(self) -> None:
         if self._server is None:
             return
+        graph = self._graph_message()
+        if graph is not None:
+            self._server.send(json.dumps(graph))
+            return
         prog = self._shader_program()
         if prog is None:
             self._server.send(json.dumps({"type": "background", "kind": "none"}))
             return
-        bg = self._background
         self._server.send(json.dumps({
-            "type": "background", "kind": "shader",
-            "source": prog,
+            "type": "background", "kind": "shader", "source": prog,
+            **self._scene_settings(self._background),
+        }))
+
+    def _scene_settings(self, bg: Any) -> dict:
+        """What a client needs besides the program(s): the uniforms' values,
+        the resolution and how the scene rests."""
+        return {
             "speed": float(bg.speed),
             "opacity": float(bg.opacity),
             "ink": _rgba01(bg.ink, (255, 255, 255)),
@@ -980,15 +1008,12 @@ class WebBackend(Backend):
             # a client that parks the animation honours it.
             "idle": "fade" if bg.fades_when_idle else "freeze",
             "frame_rate": float(bg.frame_rate),
-        }))
+        }
 
     def _shader_program(self) -> str | None:
-        """The active shader's GLSL program, or None when nothing renders on web
-        (no background, not a Shader, no ``source_glsl``, or a no-op).
-
-        Nor for a scene that needs textures or passes: the web client binds
-        neither yet, and a scene run without its inputs would draw garbage (an
-        unbound sampler, a pass's output missing) rather than the plain backdrop."""
+        """The active shader's GLSL program, or None when nothing renders as a
+        single program (no background, not a Shader, no ``source_glsl``, a
+        no-op, or a scene with textures or passes - that one goes as a graph)."""
         from ..background import Shader
 
         bg = self._background
@@ -996,11 +1021,84 @@ class WebBackend(Backend):
             return bg.program_glsl
         return None
 
+    _graph_cache: "tuple[Any, bool, dict | None] | None" = None
+
+    def _graph_message(self) -> "dict | None":
+        """:meth:`_build_graph_message`, kept per background: has_wallpaper asks
+        on every render, and building every pass's program is not free."""
+        key = (self._background, self.reduced_motion)
+        cache = self._graph_cache
+        if cache is not None and cache[0] is key[0] and cache[1] == key[1]:
+            return cache[2]
+        message = self._build_graph_message()
+        self._graph_cache = (key[0], key[1], message)
+        return message
+
+    def _build_graph_message(self) -> "dict | None":
+        """The ``background`` message for a :class:`Shader` with passes or
+        textures, in the GLSL pass form (``GLSL_PASS_PRELUDE``): every pass's
+        program, the textures (:meth:`_texture_source`), the targets and the
+        steps of ``_bg_graph.plan``. None for any other background, or for a
+        graph that does not hold together (logged)."""
+        from ..background import Shader
+        from ._bg_graph import plan
+
+        bg = self._background
+        if not (isinstance(bg, Shader) and not bg.is_noop and (bg.passes or bg.textures)):
+            return None
+        glsl = bg.source_glsl or (_translated(bg.source_hlsl) if bg.source_hlsl else None)
+        if not glsl:
+            return None
+        if glsl is not bg.source_glsl:
+            from dataclasses import replace
+            bg = replace(bg, source_glsl=glsl)
+        resolved = plan(bg)
+        if resolved.error:
+            logger.warning("background shader not drawn: %s", resolved.error)
+            return None
+        programs: "list[str]" = []
+        index: "dict[tuple[str, bool], int]" = {}
+
+        def step(s) -> dict:
+            key = (s.entry, s.output is None)
+            if key not in index:
+                index[key] = len(programs)
+                programs.append(bg.pass_program_glsl(s.entry, s.output is None))
+            return {"program": index[key], "output": s.output,
+                    "inputs": [list(r) for r in s.inputs],
+                    "params": list(s.params) + [0.0] * (4 - len(s.params))}
+
+        once = [step(s) for s in resolved.once]
+        frame = [step(s) for s in resolved.frame]
+        return {
+            "type": "background", "kind": "graph",
+            "programs": programs, "once": once, "frame": frame,
+            "textures": [{**self._texture_source(str(t.path)), "srgb": bool(t.srgb),
+                          "wrap_u": t.wrap_u, "wrap_v": t.wrap_v, "mipmaps": bool(t.mipmaps)}
+                         for t in bg.textures],
+            "targets": [{"scale": float(t.scale),
+                         "size": list(t.size) if t.size is not None else None,
+                         "format": t.format} for t in resolved.targets],
+            **self._scene_settings(bg),
+        }
+
+    def _texture_source(self, path: str) -> dict:
+        """Where the client reads a scene's texture: a URL the page fetches
+        like an image (GET /image/<token>), on a connection of its own. Its
+        token is kept for the backend's life, never evicted with the images',
+        so a reloaded page still finds the scene it is sent again."""
+        with self._image_lock:
+            token = self._texture_tokens.get(path)
+            if token is None:
+                token = self._texture_tokens[path] = secrets.token_urlsafe(18)
+                self._texture_paths[token] = path
+        return {"url": f"/image/{token}"}
+
     @property
     def has_wallpaper(self) -> bool:
         # True when a shader actually renders behind the UI, so a
         # reveal_mode="transparent" pane drops its fill to expose it.
-        return self._shader_program() is not None
+        return self._shader_program() is not None or self._graph_message() is not None
 
     def _on_reduced_motion_changed(self) -> None:
         # Re-issue the background and post effect so the client freezes / resumes
