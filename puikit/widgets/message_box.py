@@ -309,6 +309,17 @@ class MessageBox:
         return True  # modal: swallow everything else
 
 
+def _room(panel: Any) -> tuple[float, float]:
+    """The extent a box may take: a Panel bound to a secondary window has
+    that window's size, not the main window's (the backend's)."""
+    window = getattr(panel, "_window", None)
+    if window is not None:
+        w, h = window.size_units
+        if w > 0 and h > 0:
+            return (w, h)
+    return panel.backend.size_units
+
+
 def show_message_box(
     panel: Any,
     message: str,
@@ -419,7 +430,7 @@ def show_message_box(
         msg_w + 4,
         label_w + 4,
     )
-    w = max(28, min(math.ceil(content_w) + 4, panel.backend.size_units[0]))
+    w = max(28, min(math.ceil(content_w) + 4, _room(panel)[0]))
     if not markdown:
         # The width draw() writes in (from x=2 to the frame): a line wider
         # than that wraps instead of running under the frame.
@@ -447,7 +458,7 @@ def show_message_box(
         h = n_rows + 7
     # Never taller than the screen: a long message scrolls inside the box
     # (wheel, PageUp/PageDown) instead of running off it.
-    h = min(h, panel.backend.size_units[1] - 2.0)
+    h = min(h, _room(panel)[1] - 2.0)
     box._panel = panel
     panel.push_layer(
         box, z=z, hints={"shadow": True, "dim_below": dim_below, "w": float(w), "h": float(h)}

@@ -374,21 +374,57 @@ def test_a_screen_or_keyboard_coming_or_going_is_a_resize():
         assert backend.hardware_keyboard() is True
 
 
-def test_choose_screens_asks_the_app_only_with_a_second_screen():
+
+def _device(**extra):
+    return {"manufacturer": "Acme", "model": "Duo", "screens": [
+        {"id": "default", "w": 768, "h": 432, "inches": [4.8, 2.7], "main": True},
+        {"id": "other", "w": 472, "h": 411, "inches": [2.95, 2.57], "main": False}], **extra}
+
+
+def test_device_screens_list_every_screen_main_first():
+    _, backend = make()
+    with backend:
+        assert backend.device_screens() == []
+        device = _device()
+        device["screens"].reverse()                    # the main one comes first anyway
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432]],
+                                    "device": device}))
+        screens = backend.device_screens()
+    assert [s.id for s in screens] == ["default", "other"]
+    assert screens[0].main and screens[0].inches == (4.8, 2.7) and screens[1].size == (472.0, 411.0)
+    assert all(s.position is None for s in screens)      # an unknown model
+
+
+def test_a_known_model_says_which_screen_is_on_top(monkeypatch):
+    from puikit.backends import android_backend
+    monkeypatch.setitem(android_backend._SCREEN_POSITIONS, ("acme", "duo"),
+                        {"default": "bottom", "other": "top"})
+    _, backend = make()
+    with backend:
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432]],
+                                    "device": _device()}))
+        assert [s.position for s in backend.device_screens()] == ["bottom", "top"]
+
+
+def test_update_main_window_moves_the_activity():
+    import pytest
     bridge, backend = make()
     with backend:
-        assert backend.capabilities.supports("screen_chooser")
-        assert backend.choose_screens() is False             # nothing reported yet
-        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432]], "all": 1}))
-        assert backend.choose_screens() is False
-        # One screen used (the other left to Android), two on the device.
-        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432]], "all": 2}))
-        assert backend.choose_screens() is True
-    assert {"type": "choose_screens"} in bridge.messages
+        backend.deliver(json.dumps({"type": "displays", "screens": [[768, 432], [472, 411]],
+                                    "device": _device()}))
+        backend.update_main_window(platform_options={"android": {"screen": "other"},
+                                                     "macos": {"whatever": 1}})
+        backend.update_main_window()                       # nothing to change
+        with pytest.raises(ValueError):
+            backend.update_main_window(platform_options={"android": {"screen": "third"}})
+        with pytest.raises(ValueError):
+            backend.update_main_window(platform_options={"android": {"display": "main"}})
+    assert [m for m in bridge.messages if m["type"] == "place_main"] == [
+        {"type": "place_main", "screen": "other"}]
 
 
-def test_a_backend_without_screens_to_choose_says_so():
+def test_a_backend_without_device_screens_takes_main_window_options_unguarded():
     from puikit.backends import create_backend
     backend = create_backend("memory")
-    assert backend.choose_screens() is False
-    assert not backend.capabilities.supports("screen_chooser")
+    assert backend.device_screens() == []
+    backend.update_main_window(platform_options={"android": {"screen": "other"}})

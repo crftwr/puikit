@@ -103,6 +103,31 @@ DEFAULT_STYLE = Style()
 
 
 @dataclass(frozen=True)
+class DeviceScreen:
+    """One of a device's screens (:meth:`Backend.device_screens`), whether
+    the app uses it or not - a dual-screen handheld's other screen left to
+    other apps still counts.
+
+    - ``id``: the backend's name for it, stable across starts; what
+      :meth:`Backend.update_main_window` takes to move the main window there.
+    - ``size``: its size in the units ``screen_frames()`` reports (dp on
+      Android).
+    - ``inches``: its physical width and height, or None where unknown - the
+      larger screen by area is the physically larger one.
+    - ``position``: where it sits on the device (``"top"``, ``"bottom"``),
+      from the backend's table of known devices; None where unknown (the
+      platform itself never says).
+    - ``main``: the main window is on it.
+    """
+
+    id: str
+    size: tuple[float, float]
+    inches: tuple[float, float] | None = None
+    position: str | None = None
+    main: bool = False
+
+
+@dataclass(frozen=True)
 class WindowStyle:
     """How a GUI backend's window is framed and layered (capability
     ``window_styles``). Passed to a GUI backend's constructor; every default
@@ -1068,16 +1093,6 @@ class Backend(ABC):
         default, and every desktop."""
         return None
 
-    def choose_screens(self) -> bool:
-        """Let the user choose how the app spreads over a device's screens
-        (capability "screen_chooser"): which screen holds the main window,
-        and whether the others hold the app's other windows or are left to
-        the system for other apps. The platform shows its own chooser and
-        moves the windows; ``screen_frames()`` then reports the screens the
-        app now uses, main first, and a RESIZE follows. False where there is
-        nothing to choose - the default, and a device with one screen."""
-        return False
-
     # --- work that must go on out of sight ----------------------------------
 
     def begin_background_work(self, label: str = "") -> Any:
@@ -1365,6 +1380,23 @@ class Backend(ABC):
     #: :meth:`create_window`): the name :func:`create_backend` takes for it.
     #: Empty for a backend that takes no platform options.
     PLATFORM_NAME = ""
+
+    def device_screens(self) -> "list[DeviceScreen]":
+        """Every screen the device has, used or not (:class:`DeviceScreen`),
+        the main window's first. Empty where the backend cannot say - every
+        desktop backend today, whose monitors ``screen_frames()`` reports."""
+        return []
+
+    def update_main_window(self, *,
+                           platform_options: "Mapping[str, Mapping[str, Any]] | None" = None,
+                           ) -> None:
+        """Change the main window's platform options after it is open: what
+        :meth:`create_window` takes for a secondary window, for the window
+        the backend opened itself. Same shape - keyed by platform, an unknown
+        option in this backend's own entry a ``ValueError`` - and each
+        backend's ``update_main_window`` lists what it takes. The base takes
+        none, so an app can pass its options to every backend unguarded."""
+        self._own_platform_options(platform_options, ())
 
     def create_window(self, width: int, height: int, title: str = "",
                       style: "WindowStyle | None" = None, *,

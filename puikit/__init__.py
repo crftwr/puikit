@@ -4,6 +4,7 @@ from .backend import (
     Backend,
     CapabilityNotSupported,
     DEFAULT_STYLE,
+    DeviceScreen,
     Style,
     TextAttribute,
     WindowHandle,
@@ -38,6 +39,7 @@ __version__ = "1.38.0"
 __all__ = [
     "Backend",
     "ClipboardFiles",
+    "DeviceScreen",
     "Pass",
     "Shader",
     "ShaderTexture",

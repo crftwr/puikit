@@ -28,7 +28,7 @@ import time
 from contextlib import contextmanager
 from typing import Any
 
-from ..backend import CapabilityNotSupported, WindowHandle, WindowStyle
+from ..backend import CapabilityNotSupported, DeviceScreen, WindowHandle, WindowStyle
 from ..capability import CapabilityProfile
 from ..event import Event, EventType
 from ..gamepad import GamepadMap
@@ -54,14 +54,19 @@ PROFILE_ANDROID = CapabilityProfile(
         # Presentation) - the bottom screen of a dual-screen handheld - or,
         # on a single screen, docks it along the bottom of the main one.
         "multi_window": True,
-        # choose_screens(): the app's own chooser on both screens - which one
-        # holds the main window, and whether the other is the app's or left
-        # to Android.
-        "screen_chooser": True,
     }
 )
 
 _ANDROID_IMAGE_FORMATS = frozenset(_BROWSER_IMAGE_FORMATS) - {".svg", ".ico", ".cur"}
+
+#: Where known dual-screen models' screens sit (device_screens' ``position``).
+#: Android says nothing about it - the default display is the top screen on
+#: some devices and the bottom one on others - so, as a terminal emulator is
+#: told by its TERM_PROGRAM, a model is told by Build.MANUFACTURER and
+#: Build.MODEL (lowercase). Each entry names the screens by the app's ids for
+#: them: "default" (display 0) and "other". Add a model only after checking
+#: it on the device itself.
+_SCREEN_POSITIONS: dict[tuple[str, str], dict[str, str]] = {}
 
 
 
@@ -386,8 +391,8 @@ class AndroidBackend(WebBackend):
             screens = [(float(w), float(h)) for w, h in msg.get("screens", [])]
             changed = bool(self._screens) and screens != self._screens
             self._screens = screens
-            # Every screen the device has, used or not (choose_screens).
-            self._all_screens = int(msg.get("all", len(screens)))
+            # Every screen with its id and physical size (device_screens).
+            self._device = msg.get("device") or {}
             if changed:
                 self._queue.put(Event(type=EventType.RESIZE))
             return
@@ -445,13 +450,38 @@ class AndroidBackend(WebBackend):
     def set_soft_keyboard(self, visible: bool) -> None:
         self._bridge.onMessage(json.dumps({"type": "soft_keyboard", "visible": bool(visible)}))
 
-    _all_screens = 0
+    _device: dict = {}
 
-    def choose_screens(self) -> bool:
-        if self._all_screens < 2:
-            return False
-        self._bridge.onMessage(json.dumps({"type": "choose_screens"}))
-        return True
+    def device_screens(self) -> list:
+        """Every screen, the main window's first, as the app reports them:
+        ids "default" (display 0) and "other", ``position`` from
+        :data:`_SCREEN_POSITIONS` for a known model."""
+        info = self._device
+        model = (str(info.get("manufacturer", "")).lower(), str(info.get("model", "")).lower())
+        positions = _SCREEN_POSITIONS.get(model, {})
+        found = []
+        for d in info.get("screens", []):
+            inches = d.get("inches")
+            found.append(DeviceScreen(
+                id=str(d["id"]), size=(float(d["w"]), float(d["h"])),
+                inches=(float(inches[0]), float(inches[1])) if inches else None,
+                position=positions.get(str(d["id"])), main=bool(d.get("main"))))
+        found.sort(key=lambda s: not s.main)
+        return found
+
+    def update_main_window(self, *, platform_options=None) -> None:
+        """One Android option, ``{"android": {"screen": id}}``: move the main
+        window - the activity - to that screen (an id from
+        :meth:`device_screens`). Secondary windows stay where they are until
+        the app opens them again; ``screen_frames()`` then reports the
+        screens with the new main one first, and a RESIZE follows."""
+        screen = self._own_platform_options(platform_options, ("screen",)).get("screen")
+        if screen is None:
+            return
+        known = {s.id for s in self.device_screens()}
+        if known and screen not in known:
+            raise ValueError(f"screen must be one of {sorted(known)!r}, not {screen!r}")
+        self._bridge.onMessage(json.dumps({"type": "place_main", "screen": str(screen)}))
 
     _hw_keyboard: bool | None = None
 

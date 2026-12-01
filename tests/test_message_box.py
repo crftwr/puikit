@@ -401,3 +401,21 @@ def test_on_link_can_close_the_box_through_press(backend):
     _click_first_link(panel, box)
     assert results == ["OK"]
     assert panel._layers == []
+
+
+def test_a_box_on_a_secondary_window_fits_that_window():
+    # A second screen narrower than the main one: the box is laid out against
+    # the window it is shown on, not the main window (xefm Pocket's chooser).
+    backend = MemoryBackend(width=200, height=50, capabilities=PROFILE_GUI_DESKTOP)
+    backend.open()
+    try:
+        window = backend.create_window(40, 20)
+        panel = Panel(backend, window=window)
+        box = show_message_box(panel, "word " * 60, title="Screens",
+                               buttons=("Files Here", "Only This Screen", "Cancel"))
+        slot = panel._layers[-1]
+        assert slot.widget is box
+        assert slot.rect.w <= 40
+        assert 0 <= slot.rect.x and slot.rect.x + slot.rect.w <= 40   # centred in it
+    finally:
+        backend.close()

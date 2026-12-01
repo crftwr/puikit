@@ -2269,7 +2269,14 @@ class Panel:
         # by 2 — not integer // on whole base units: a layer must center at device-
         # pixel precision on GUI, not snap to a whole base unit. Whole-unit backends
         # round at draw time. (Layout-unit base units everywhere; never a pixel.)
+        # A Panel bound to a secondary window centers in that window: a layer
+        # pushed from outside its render (a message box) would otherwise read
+        # the main window's extent.
         sw, sh = self.backend.size_units
+        if self._window is not None:
+            ww, wh = self._window.size_units
+            if ww > 0 and wh > 0:
+                sw, sh = ww, wh
         w = hints.get("w", sw)
         h = hints.get("h", sh)
         x = hints.get("x", (sw - w) / 2)
