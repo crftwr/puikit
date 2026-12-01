@@ -538,6 +538,14 @@ def _with_cjk_faux_bold(ns_text: Any, text: str) -> Any:
 # above the run count of any single frame so steady-state UIs never evict, yet
 # small enough that a flood of unique text stays a bounded blip.
 _ATTR_CACHE_MAX = 8192
+
+#: TextAttribute bits as ints, for the per-run text path (_render_text).
+_BOLD = int(TextAttribute.BOLD)
+_DIM = int(TextAttribute.DIM)
+_REVERSE = int(TextAttribute.REVERSE)
+_STRIKETHROUGH = int(TextAttribute.STRIKETHROUGH)
+_UNDERLINE = int(TextAttribute.UNDERLINE)
+_UNDERLINE_THICK = int(TextAttribute.UNDERLINE_THICK)
 #: measure_text answers kept by (text, style) (see measure_text).
 _MEASURE_MEMO_MAX = 8192
 
@@ -2124,6 +2132,8 @@ class MacOSBackend(Backend):
         # stream of unique text (a busy log) can never grow them without bound.
         self._attr_cache: dict[tuple, Any] = {}
         self._width_cache: dict[tuple, float] = {}
+        # How a grid run lays out, by (face, text): see _grid_plan.
+        self._grid_plan_cache: dict[tuple, tuple] = {}
         # measure_text's answers by (text, style), in front of the font lookup
         # it would otherwise repeat per call; dropped whenever fonts change.
         self._measure_memo: dict[tuple, float] = {}
@@ -2457,6 +2467,7 @@ class MacOSBackend(Backend):
         self._attr_cache.clear()
         self._width_cache.clear()
         self._glyph_metric_cache.clear()
+        self._grid_plan_cache.clear()
         self._init_fonts()
 
     def set_appearance(self, appearance: str | None) -> None:
@@ -2823,6 +2834,7 @@ class MacOSBackend(Backend):
         # unit from its glyph box (base font -> base unit). The base font is
         # monospaced, so its advance and line height are canonical.
         self._measure_memo.clear()   # widths are in the base unit derived below
+        self._grid_plan_cache.clear()  # planned against the grid advance below
         self._measure_epoch += 1  # and the Panels' default-style memos (DrawContext.measure_text)
         regular = self.resolve_font(self._base_font)
         bold = self.resolve_font(self._base_font, bold=True)
@@ -2905,6 +2917,43 @@ class MacOSBackend(Backend):
             ns = self.resolve_font(font, bold=bold, italic=italic)
             self._style_fonts[key] = ns
         return ns
+
+    def _grid_plan(self, ns_font: Any, text: str) -> "tuple[int, list[tuple[bool, str, int, int]]]":
+        """How ``text`` lays out on the grid in ``ns_font``: its width in
+        columns, and its pieces in order as ``(batched, text, column, width)``
+        - a batched segment drawn as one kerned string, or a glyph placed alone
+        (see _grid_batchable). Splitting a run into glyphs and testing each one
+        is pure Python per character, and the same rows are drawn frame after
+        frame (a terminal's screen, a file list), so the plan is kept per
+        (face, text) until the fonts change; cleared wholesale past
+        _ATTR_CACHE_MAX, as the attributed strings are."""
+        key = (id(ns_font), text)
+        cached = self._grid_plan_cache.get(key)
+        if cached is not None:
+            return cached
+        runs = _glyph_runs(text)
+        widths = [max(1, display_width(glyph)) for glyph in runs]
+        on_grid = self._grid_batchable(ns_font, runs, widths)
+        plan: list[tuple[bool, str, int, int]] = []
+        col = i = 0
+        n = len(runs)
+        while i < n:
+            if on_grid[i]:
+                j = i
+                while j < n and on_grid[j]:
+                    j += 1
+                plan.append((True, "".join(runs[i:j]), col, j - i))
+                col += j - i
+                i = j
+            else:
+                plan.append((False, runs[i], col, widths[i]))
+                col += widths[i]
+                i += 1
+        result = (col, plan)
+        if len(self._grid_plan_cache) >= _ATTR_CACHE_MAX:
+            self._grid_plan_cache.clear()
+        self._grid_plan_cache[key] = result
+        return result
 
     def _grid_batchable(self, ns_font: Any, runs: list[str], widths: list[int]) -> list[bool]:
         """Per glyph run, whether the grid path may fold it into a **batched**
@@ -3881,9 +3930,12 @@ class MacOSBackend(Backend):
     def _render_text(self, x: int, y: int, text: str, style: Style) -> None:
         fg = style.fg or _DEFAULT_FG
         bg = style.bg
-        if style.attr & TextAttribute.REVERSE:
+        # The attribute bits as a plain int: IntFlag's & builds an enum member
+        # per test, which this per-run path paid several times a run.
+        attr = int(style.attr)
+        if attr & _REVERSE:
             fg, bg = (bg or _DEFAULT_BG), (style.fg or _DEFAULT_FG)
-        alpha = 0.55 if style.attr & TextAttribute.DIM else 1.0
+        alpha = 0.55 if attr & _DIM else 1.0
 
         # A per-Style font that names a family, size, or is non-monospace flows
         # by its natural advances; the base grid font (font=None) AND an unsized,
@@ -3896,19 +3948,19 @@ class MacOSBackend(Backend):
             self._render_flow_text(x, y, text, style, fg, bg, alpha)
             return
 
-        underline = bool(style.attr & TextAttribute.UNDERLINE)
-        thick = bool(style.attr & TextAttribute.UNDERLINE_THICK)
-        strike = bool(style.attr & TextAttribute.STRIKETHROUGH)
+        underline = bool(attr & _UNDERLINE)
+        thick = bool(attr & _UNDERLINE_THICK)
+        strike = bool(attr & _STRIKETHROUGH)
         # font=None uses the prebuilt NORMAL/BOLD base faces; a grid-aligned
         # per-Style monospace font resolves to the same face honoring its own
         # weight/slant (a monospaced bold/italic keeps the base advance, so the
         # column grid and the kern below stay exact).
         if style.font is None:
-            bold = bool(style.attr & TextAttribute.BOLD)
+            bold = bool(attr & _BOLD)
             weight = TextAttribute.BOLD if bold else TextAttribute.NORMAL
             ns_font = self._fonts[weight]
         else:
-            bold = bool(style.attr & TextAttribute.BOLD) or style.font.bold
+            bold = bool(attr & _BOLD) or style.font.bold
             ns_font = self._resolve_style_font(style)
         cjk_bold = self._wants_cjk_faux_bold(bold)
         attrs = {
@@ -3940,10 +3992,7 @@ class MacOSBackend(Backend):
         # (East Asian) glyph takes its 2-cell slot alone so the next glyph does
         # not overlap it, and so does any single-column glyph the face advances
         # by something other than the kern-corrected grid column.
-        runs = _glyph_runs(text)
-        widths = [max(1, display_width(glyph)) for glyph in runs]
-        total = sum(widths)
-        on_grid = self._grid_batchable(ns_font, runs, widths)
+        total, plan = self._grid_plan(ns_font, text)
         if bg is not None and not is_transparent(bg):
             self._fill_text_bg(self._unit_rect(x, y, total, 1), bg)
         kerned = dict(attrs)
@@ -3958,31 +4007,22 @@ class MacOSBackend(Backend):
         # _with_cjk_faux_bold declines on its own.
         sig = (id(ns_font), fg, alpha, underline, thick, strike, shadow is not None, cjk_bold,
                style.underline_color if underline else None)
-        col = 0
-        i = 0
-        n = len(runs)
-        while i < n:
-            if on_grid[i]:
-                j = i
-                while j < n and on_grid[j]:
-                    j += 1
-                seg = "".join(runs[i:j])
+        for batched, seg, col, width in plan:
+            if batched:
                 self._cached_attr_string(
                     ("gseg", seg, *sig), seg, kerned, cjk_bold
                 ).drawAtPoint_(self._unit_rect(x + col, y, 1, 1).origin)
-                col += j - i
-                i = j
             else:
                 # Tagged apart from a batched segment: the two carry different
                 # attributes (no kern here), so one glyph can appear as both.
                 solo = self._cached_attr_string(
-                    ("gsolo", runs[i], *sig), runs[i], attrs, cjk_bold
+                    ("gsolo", seg, *sig), seg, attrs, cjk_bold
                 )
-                origin = self._unit_rect(x + col, y, widths[i], 1).origin
+                origin = self._unit_rect(x + col, y, width, 1).origin
                 # A glyph drawn for a wider box than its cell would spill its ink
                 # over the neighbour; _solo_fit returns the horizontal transform
                 # that seats it (None for the common case that it already fits).
-                fit = self._solo_fit(ns_font, runs[i], widths[i] * self._base_w)
+                fit = self._solo_fit(ns_font, seg, width * self._base_w)
                 if fit is None:
                     solo.drawAtPoint_(origin)
                 else:
@@ -3998,8 +4038,6 @@ class MacOSBackend(Backend):
                     seat.concat()
                     solo.drawAtPoint_(origin)
                     gctx.restoreGraphicsState()
-                col += widths[i]
-                i += 1
 
     def _render_flow_text(
         self, x: int, y: int, text: str, style: Style, fg, bg, alpha: float
