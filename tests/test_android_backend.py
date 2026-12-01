@@ -135,6 +135,20 @@ def test_another_layout_is_another_table():
     assert (a.key, b.key) == ("escape", "enter")   # A sits on the right there
 
 
+def test_set_gamepad_makes_the_triggers_the_modifiers():
+    _, backend = make()
+    backend.set_gamepad(modifiers=("l2", "r2"))
+    with backend:
+        _pad(backend, "l2")
+        _pad(backend, "dpad_down")               # paging follows the first modifier
+        _pad(backend, "dpad_left")
+        _pad(backend, "l2", up=True)
+        _pad(backend, "l1")                      # a plain button now
+        events = _drain(backend)
+    assert [(e.key, e.modifiers) for e in events] == [
+        ("pagedown", frozenset()), ("dpad_left", frozenset({"l2"})), ("l1", frozenset())]
+
+
 def test_key_timestamp_rides_on_the_next_frame_only():
     bridge, backend = make()
     with backend:

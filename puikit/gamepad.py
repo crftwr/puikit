@@ -18,14 +18,17 @@ plain table:
    modifiers - for the app's own bindings (XeFM writes it ``L1-DPAD_LEFT``,
    like ``Alt-LEFT``).
 
-**Gamepad modifiers.** L1 and R1 act as modifiers: held, they change what the
-next button means. Pressed and released alone - no other button in between -
-one is a key of its own, ``l1`` / ``r1``, on the release (an app can step
-through its tabs with them). A combination is written modifier first,
-``l1-dpad_down``, ``l1-r1-north``.
+**Gamepad modifiers.** L1 and R1 act as modifiers by default: held, they
+change what the next button means. Pressed and released alone - no other
+button in between - one is a key of its own, ``l1`` / ``r1``, on the release
+(an app can step through its tabs with them). A combination is written
+modifier first, ``l1-dpad_down``, ``l1-r1-north``.
 
-Neither table is user-configurable yet. A backend holds a :class:`GamepadMap`
-built from the defaults, so a setting later only hands it other tables.
+Which buttons are modifiers is the app's to choose (``Backend.set_gamepad``):
+someone who keeps their index fingers on the triggers picks L2 and R2. Any of
+:data:`MODIFIER_CHOICES` may be one - the shoulders, the triggers, the stick
+clicks; the face buttons and the D-pad never are. The default key table
+follows: its paging goes with the first modifier, whichever button that is.
 """
 
 from __future__ import annotations
@@ -55,8 +58,13 @@ FACE = (SOUTH, EAST, WEST, NORTH)
 POSITIONS = (*FACE, DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT,
              L1, R1, L2, R2, START, SELECT, THUMB_L, THUMB_R)
 
-#: The buttons that act as modifiers, in the order a combination names them.
+#: The buttons that act as modifiers by default, in the order a combination
+#: names them.
 MODIFIERS = (L1, R1)
+
+#: The buttons that may be modifiers: not the face buttons or the D-pad, which
+#: a widget needs as keys, nor START / SELECT.
+MODIFIER_CHOICES = (L1, R1, L2, R2, THUMB_L, THUMB_R)
 
 # --- layout: button -> position ---------------------------------------------
 
@@ -76,23 +84,32 @@ FIXED_BUTTONS: dict[str, str] = {
 
 # --- keys: (modifiers-)position -> keyboard key ----------------------------------
 
-#: What a widget needs to be driven by a pad alone: confirm and cancel, the
-#: arrows, and paging with L1 held.
-DEFAULT_KEYS: dict[str, str] = {
-    SOUTH: "enter",
-    EAST: "escape",
-    DPAD_UP: "up",
-    DPAD_DOWN: "down",
-    DPAD_LEFT: "left",
-    DPAD_RIGHT: "right",
-    "l1-dpad_up": "pageup",
-    "l1-dpad_down": "pagedown",
-}
+def default_keys(modifiers=MODIFIERS) -> dict[str, str]:
+    """What a widget needs to be driven by a pad alone: confirm and cancel,
+    the arrows, and paging with the first of ``modifiers`` held (L1 by
+    default)."""
+    keys = {
+        SOUTH: "enter",
+        EAST: "escape",
+        DPAD_UP: "up",
+        DPAD_DOWN: "down",
+        DPAD_LEFT: "left",
+        DPAD_RIGHT: "right",
+    }
+    if modifiers:
+        keys[f"{modifiers[0]}-{DPAD_UP}"] = "pageup"
+        keys[f"{modifiers[0]}-{DPAD_DOWN}"] = "pagedown"
+    return keys
 
 
-def combination(modifiers, position: str) -> str:
-    """The table key for ``position`` pressed with ``modifiers`` held."""
-    held = [m for m in MODIFIERS if m in modifiers]
+#: The key table with the default modifiers.
+DEFAULT_KEYS: dict[str, str] = default_keys()
+
+
+def combination(modifiers, position: str, order=MODIFIERS) -> str:
+    """The table key for ``position`` pressed with ``modifiers`` held, the
+    modifiers named in ``order`` (the map's own)."""
+    held = [m for m in order if m in modifiers]
     return "-".join([*held, position])
 
 
@@ -100,9 +117,19 @@ class GamepadMap:
     """Resolves gamepad presses, keeping which modifiers are held."""
 
     def __init__(self, layout: Mapping[str, str] = DEFAULT_LAYOUT,
-                 keys: Mapping[str, str] = DEFAULT_KEYS):
+                 keys: Mapping[str, str] | None = None,
+                 modifiers=MODIFIERS):
+        """``modifiers``: the positions that act as modifiers, in the order a
+        combination names them - each one of :data:`MODIFIER_CHOICES`.
+        ``keys`` defaults to :func:`default_keys` for them."""
+        modifiers = tuple(modifiers)
+        wrong = [m for m in modifiers if m not in MODIFIER_CHOICES]
+        if wrong or len(set(modifiers)) != len(modifiers):
+            raise ValueError(f"gamepad modifiers must be distinct, from "
+                             f"{', '.join(MODIFIER_CHOICES)}: {modifiers!r}")
+        self.modifiers = modifiers
         self.layout = {**FIXED_BUTTONS, **layout}
-        self.keys = dict(keys)
+        self.keys = dict(default_keys(modifiers) if keys is None else keys)
         self.held: set[str] = set()
         #: Modifiers held with no other button pressed since they went down:
         #: released, each is a key of its own.
@@ -120,12 +147,12 @@ class GamepadMap:
         position = self.position(button)
         if position is None:
             return None
-        if position in MODIFIERS:
+        if position in self.modifiers:
             self.held.add(position)
             self._alone = {position} if len(self.held) == 1 else set()
             return None
         self._alone.clear()
-        key = self.keys.get(combination(self.held, position))
+        key = self.keys.get(combination(self.held, position, self.modifiers))
         if key is not None:
             return key, frozenset()
         return position, frozenset(self.held)
@@ -135,7 +162,7 @@ class GamepadMap:
         released alone is delivered now, as ``(its position, no modifiers)``
         through the key table like any press; None otherwise."""
         position = self.position(button)
-        if position not in MODIFIERS:
+        if position not in self.modifiers:
             return None
         self.held.discard(position)
         if position not in self._alone:
