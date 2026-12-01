@@ -4733,12 +4733,12 @@ class WindowsBackend(Backend):
             u.DestroyIcon(ctypes.c_void_p(self._tray_hicon))
             self._tray_hicon = 0
 
-    def show_main_window(self) -> None:
+    def _show_main_window(self) -> None:
         if self._hwnd:
             native.user32.ShowWindow(self._hwnd, native.SW_SHOW)
             native.user32.SetForegroundWindow(self._hwnd)
 
-    def hide_main_window(self) -> None:
+    def _hide_main_window(self) -> None:
         if self._hwnd:
             # Same order as the WM_CLOSE "hide" path: capture the frame while
             # the window still has one (GetWindowRect keeps answering for a
@@ -4746,10 +4746,10 @@ class WindowsBackend(Backend):
             self._save_autosave_frame()
             native.user32.ShowWindow(self._hwnd, native.SW_HIDE)
 
-    def is_main_window_visible(self) -> bool:
+    def _is_main_window_visible(self) -> bool:
         return bool(self._hwnd) and bool(native.user32.IsWindowVisible(self._hwnd))
 
-    def is_main_window_active(self) -> bool:
+    def _is_main_window_active(self) -> bool:
         if not self._hwnd:
             return False
         u = native.user32

@@ -2416,20 +2416,20 @@ class MacOSBackend(Backend):
             NSColor.colorWithSRGBRed_green_blue_alpha_(
                 r / 255, g / 255, b / 255, 1.0).CGColor())
 
-    def show_main_window(self) -> None:
+    def _show_main_window(self) -> None:
         if self._window is not None:
             self._window.makeKeyAndOrderFront_(None)
             NSApp.activateIgnoringOtherApps_(True)
 
-    def hide_main_window(self) -> None:
+    def _hide_main_window(self) -> None:
         # Same as the windowShouldClose_ "hide" path: order out, keep running.
         if self._window is not None:
             self._window.orderOut_(None)
 
-    def is_main_window_visible(self) -> bool:
+    def _is_main_window_visible(self) -> bool:
         return self._window is not None and bool(self._window.isVisible())
 
-    def is_main_window_active(self) -> bool:
+    def _is_main_window_active(self) -> bool:
         # The key window of the active application: isKeyWindow alone stays
         # True for an app in the background, whose key window is only the
         # one that will take keys when it is activated again.

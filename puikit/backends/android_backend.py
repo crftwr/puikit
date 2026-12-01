@@ -28,7 +28,7 @@ import time
 from contextlib import contextmanager
 from typing import Any
 
-from ..backend import CapabilityNotSupported, WindowHandle, WindowStyle
+from ..backend import CapabilityNotSupported, DeviceScreen, WindowHandle, WindowStyle
 from ..capability import CapabilityProfile
 from ..event import Event, EventType
 from ..gamepad import GamepadMap
@@ -58,6 +58,15 @@ PROFILE_ANDROID = CapabilityProfile(
 )
 
 _ANDROID_IMAGE_FORMATS = frozenset(_BROWSER_IMAGE_FORMATS) - {".svg", ".ico", ".cur"}
+
+#: Where known dual-screen models' screens sit (device_screens' ``position``).
+#: Android says nothing about it - the default display is the top screen on
+#: some devices and the bottom one on others - so, as a terminal emulator is
+#: told by its TERM_PROGRAM, a model is told by Build.MANUFACTURER and
+#: Build.MODEL (lowercase). Each entry names the screens by the app's ids for
+#: them: "default" (display 0) and "other". Add a model only after checking
+#: it on the device itself.
+_SCREEN_POSITIONS: dict[tuple[str, str], dict[str, str]] = {}
 
 
 
@@ -111,6 +120,14 @@ class AndroidWindowHandle(WindowHandle):
     @property
     def closed(self) -> bool:
         return self._closed
+
+    def update_platform_options(self, platform_options=None) -> None:
+        """``{"android": {"display": ...}}`` as :meth:`AndroidBackend.create_window`
+        takes it: the window moves - to the other screen, or docked under the
+        main one. The surface is opened again where it now goes and the old
+        one closed; this handle, its Panel and ``on_event`` stay, the next
+        render sends everything again, and a RESIZE follows."""
+        self._backend._replace_surface(self, platform_options)
 
     def resize_to_px(self, w: float, h: float) -> None:
         """A window docked under the main screen takes ``h`` (dp) of it; one
@@ -259,7 +276,34 @@ class AndroidBackend(WebBackend):
         self._windows[window_id] = window
         window.transport.send(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
         window.sized.wait(timeout=15.0)
+        window._height = height
         return window
+
+    def _replace_surface(self, window: "AndroidWindowHandle", platform_options) -> None:
+        """WindowHandle.update_platform_options: a new surface where the
+        window now goes, under the same id and handle."""
+        self._assert_ui_thread("update_platform_options")
+        display = self._own_platform_options(platform_options, ("display",)).get("display")
+        if display not in self.WINDOW_DISPLAYS:
+            raise ValueError(f"display must be one of {self.WINDOW_DISPLAYS!r}, not {display!r}")
+        if window.closed:
+            return
+        spec = {"display": display, "h": getattr(window, "_height", 0) * self._base_h,
+                "focusable": bool(window.activates)}
+        # The old surface goes first, so the new one never stacks on it.
+        window.transport.send(json.dumps({"type": "close"}))
+        bridge = self._bridge.openWindow(window.window_id, json.dumps(spec))
+        if bridge is None:
+            raise CapabilityNotSupported("multi_window")
+        window.transport = _BridgeTransport(bridge)
+        window.back = []
+        window.canvas_px = None
+        window.sized.clear()
+        # The new View knows no image yet: every asset is told again.
+        self._sent_images.clear()
+        window.transport.send(json.dumps({"type": "hello", "font_dir": _FONT_DIR}))
+        window.sized.wait(timeout=15.0)
+        self._queue.put((window, Event(type=EventType.RESIZE)))
 
     def _on_window_message(self, window: AndroidWindowHandle, text: str) -> None:
         try:
@@ -382,6 +426,8 @@ class AndroidBackend(WebBackend):
             screens = [(float(w), float(h)) for w, h in msg.get("screens", [])]
             changed = bool(self._screens) and screens != self._screens
             self._screens = screens
+            # Every screen with its id and physical size (device_screens).
+            self._device = msg.get("device") or {}
             if changed:
                 self._queue.put(Event(type=EventType.RESIZE))
             return
@@ -439,6 +485,40 @@ class AndroidBackend(WebBackend):
     def set_soft_keyboard(self, visible: bool) -> None:
         self._bridge.onMessage(json.dumps({"type": "soft_keyboard", "visible": bool(visible)}))
 
+    _device: dict = {}
+
+    def device_screens(self) -> list:
+        """Every screen, the main window's first, as the app reports them:
+        ids "default" (display 0) and "other", ``position`` from
+        :data:`_SCREEN_POSITIONS` for a known model."""
+        info = self._device
+        model = (str(info.get("manufacturer", "")).lower(), str(info.get("model", "")).lower())
+        positions = _SCREEN_POSITIONS.get(model, {})
+        found = []
+        for d in info.get("screens", []):
+            inches = d.get("inches")
+            found.append(DeviceScreen(
+                id=str(d["id"]), size=(float(d["w"]), float(d["h"])),
+                inches=(float(inches[0]), float(inches[1])) if inches else None,
+                position=positions.get(str(d["id"])), main=bool(d.get("main"))))
+        found.sort(key=lambda s: not s.main)
+        return found
+
+    def _update_main_platform_options(self, platform_options) -> None:
+        """``main_window.update_platform_options``: the main window's one
+        Android option, ``{"android": {"screen": id}}``, moves it - the
+        activity - to that screen (an id from :meth:`device_screens`). A
+        secondary window stays where it is until it is told otherwise (its
+        own ``update_platform_options``); ``screen_frames()`` then reports
+        the screens with the new main one first, and a RESIZE follows."""
+        screen = self._own_platform_options(platform_options, ("screen",)).get("screen")
+        if screen is None:
+            return
+        known = {s.id for s in self.device_screens()}
+        if known and screen not in known:
+            raise ValueError(f"screen must be one of {sorted(known)!r}, not {screen!r}")
+        self._bridge.onMessage(json.dumps({"type": "place_main", "screen": str(screen)}))
+
     _hw_keyboard: bool | None = None
 
     def hardware_keyboard(self) -> bool | None:
@@ -478,11 +558,11 @@ class AndroidBackend(WebBackend):
             x += w
         return frames
 
-    def hide_main_window(self) -> None:
+    def _hide_main_window(self) -> None:
         self._main_visible = False
         self._bridge.onMessage(json.dumps({"type": "hide"}))
 
-    def is_main_window_visible(self) -> bool:
+    def _is_main_window_visible(self) -> bool:
         return self._main_visible
 
     def _key_event(self, msg: dict) -> Event | None:
