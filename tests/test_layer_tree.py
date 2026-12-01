@@ -178,3 +178,51 @@ def test_hiding_brings_back_what_went_out_beneath_and_showing_what_went_out():
     panel._gone.add(tv)  # it faded out on its way into hiding
     panel.set_layer_hidden(term, False)
     assert tv not in panel._gone
+
+
+# --- a window that changes size under open layers ------------------------------
+
+
+def _box(r):
+    return (r.x, r.y, r.w, r.h)
+
+
+def _resized(panel, w, h):
+    panel.backend._width, panel.backend._height = w, h
+    panel.render()
+
+
+def test_a_centered_dialog_is_cut_and_centered_again_when_the_window_shrinks():
+    panel = Panel(MemoryBackend(width=40, height=20))
+    dialog = Label("d")
+    panel.push_layer(dialog, hints={"w": 30, "h": 12})
+    panel.render()
+    _resized(panel, 40, 8)                  # a docked panel took the bottom
+    assert _box(panel._layers[0].rect) == (5, 0, 30, 8)
+    _resized(panel, 60, 20)                 # given back, it stays the size it was cut to
+    assert _box(panel._layers[0].rect) == (15, 6, 30, 8)
+
+
+def test_a_positioned_layer_is_moved_in_and_a_filling_one_fills_again():
+    panel = Panel(MemoryBackend(width=40, height=20))
+    menu, cover = Label("m"), Label("c")
+    panel.push_layer(cover, z=1)
+    panel.push_layer(menu, z=2, hints={"x": 30, "y": 15, "w": 8, "h": 4})
+    panel.render()
+    _resized(panel, 32, 10)
+    rects = {s.widget: s.rect for s in panel._layers}
+    assert _box(rects[menu]) == (24, 6, 8, 4)
+    assert _box(rects[cover]) == (0, 0, 32, 10)
+
+
+def test_a_layer_that_resized_itself_keeps_its_size_until_the_window_changes():
+    panel = Panel(MemoryBackend(width=40, height=20))
+    dialog = Label("d")
+    panel.push_layer(dialog, hints={"w": 20, "h": 6})
+    panel.render()
+    from puikit.layout import Rect
+    panel._layers[0].rect = Rect(5, 3, 30, 10)      # a dialog that grew (input_dialog)
+    panel.render()
+    assert _box(panel._layers[0].rect) == (5, 3, 30, 10)
+    _resized(panel, 40, 12)
+    assert _box(panel._layers[0].rect) == (5, 1, 30, 10)

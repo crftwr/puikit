@@ -1650,6 +1650,9 @@ class _Slot:
     children: list = field(default_factory=list)
     hidden: bool = False
     seq: int = 0
+    # The window extent the rect was placed in (base units). A layer with no
+    # reflow is placed again when the window's size changes (_refit_layer).
+    sized_for: "tuple[float, float] | None" = None
 
 
 class LayerGroup:
@@ -2054,7 +2057,7 @@ class Panel:
         rect = self._layer_rect(hints)
         self._layer_seq += 1
         slot = _Slot(widget, rect, hints, z, reflow=reflow, interactive=interactive,
-                     parent=parent_slot, seq=self._layer_seq)
+                     parent=parent_slot, seq=self._layer_seq, sized_for=self._layer_extent())
         (parent_slot.children if parent_slot is not None else self._layer_roots).append(slot)
         self._relayer()
 
@@ -2272,15 +2275,41 @@ class Panel:
         # A Panel bound to a secondary window centers in that window: a layer
         # pushed from outside its render (a message box) would otherwise read
         # the main window's extent.
+        sw, sh = self._layer_extent()
+        w = hints.get("w", sw)
+        h = hints.get("h", sh)
+        x = hints.get("x", (sw - w) / 2)
+        y = hints.get("y", (sh - h) / 2)
+        return self._snap_layer_rect(x, y, w, h)
+
+    def _layer_extent(self) -> "tuple[float, float]":
+        """The extent layers are placed in: the backend's, or the secondary
+        window's this Panel is bound to."""
         sw, sh = self.backend.size_units
         if self._window is not None:
             ww, wh = self._window.size_units
             if ww > 0 and wh > 0:
                 sw, sh = ww, wh
-        w = hints.get("w", sw)
-        h = hints.get("h", sh)
-        x = hints.get("x", (sw - w) / 2)
-        y = hints.get("y", (sh - h) / 2)
+        return sw, sh
+
+    def _refit_layer(self, slot: _Slot) -> None:
+        """Place a layer again after the window changed size: a layer that
+        fills an axis (no ``w`` / ``h`` hint) fills it again; one sized on it
+        keeps its size - which its widget may have changed since
+        (``slot.rect``) - cut to the window; a centered one is centered again,
+        a positioned one kept where it was, moved in so it stays inside. A
+        window that shrinks under an open dialog (a docked panel growing, a
+        soft keyboard, the user's resize) then leaves it whole and in view."""
+        sw, sh = self._layer_extent()
+        hints, r = slot.hints, slot.rect
+        w = min(r.w, sw) if "w" in hints else sw
+        h = min(r.h, sh) if "h" in hints else sh
+        x = min(max(r.x, 0.0), max(0.0, sw - w)) if "x" in hints else (sw - w) / 2
+        y = min(max(r.y, 0.0), max(0.0, sh - h)) if "y" in hints else (sh - h) / 2
+        slot.rect = self._snap_layer_rect(x, y, w, h)
+        slot.sized_for = (sw, sh)
+
+    def _snap_layer_rect(self, x: float, y: float, w: float, h: float) -> Rect:
         if not self.backend.capabilities.supports("pixel_layout"):
             # Whole-unit backends snap the layer to the base unit grid. A
             # fractional origin (e.g. centering an odd-height box) would otherwise
@@ -2706,6 +2735,8 @@ class Panel:
             # staying frozen at the geometry it was pushed with.
             sw, sh = self.backend.size_units
             slot.rect = slot.reflow(sw, sh)
+        elif slot.sized_for is not None and slot.sized_for != self._layer_extent():
+            self._refit_layer(slot)
         if slot.hints.get("dim_below"):
             # Every backend implements dim_rect; TUI approximates with dim
             # attributes, GUI draws a translucent overlay. Dim the exact
