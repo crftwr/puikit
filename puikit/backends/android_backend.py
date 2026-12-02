@@ -33,6 +33,7 @@ from ..capability import CapabilityProfile
 from ..event import Event, EventType
 from ..gamepad import GamepadMap
 from .web_backend import (_BROWSER_IMAGE_FORMATS, _FONT_DIR, _TICK, _WAKE, PROFILE_WEB, WebBackend,
+                          _MainThreadCall,
                           _asset_id, _encode_raster, _modifier_names, translate_key)
 
 PROFILE_ANDROID = CapabilityProfile(
@@ -404,6 +405,8 @@ class AndroidBackend(WebBackend):
                 tick = True
             elif item is _WAKE:
                 pass
+            elif isinstance(item, _MainThreadCall):
+                item.run(self)
             elif isinstance(item, Event):
                 handler(item)
             elif isinstance(item, tuple) and len(item) == 2:
@@ -682,4 +685,4 @@ class AndroidBackend(WebBackend):
         if self._pending_key_t is not None:
             msg["key_t"] = self._pending_key_t
             self._pending_key_t = None
-        server.send(json.dumps(msg))
+        server.send(json.dumps(msg, separators=(",", ":")))

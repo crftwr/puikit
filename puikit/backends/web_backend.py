@@ -40,6 +40,7 @@ import time
 import weakref
 import webbrowser
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
 
 from ..backend import (
@@ -89,6 +90,10 @@ PROFILE_WEB = CapabilityProfile(
         # A CRT/phosphor post effect is composited over the whole frame by a
         # WebGL pass in the client (see set_post_effect / client.js fx).
         "post_effects": True,
+        # call_on_main_thread queues the callback with the events: a worker
+        # (a terminal's pty reader) hands its output over at once instead of
+        # waiting for the next animation tick (xefm#1034).
+        "main_thread_dispatch": True,
     }
 )
 
@@ -671,7 +676,33 @@ class WebBackend(Backend):
     # --- frame serialization ----------------------------------------------
 
     def _px_rect(self, x, y, w, h):
-        return [x * self._base_w, y * self._base_h, w * self._base_w, h * self._base_h]
+        return [self._px_w(x), self._px_h(y), self._px_w(w), self._px_h(h)]
+
+    # Pixels go out rounded to 1/100: a float's full repr (0.40000000000006813)
+    # made a terminal frame a third larger to build, send and parse
+    # (xefm#1034). The values are mostly whole columns and rows, so the
+    # rounded pixel is looked up rather than rounded again (round() is ~5x a
+    # dict hit); a cache is per base size and dropped when it grows large.
+    def _px_w(self, units):
+        cache = self._px_cache_w
+        if cache[0] != self._base_w or len(cache[1]) > 4096:
+            cache = self._px_cache_w = (self._base_w, {})
+        px = cache[1].get(units)
+        if px is None:
+            px = cache[1][units] = round(units * self._base_w, 2)
+        return px
+
+    def _px_h(self, units):
+        cache = self._px_cache_h
+        if cache[0] != self._base_h or len(cache[1]) > 4096:
+            cache = self._px_cache_h = (self._base_h, {})
+        px = cache[1].get(units)
+        if px is None:
+            px = cache[1][units] = round(units * self._base_h, 2)
+        return px
+
+    _px_cache_w: tuple = (None, {})
+    _px_cache_h: tuple = (None, {})
 
     def _serialize(self, display_list: list[tuple]) -> list:
         ops: list = []
@@ -755,9 +786,9 @@ class WebBackend(Backend):
         if style.attr & TextAttribute.REVERSE:
             fg, bg = (bg or _DEFAULT_BG), (style.fg or _DEFAULT_FG)
         alpha = 0.55 if style.attr & TextAttribute.DIM else 1.0
-        x_px = x * self._base_w
-        top_px = y * self._base_h
-        baseline = top_px + face.ascent_px
+        x_px = self._px_w(x)
+        top_px = self._px_h(y)
+        baseline = round(top_px + face.ascent_px, 2)
         fg_css = _css_color(fg, alpha)
         underline = bool(style.attr & TextAttribute.UNDERLINE)
         strike = bool(style.attr & TextAttribute.STRIKETHROUGH)
@@ -766,7 +797,7 @@ class WebBackend(Backend):
             self._ser_grid_text(ops, face, x, top_px, baseline, text, bg, fg_css, underline, strike)
             return
 
-        width_px = self._measure_units(text, face) * self._base_w
+        width_px = round(self._measure_units(text, face) * self._base_w, 2)
         # Background band behind the run (skip a transparent request, which asks
         # to paint glyphs only over whatever is beneath).
         if bg is not None and not is_transparent(bg):
@@ -824,15 +855,15 @@ class WebBackend(Backend):
                 seg.append(glyph)
             else:
                 if seg:
-                    cells.append(["".join(seg), (x + seg_col) * self._base_w])
+                    cells.append(["".join(seg), self._px_w(x + seg_col)])
                     seg = []
-                cells.append([glyph, (x + col) * self._base_w, width * self._base_w])
+                cells.append([glyph, self._px_w(x + col), self._px_w(width)])
             col += width
         if seg:
-            cells.append(["".join(seg), (x + seg_col) * self._base_w])
+            cells.append(["".join(seg), self._px_w(x + seg_col)])
 
-        x_px = x * self._base_w
-        total_px = col * self._base_w
+        x_px = self._px_w(x)
+        total_px = self._px_w(col)
         if bg is not None and not is_transparent(bg):
             ops.append(["fill", x_px, top_px, total_px, face.line_px, _css_color(bg)])
         ops.append(["gtext", face.css, fg_css, baseline, underline, strike, x_px, total_px, cells])
@@ -892,7 +923,7 @@ class WebBackend(Backend):
         msg: dict[str, Any] = {"type": "frame", "w": w, "h": h, "ops": ops}
         if dirty is not None:
             msg["dirty"], msg["lh"] = dirty, self._base_h
-        server.send(json.dumps(msg))
+        server.send(json.dumps(msg, separators=(",", ":")))
 
     #: CSS pixels a redrawn band reaches past its rows, above and below: a
     #: glyph's ink can stand a little outside its row.
@@ -1377,11 +1408,18 @@ class WebBackend(Backend):
                 tick = True
             elif item is _WAKE:
                 pass
+            elif isinstance(item, _MainThreadCall):
+                item.run(self)
             elif isinstance(item, Event):
                 handler(item)
         self._batch = []
         if tick and not self._quit:
             self._run_ticks()
+
+    def call_on_main_thread(self, callback: Callable[[], None]) -> None:
+        """Run ``callback`` on the event-loop thread, in order with the events
+        queued before it; wakes a loop blocked on the queue. Thread-safe."""
+        self._queue.put(_MainThreadCall(callback))
 
     def input_pending(self) -> bool:
         """A key, mouse button, wheel or IME event is waiting: later in the
@@ -1425,6 +1463,21 @@ class WebBackend(Backend):
 # Loop control sentinels (identity-compared in the loop).
 _TICK = object()
 _WAKE = object()
+
+
+class _MainThreadCall:
+    """A call_on_main_thread callback, queued with the events."""
+
+    __slots__ = ("callback",)
+
+    def __init__(self, callback: Callable[[], None]) -> None:
+        self.callback = callback
+
+    def run(self, backend: "WebBackend") -> None:
+        try:
+            backend._watch_callback(self.callback, "main-thread call")()
+        except Exception:   # noqa: BLE001 - one bad callback must not end the loop
+            logger.exception("call_on_main_thread callback failed")
 
 #: What input_pending counts as waiting input.
 _INPUT_TYPES = frozenset({EventType.KEY, EventType.MOUSE_DOWN, EventType.MOUSE_UP,
