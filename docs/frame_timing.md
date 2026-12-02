@@ -66,6 +66,23 @@ Update to the end of the first raster that started after it:
 | render thread, bitmap as layer contents | 20-22 ms | 28-36 ms | 0.7-2.9 % |
 | render thread, IOSurfaces as layer contents | 18-21 ms | 27-32 ms | 0.9-2.0 % |
 
+With a heavy background (XeFM's Shinagawa: the `wave` shader behind, a text
+shadow, chrome at 70 % opacity; two runs each):
+
+| | UI update to raster p50 / p90 | UI skipped | background frames/s | background gap p90 / max |
+|---|---|---|---|---|
+| raster at AppKit's display cycle | 28-31 / 43-50 ms | 13-18 % | 26-34 | 54-68 / 92-108 ms |
+| raster in `present()` (adopted) | 23-24.5 / 34-36 ms | 7-9.5 % | 24 | 70-72 / 113-136 ms |
+| render thread, IOSurfaces | 46-69 / 66-102 ms | 13-38 % | 59-60 | 20-21 / 38-68 ms |
+
+The background shader is drawn on the main thread by a timer, so whatever
+holds the main thread holds the background: rasterizing in `present()` keeps
+the UI fastest but leaves the background at 24 frames a second while
+scrolling. The render thread frees the main thread (the background keeps 60)
+but its raster, shadowed and whole every frame, took 31-45 ms. The open idea:
+draw the background on a thread of its own, paced by the display link, and
+leave the UI on the main thread.
+
 At AppKit's display cycle, `drawRect` ran about 7 ms after `present()`: the
 next refresh. The thread is free meanwhile (it sleeps), so events are not
 held, but the frame starts late.
