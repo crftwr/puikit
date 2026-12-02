@@ -398,12 +398,13 @@ An app renders after every event it handles, and a frame can cost more than
 the gap between two key repeats. `Panel.render()` therefore puts a frame off
 while more input already waits in the backend's queue
 (`Backend.input_pending()`): every event is still handled, only the frames
-between them are dropped. The frame owed is drawn once the queue is empty (a
-zero-delay `call_later`, which the backends deliver after pending input) or
-after `Panel.DEFER_MAX_SECONDS` (0.1 s), so a long burst still shows progress;
-the first event after a pause always renders at once. Without it a held key
-on a slow frame lets the queue grow, and the cursor keeps moving after the key
-is released.
+between them are dropped. The frame owed is drawn by a zero-delay
+`call_later`, which the backends deliver after pending input, and is not put
+off again when it runs; `Panel.DEFER_MAX_SECONDS` (0.1 s) only guards against
+input that never lets the queue empty. The first event after a pause always
+renders at once. Without it a held key on a slow frame lets the queue grow,
+and the cursor keeps moving after the key is released. Why nothing here waits
+on a clock, and what was measured: [`frame_timing.md`](frame_timing.md).
 
 `input_pending()` answers False on the base backend, so a backend that cannot
 tell draws every frame — correct, only slower under a flood. Windows peeks the
