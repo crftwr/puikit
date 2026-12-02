@@ -3237,7 +3237,10 @@ class WindowsBackend(Backend):
         if (old is None or key != self._ui_pixels_key or self._drop_shadow is not None
                 or _dirty_rows.FULL_REDRAW):
             return None
-        return _dirty_rows.changed_rows(old, front)
+        bands = _dirty_rows.changed_rows(old, front)
+        if bands is not None and _dirty_rows.mostly(bands, key[0][1] / self._base_h):
+            return None
+        return bands
 
     def _release_ui_bitmap(self) -> None:
         self._invalidate_ui_cache(shadows=False)

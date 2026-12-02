@@ -50,12 +50,22 @@ def bands_of(commands: list) -> "tuple[dict[int, list], list]":
     return rows, rest
 
 
+#: ``(list, split)``: the last list changed_rows split. The next frame's
+#: ``old`` is this frame's ``new``, so each list is split once. One slot,
+#: swapped whole, so a reader on another thread never pairs a list with
+#: another list's split.
+_last: list = [(None, None)]
+
+
 def changed_rows(old: list, new: list) -> "list[tuple[int, int]] | None":
     """The rows (``[(first, end), ...]``, merged) where ``new`` may draw
     differently from ``old``, or None when the other commands differ and the
     whole view must be drawn."""
-    o_rows, o_rest = bands_of(old)
-    n_rows, n_rest = bands_of(new)
+    last, split = _last[0]
+    o_rows, o_rest = split if last is old else bands_of(old)
+    split = bands_of(new)
+    n_rows, n_rest = split
+    _last[0] = (new, split)
     if o_rest != n_rest:
         return None
     dirty = sorted(r for r in o_rows.keys() | n_rows.keys() if o_rows.get(r) != n_rows.get(r))
@@ -66,6 +76,13 @@ def changed_rows(old: list, new: list) -> "list[tuple[int, int]] | None":
         else:
             bands.append((r, r + 1))
     return bands
+
+
+def mostly(bands: "list[tuple[int, int]]", rows: float) -> bool:
+    """Whether ``bands`` cover most of a view ``rows`` high: drawing it all
+    then costs less than clipping to them (a terminal's scroll changes every
+    row)."""
+    return sum(end - top for top, end in bands) > 0.75 * rows
 
 
 def skips(command: tuple, rows: "list[tuple[float, float]]") -> bool:

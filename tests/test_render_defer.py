@@ -81,6 +81,24 @@ class RenderDefer(unittest.TestCase):
         self.panel.render()
         self.assertEqual(self.frames, 2)
 
+    def test_a_frame_is_drawn_once_a_refresh_has_passed_with_input_waiting(self):
+        self.panel.render()
+        self.b.pending = True
+        self.panel._last_frame_time = time.monotonic() - Panel.FRAME_PERIOD_SECONDS
+        self.panel.render()
+        self.assertEqual(self.frames, 2)
+
+    def test_a_costly_frame_leaves_events_as_long_again(self):
+        self.panel.render()
+        self.panel._last_frame_cost = 0.05
+        self.b.pending = True
+        self.panel._last_frame_time = time.monotonic() - 2 * Panel.FRAME_PERIOD_SECONDS
+        self.panel.render()
+        self.assertEqual(self.frames, 1, "put off: events have had less than the frame's cost")
+        self.panel._last_frame_time = time.monotonic() - 0.05
+        self.panel.render()
+        self.assertEqual(self.frames, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

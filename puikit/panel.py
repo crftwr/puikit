@@ -1937,9 +1937,10 @@ class Panel:
         self._drawing_layer: "_Slot | None" = None
         self._rendering = False
         # Frames put off while input waits in the backend's queue (see
-        # _defer_for_input): when the last frame was drawn, whether one is owed,
-        # and whether the timer that pays it is armed.
+        # _defer_for_input): when the last frame was drawn and what it cost,
+        # whether one is owed, and whether the timer that pays it is armed.
         self._last_frame_time = 0.0
+        self._last_frame_cost = 0.0
         self._frame_owed = False
         self._owed_timer_armed = False
         # DrawContext's memo of resolved styles (see DrawContext._resolve).
@@ -2510,11 +2511,16 @@ class Panel:
     #: The longest a frame is put off while input keeps arriving: a held key
     #: still shows the cursor moving, at this rate, instead of a frozen pane.
     DEFER_MAX_SECONDS = 0.1
+    #: A display's refresh period: once this long has passed since the last
+    #: frame, a frame is drawn even with input waiting - the display would
+    #: have shown one by now (xefm#1034).
+    FRAME_PERIOD_SECONDS = 1 / 60
 
     def render(self) -> None:
         if self._defer_for_input():
             return
         self._frame_owed = False
+        started = time.monotonic()
         # Always scope, the main window (None) included: a main-window Panel
         # rendered from inside a secondary window's event handler (a button on
         # one window updating another) must draw into the main window, not
@@ -2522,6 +2528,7 @@ class Panel:
         with self.backend._window_scope(self._window):
             self._render_impl()
         self._last_frame_time = time.monotonic()
+        self._last_frame_cost = self._last_frame_time - started
 
     def _defer_for_input(self) -> bool:
         """Put this frame off when more input is already waiting.
@@ -2532,12 +2539,20 @@ class Panel:
         the cursor keeps moving after the key is up. Every event is still
         handled (no key is lost); only the frames between them are skipped. The
         frame owed is drawn once the queue is empty — a zero-delay timer, which
-        the backends deliver only after pending input — or after
-        DEFER_MAX_SECONDS, whichever comes first, so a long burst still shows
-        progress. The first event after a pause always renders at once."""
+        the backends deliver only after pending input — or once events have
+        been handled for a while since the last frame, whichever comes first.
+
+        That while is one display refresh, or the last frame's cost when a
+        frame costs more, so events still get at least half the time; at most
+        DEFER_MAX_SECONDS. Waiting for an empty queue alone dropped frames for
+        no gain: a key repeat that arrives as the last key's output does finds
+        one cheap event waiting, and putting that frame off showed two keys'
+        worth of change in one frame (xefm#1034). The first event after a pause
+        always renders at once."""
         if self._window is not None or self._rendering:
             return False
-        if time.monotonic() - self._last_frame_time >= self.DEFER_MAX_SECONDS:
+        waited = time.monotonic() - self._last_frame_time
+        if waited >= min(self.DEFER_MAX_SECONDS, max(self.FRAME_PERIOD_SECONDS, self._last_frame_cost)):
             return False
         if not self.backend.input_pending():
             return False
