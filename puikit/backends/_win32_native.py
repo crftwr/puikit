@@ -106,6 +106,15 @@ class D2D1_SIZE_U(ctypes.Structure):
     _fields_ = [("width", ctypes.c_uint32), ("height", ctypes.c_uint32)]
 
 
+class D2D1_POINT_2U(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_uint32), ("y", ctypes.c_uint32)]
+
+
+class D2D1_RECT_U(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_uint32), ("top", ctypes.c_uint32),
+                ("right", ctypes.c_uint32), ("bottom", ctypes.c_uint32)]
+
+
 class D2D1_MATRIX_3X2_F(ctypes.Structure):
     _fields_ = [
         ("_11", ctypes.c_float),
@@ -2133,6 +2142,22 @@ def dc_create_target_bitmap(dc: ComPtr, width: int, height: int, alpha_only: boo
     if not hresult_ok(hr):
         raise OSError(f"ID2D1DeviceContext.CreateBitmap failed: 0x{hr & 0xFFFFFFFF:08x}")
     return ComPtr(out.value or 0)
+
+
+_IDX_BITMAP_COPY_FROM_BITMAP = 8
+
+
+def bitmap_copy_from_bitmap(dst: ComPtr, x: int, y: int, src: ComPtr,
+                            left: int, top: int, right: int, bottom: int) -> None:
+    """Copy ``src``'s pixels in the rect to ``dst`` at ``(x, y)``, on the GPU
+    (ID2D1Bitmap::CopyFromBitmap). The two must not be the same bitmap: an
+    overlapping copy within one is undefined."""
+    hr = dst.call(
+        _IDX_BITMAP_COPY_FROM_BITMAP, ctypes.c_int32,
+        [ctypes.POINTER(D2D1_POINT_2U), ctypes.c_void_p, ctypes.POINTER(D2D1_RECT_U)],
+        ctypes.byref(D2D1_POINT_2U(x, y)), src.addr, ctypes.byref(D2D1_RECT_U(left, top, right, bottom)))
+    if not hresult_ok(hr):
+        raise OSError(f"ID2D1Bitmap.CopyFromBitmap failed: 0x{hr & 0xFFFFFFFF:08x}")
 
 
 def command_list_close(command_list: ComPtr) -> None:

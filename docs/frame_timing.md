@@ -170,6 +170,53 @@ ms writing the output to the terminal, 0.02 ms presenting; garbage collection
 pauses 6 times a run, 15-47 ms at most. `TerminalView.draw` is the next thing
 to look at on Windows.
 
+**With a heavy background.** XeFM's Shinagawa parts one at a time (render
+thread, two runs each; "update to shown" counts a frame only if it drew the
+list presented after the update, since the timer draws frames too):
+
+| | update to shown p50 / p90 | skipped | frames/s | render p90 |
+|---|---|---|---|---|
+| no background | 21-22 / 27-31 ms | 1.6-2.7 % | 54-56 | 11 ms |
+| surface opacity only | 21.7-21.9 / 27-28 ms | 2.4-2.7 % | 55 | 11-12 ms |
+| shader + opacity | 23 / 29-33 ms | 3.8-4.6 % | 80-83 | 11 ms |
+| drop shadow only | 55-56 / 72-73 ms | 14-19 % | 26-27 | 33 ms |
+
+The shader costs the UI thread 0.09 ms a frame; the cost is the text shadow,
+which drew the whole UI bitmap again on every frame (its runs packed and
+blurred: 20 ms of a 28 ms frame). Three fixes followed:
+
+- **The UI thread no longer waits for the render thread.** `set_clear_color`
+  (called on every `Panel.render`) and each main-thread callback's image-cache
+  drain took the render lock and waited out the frame in progress: 600 waits,
+  4 s of a 20 s scroll. Both now lock only to change something; the UI thread's
+  work per output went from 11-12 to 9.4-9.9 ms.
+- **The timer draws no frame right after one** (12 ms): with a shader, frames
+  went from 75-80 to 64-72 a second, Present not waiting for the refresh.
+- **A scroll moves pixels** (`_dirty_rows.changed_rows_moving`): a scroll
+  changes every row, so the row diff drew the whole bitmap (10.8 ms of a
+  frame; 33 ms with the shadow). Lines of the new list that the old one drew
+  higher or lower (compared without their top, so a grid off the base rows
+  matches) are moved in the bitmap (`CopyFromBitmap` through a scratch
+  bitmap, 0.08 ms), and only the rows around the block's edges and those
+  changed otherwise are drawn. The shadow now redraws bands too: a band's clip
+  reaches as far as a shadow does, a run touching a band is drawn whole, and
+  the text buffer is cleared whole before a page, since the blur reads past a
+  slot's edge.
+
+| | update to shown p50 / p90 | skipped | UI bitmap per frame p50 |
+|---|---|---|---|
+| no background, every row drawn | 22.3-22.7 / 25.6-33 ms | 1.3-6 % | 10.3-10.8 ms |
+| no background, moved | 20.4-22.2 / 24.4-28 ms | 1.3-3.7 % | 8.2-10.2 ms |
+| drop shadow, every row drawn | 57-83 / 75-122 ms | 12-34 % | 32-44 ms |
+| drop shadow, moved | 25-34 / 34-135 ms | 3-18 % | 13-15 ms |
+
+Each run ends by grabbing the window, drawing the list again whole, grabbing
+it again and comparing: after the fixes above, every run was identical to
+the pixel, with and without the shadow, and in bands of five rows as in one.
+Moving gains little without a shadow: the diff and the bands' passes are
+Python (4 ms of an 8.5 ms moved frame in the VM). With the whole of
+Shinagawa the VM's GPU stays the limit (50-100 ms, unsteady).
+
 ### Android (emulator, PuiKit's Python thread, GIL build)
 
 Python builds the display list, serializes it to JSON and hands it to Kotlin

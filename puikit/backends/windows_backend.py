@@ -3131,6 +3131,9 @@ class WindowsBackend(Backend):
     _ui_pixels_key: Any = None
     #: The UI bitmap's bitmap and the client size it was made at.
     _ui_bitmap: Any = None
+    #: A bitmap the UI bitmap's size that a move goes through (_move_ui_rows):
+    #: a copy within one bitmap is undefined where it overlaps.
+    _ui_scratch: Any = None
     _text_buffer: Any = None
     _shadow_plans: Any = None
     _ui_bitmap_size: Any = None
@@ -3212,8 +3215,18 @@ class WindowsBackend(Backend):
             self._ui_bitmap_size = size
         layer = self._ui_bitmap
         key = (size, self._base_w, self._base_h, self._surface_opacity)
-        bands = self._ui_bands(front, key)
+        bands, moves = self._ui_bands(front, key)
         self._ui_pixels_front = None   # until this draw is done
+        if moves:
+            self._move_ui_rows(layer, size, moves)
+        drawn = front
+        if bands is not None:
+            # The commands any band draws, picked once: each band's pass then
+            # looks only at those, not the whole list again, and the drop
+            # shadow packs and blurs only their runs.
+            reach = [(y0 - 1.0, y1 + 1.0) for y0, y1 in bands]
+            drawn = _dirty_rows.pick(front, reach)
+        self._prepare_text_shadows(drawn)
         native.dc_set_target(rt, layer)
         self._frame_target = layer
         native.rt_begin_draw(rt)
@@ -3227,12 +3240,20 @@ class WindowsBackend(Backend):
                 # commands drawn inside a clip, the rest of the bitmap kept.
                 # The target is in device pixels (no SetDpi), as base_h is.
                 margin = _BAND_MARGIN_DIP * self._dpi_scale
+                if self._drop_shadow is not None:
+                    # A band's text casts its shadow past the band: the clip
+                    # reaches as far (no further than the next row, which the
+                    # pass replays), or the old shadow stays below it.
+                    dx, dy, _peak, sigma = self._drop_shadow
+                    s = self._dpi_scale
+                    reach = math.ceil(abs(dy * s) + 3 * sigma * s) + math.ceil(0.25 * self._base_h)
+                    margin = min(float(self._base_h), max(margin, float(reach)))
                 for y0, y1 in bands:
                     native.rt_push_axis_aligned_clip(rt, native.D2D1_RECT_F(
                         0.0, y0 * self._base_h - margin, float(size[0]),
                         y1 * self._base_h + margin), native.D2D1_ANTIALIAS_MODE_ALIASED)
                     native.rt_clear(rt, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
-                    self._render_display_list(now, front, [(y0 - 1.0, y1 + 1.0)])
+                    self._render_display_list(now, drawn, [(y0 - 1.0, y1 + 1.0)])
                     native.rt_pop_axis_aligned_clip(rt)
         finally:
             hr = native.rt_end_draw(rt)
@@ -3245,20 +3266,41 @@ class WindowsBackend(Backend):
         self._ui_pixels_front, self._ui_pixels_key = front, key
         return layer
 
-    def _ui_bands(self, front: list, key: tuple) -> "list[tuple[int, int]] | None":
+    def _ui_bands(self, front: list, key: tuple
+                  ) -> "tuple[list[tuple[int, int]] | None, list[tuple[float, float, float]]]":
         """The rows of the UI bitmap ``front`` needs drawn, or None to draw it
-        all: the bitmap holds another list's pixels at the same size and
-        scale, and the lists differ only in some rows' text and fills
-        (_dirty_rows). The drop shadow draws all of it: its plan runs over
-        every text command in order."""
+        all, and the rows to move first: the bitmap holds another list's
+        pixels at the same size and scale, and the lists differ only in some
+        rows' text and fills (_dirty_rows), some of them only by having moved
+        up or down (a scroll: changed_rows_moving). With the drop shadow too:
+        a band's pass replays the rows next to it, whose shadows reach in."""
         old = self._ui_pixels_front
-        if (old is None or key != self._ui_pixels_key or self._drop_shadow is not None
-                or _dirty_rows.FULL_REDRAW):
-            return None
-        bands = _dirty_rows.changed_rows(old, front)
-        if bands is not None and _dirty_rows.mostly(bands, key[0][1] / self._base_h):
-            return None
-        return bands
+        if old is None or key != self._ui_pixels_key or _dirty_rows.FULL_REDRAW:
+            return None, []
+        bands, moves = _dirty_rows.changed_rows_moving(old, front, key[0][1] / self._base_h, self._base_h)
+        if bands is not None and not moves and _dirty_rows.mostly(bands, key[0][1] / self._base_h):
+            return None, []
+        return bands, moves
+
+    def _move_ui_rows(self, layer: Any, size: "tuple[int, int]",
+                      moves: "list[tuple[float, float, float]]") -> None:
+        """Move the UI bitmap's pixels for ``(top, bottom, shift)`` (base
+        units): what ``top + shift .. bottom + shift`` holds goes to ``top ..
+        bottom``, by way of the scratch bitmap, on the GPU (two copies of the
+        block instead of drawing it). Whole pixels inside the block; the rows
+        at its edges are drawn after (changed_rows_moving)."""
+        if self._ui_scratch is None:
+            self._ui_scratch = native.dc_create_target_bitmap(self._render_target, *size)
+        bh = self._base_h
+        width, height = size
+        for top, bottom, shift in moves:
+            d = round(shift * bh)
+            y0 = max(math.ceil(top * bh), -d, 0)
+            y1 = min(math.floor(bottom * bh), height - d, height)
+            if y1 <= y0:
+                continue
+            native.bitmap_copy_from_bitmap(self._ui_scratch, 0, y0 + d, layer, 0, y0 + d, width, y1 + d)
+            native.bitmap_copy_from_bitmap(layer, 0, y0, self._ui_scratch, 0, y0 + d, width, y1 + d)
 
     def _release_ui_bitmap(self) -> None:
         self._invalidate_ui_cache(shadows=False)
@@ -3266,6 +3308,9 @@ class WindowsBackend(Backend):
             self._ui_bitmap.release()
             self._ui_bitmap = None
             self._ui_bitmap_size = None
+        if self._ui_scratch is not None:
+            self._ui_scratch.release()
+            self._ui_scratch = None
 
     @_holds_render_lock
     def _render(self) -> None:
@@ -3302,7 +3347,12 @@ class WindowsBackend(Backend):
         # Both passes below (the UI bitmap and the frame itself) may draw shadows,
         # and neither may retarget the device context once its batch is open.
         self._prepare_shadows(front)
-        self._prepare_text_shadows(front)
+        if self._animations:
+            # The list is drawn into the frame itself (_acquire_ui_cache is
+            # bypassed); otherwise the UI bitmap fills the text buffer with
+            # just the runs it redraws, and a frame that only shows the bitmap
+            # (a background tick) draws no text at all.
+            self._prepare_text_shadows(front)
         # Draw (or reuse) the UI bitmap before the frame's own BeginDraw — drawing
         # it retargets the device context, which is illegal inside an open draw
         # batch. None means this frame runs the Python pass inline.
@@ -3426,15 +3476,18 @@ class WindowsBackend(Backend):
         ordinal = 0
         for command in front:
             kind = command[0]
+            if kind == "text" and plan is not None:
+                # A run is drawn whole at its first command, and a band takes
+                # it when any of it touches the band's rows: a run can reach
+                # over two bands, and the second must not lose it.
+                step = plan[ordinal]
+                ordinal += 1
+                if step and (rows is None or not all(_dirty_rows.skips(c, rows) for c in step[0])):
+                    self._shadow_run(front, ordinal - 1, *step)
+                continue
             if rows is not None and _dirty_rows.skips(command, rows):
                 continue
             if kind == "text":
-                if plan is not None:
-                    step = plan[ordinal]
-                    ordinal += 1
-                    if step:
-                        self._shadow_run(front, ordinal - 1, *step)
-                    continue
                 self._render_text(*command[1:])
             elif kind == "box":
                 self._render_box(*command[1:])
@@ -3640,6 +3693,10 @@ class WindowsBackend(Backend):
         dc = buffer.dc
         x = y = row = 0
         native.rt_begin_draw(dc)
+        # All of it, not only the slots: the blur reads past a slot's edge, and
+        # what an earlier page left beside it would shade this one's shadow.
+        native.rt_set_transform(dc, native.D2D1_MATRIX_3X2_F.identity())
+        native.rt_clear(dc, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
         for index, (commands, rect) in runs:
             w, h = min(rect[2] - rect[0], width), min(rect[3] - rect[1], height)
             if x + w > width:
