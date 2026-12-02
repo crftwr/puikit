@@ -90,6 +90,49 @@ The rest is ConPTY's: it coalesces the program's output (about 520 updates for
 600 keys). Event dispatch took 0.1-0.2 ms; no frame was dropped twice in a
 row.
 
+Render thread and when the frame starts, both with the row diff (two runs
+each):
+
+| | update to render end p50 / p90 | skipped | UI thread per output p50 / p90 |
+|---|---|---|---|
+| render thread, frame on `WM_PAINT` (**as shipped**) | 20-21 / 27 ms | 1.7-2.3 % | 11.5 / 17.3 ms |
+| render thread, requested from `present()` | 20-21 / 27-34 ms | 2.6-8.8 % | 10.7 / 16.4-17.3 ms |
+| no render thread, frame on `WM_PAINT` | 20 / 29-30 ms | 5.8-6.4 % | 9.3 / 11.5 ms |
+| no render thread, drawn in `present()` | 19 / 29 ms | 7.9-8.3 % | 14-16 / 21 ms |
+
+`WM_PAINT` hands the frame to the render thread 0.13 ms (p50) after the
+output was handled, so starting it from `present()` gains nothing. Per output
+the UI thread spends 9-10 ms in `TerminalView.draw` (the terminal's rows), 0.07
+ms writing the output to the terminal, 0.02 ms presenting; garbage collection
+pauses 6 times a run, 15-47 ms at most. `TerminalView.draw` is the next thing
+to look at on Windows.
+
+### Android (emulator, PuiKit's Python thread, GIL build)
+
+Python builds the display list, serializes it to JSON and hands it to Kotlin
+(`Bridge.onMessage`); `PocketView` draws the newest frame whole on the next
+Choreographer frame. An update here is a burst of output (one redraw arrives
+in 1-2 KB chunks); it is *drawn* when `onDraw` has replayed a frame sent after
+it. Two runs each:
+
+| | update to drawn p50 / p90 | frames drawn | UI thread per output p50 |
+|---|---|---|---|
+| PuiKit 1.41.0 | 44 / 55-58 ms | 430 | 41 ms |
+| row diff | 37 / 48-50 ms | 502-504 | 25.7-25.9 ms |
+| + `call_on_main_thread` (no 30 Hz tick) | 35-37 / 48-49 ms | 509-515 | 23.5-25.3 ms |
+| + pixels to 1/100, compact JSON | **31.5-32 / 43-44 ms** | 588-591 | 22 ms |
+| ... with the JSON parsed off PuiKit's thread | 33.5 / 45 ms | **750-758** | **18.4 ms** |
+
+Where a frame's time went before the last two steps: serializing 8.9 ms, then
+Kotlin parsing the 139 KB of JSON (`JSONObject(text)`, inside the call Python
+waits on) 12.8 ms; `onDraw` 3.3 ms; from the frame's arrival to the end of
+`onDraw` 11-12 ms, the wait for the next Choreographer frame included. Rounding
+the pixels took the JSON to 95 KB and the parse to 7.8 ms. Parsing on a
+thread of Kotlin's own frees PuiKit's thread (half again as many frames
+drawn) but adds ~2 ms to each frame. What is left: serializing (~10 ms, about
+10 us per op, colours and the font string formatted per op) and the wait for
+the next Choreographer frame (drawing at once needs a `SurfaceView`).
+
 ### Things that did not help
 
 - **Drawing once a refresh has passed with input waiting** (deferral bounded

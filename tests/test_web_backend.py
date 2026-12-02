@@ -348,7 +348,8 @@ def test_serialize_fill_and_text_to_pixels():
     b.fill_rect(0, 0, 10, 2, Style(bg=(10, 20, 30)))
     b.draw_text(1, 1, "Hi", Style(fg=(255, 0, 0)))
     ops = b._serialize(b._back)
-    assert ops[0] == ["fill", 0.0, 0.0, 10 * bw, 2 * bh, "rgba(10,20,30,1.000)"]
+    # Pixels go out rounded to 1/100 (a full float repr bloated the frame).
+    assert ops[0] == ["fill", 0.0, 0.0, round(10 * bw, 2), round(2 * bh, 2), "rgba(10,20,30,1.000)"]
     # Default style is grid-aligned -> a gtext op; "Hi" is one primary-font cell.
     text = ops[-1]
     assert text[0] == "gtext"
@@ -357,6 +358,7 @@ def test_serialize_fill_and_text_to_pixels():
     cells = text[-1]
     assert len(cells) == 1 and cells[0][0] == "Hi"
     assert cells[0][1] == pytest.approx(1 * bw)      # cell x at column 1
+    assert all(round(v, 2) == v for v in text[6:8])  # pixels to 1/100
 
 
 def test_serialize_reverse_swaps_and_dim_alpha():
