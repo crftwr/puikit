@@ -79,9 +79,26 @@ The background shader is drawn on the main thread by a timer, so whatever
 holds the main thread holds the background: rasterizing in `present()` keeps
 the UI fastest but leaves the background at 24 frames a second while
 scrolling. The render thread frees the main thread (the background keeps 60)
-but its raster, shadowed and whole every frame, took 31-45 ms. The open idea:
-draw the background on a thread of its own, paced by the display link, and
-leave the UI on the main thread.
+but its raster, shadowed and whole every frame, took 31-45 ms.
+
+**A background that yields** (on hold until checked by eye; code, bench and
+how to rerun it on the local branch `mac-bg-thread-experiment`,
+`experiments/xefm1034/README.md`). The background drawn on a thread of its
+own, from a display link, the UI rasterized in `present()` as adopted:
+
+| | UI update to raster p50 / p90 | UI skipped | UI raster p50 | background frames/s | background gap p50 / p90 |
+|---|---|---|---|---|---|
+| as shipped (main-thread timer), 4 runs | 22-27 / 32-44 ms | 5-12 % | 9.4-12.5 ms | 19-28 | 31-53 / 60-84 ms |
+| own thread, every refresh, 4 runs | 27.5-30 / 53-60 ms | 16-17 % | 13-16 ms | 56-59 | 16.7 / 18-20 ms |
+| own thread, skips a refresh the UI drew at, 3 runs | 23-24 / 31-43 ms | 4-10 % | 9.3-11 ms | 13-15 | 66-85 / 117 ms |
+| ... but never two in a row, 2 runs | 24-25 / 32-40 ms | 8-12 % | 10-11 ms | 32-33 | 33 / 35 ms |
+
+Drawn every refresh, the background makes the UI's raster dearer (CPU and GPU
+taken, not the main thread). A scrolling UI draws at nearly every refresh, so
+a background that always yields barely draws; yielding at most once in a row
+keeps it at a steady 30 with the UI as fast as shipped. Not yet tried: the
+same rule on the main thread (a display link instead of the timer, the
+shader's time from the link's `targetTimestamp`).
 
 At AppKit's display cycle, `drawRect` ran about 7 ms after `present()`: the
 next refresh. The thread is free meanwhile (it sleeps), so events are not
