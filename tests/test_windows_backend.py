@@ -2871,3 +2871,42 @@ def test_a_direct_render_waits_for_the_render_thread(monkeypatch):
         assert backend._render_thread.wait_idle()
     finally:
         backend.close()
+
+
+# --- the timer asks for no frame right after one (xefm#1034) ------------------
+
+
+class _StillClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+
+def _ticking(monkeypatch):
+    """A headless backend with one live tick callback (a shader background's,
+    say), counting the repaints the animation tick asks for."""
+    clock = _StillClock()
+    monkeypatch.setattr(windows_backend.time, "monotonic", clock.monotonic)
+    be = WindowsBackend()
+    be._hwnd = 1
+    asked = []
+    monkeypatch.setattr(windows_backend.native.user32, "InvalidateRect",
+                        lambda *a: asked.append(1), raising=False)
+    be._tick_callbacks = [lambda: True]
+    return be, clock, asked
+
+
+def test_the_timer_skips_the_frame_right_after_one(monkeypatch):
+    be, clock, asked = _ticking(monkeypatch)
+    be._last_frame_at = clock.now - 0.004
+    be._on_animation_tick()
+    assert asked == []
+
+
+def test_the_timer_draws_when_no_frame_came_lately(monkeypatch):
+    be, clock, asked = _ticking(monkeypatch)
+    be._last_frame_at = clock.now - 0.020
+    be._on_animation_tick()
+    assert asked == [1]

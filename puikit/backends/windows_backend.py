@@ -464,6 +464,13 @@ _WIDTH_CACHE_MAX = 8192
 #: measure_text answers kept by (text, style) (see measure_text).
 _MEASURE_MEMO_MAX = 8192
 _TIMER_ID = 1
+#: Not a clear color: set_clear_color's "never set" (None is "no color").
+_NO_CLEAR = object()
+#: The animation timer asks for no frame when one started this recently (a
+#: little under a display refresh): the frame that just started already shows
+#: this tick's state - a shader background, a fade - and a second one now would
+#: be drawn but never seen (Present does not wait for the refresh).
+_TICK_FRAME_GAP_S = 0.012
 #: Target interval between animation ticks (~60fps). The deadline the event
 #: loop's wait is bounded by, and the rate limit both tick sources share.
 _ANIM_FRAME_SECONDS = 1.0 / 60.0
@@ -1391,6 +1398,7 @@ class WindowsBackend(Backend):
         self._measure_epoch = 0
         self._animations: dict[int, Animation] = {}
         self._anim_timer_running = False
+        self._last_frame_at = 0.0     # when the main window's last frame started
         # Deadline for the next animation tick, time.monotonic()-based. Both
         # tick sources (the event loop's bounded wait and WM_TIMER) go through
         # _pump_animation_tick, which honors this, so whichever gets there first
@@ -2543,6 +2551,10 @@ class WindowsBackend(Backend):
             or self._roll_active() or self._roll_needs_clear
         )
         self._roll_needs_clear = False
+        if needs_redraw and not finished and now - self._last_frame_at < _TICK_FRAME_GAP_S:
+            # A frame (most often the UI's own) started just now: the next tick
+            # draws, unless a frame starts again before it (_TICK_FRAME_GAP_S).
+            needs_redraw = False
         if needs_redraw and self._hwnd:
             native.user32.InvalidateRect(self._hwnd, None, False)
         if not self._animations and not self._tick_callbacks and self._hwnd:
@@ -2605,10 +2617,16 @@ class WindowsBackend(Backend):
 
     # --- background behind the UI (set_background) ---------------------------
 
-    @_holds_render_lock
     def set_clear_color(self, color: Any | None) -> None:
         # Set by the Panel on every render; a change repaints with that frame.
-        self._clear_colors[self._active_win] = tuple(color[:3]) if color else None
+        # The render lock only for a change: taken on every render, it made the
+        # UI thread wait out the render thread's frame on each one (xefm#1034:
+        # 4 s of a 20 s scroll).
+        value = tuple(color[:3]) if color else None
+        if self._clear_colors.get(self._active_win, _NO_CLEAR) == value:
+            return
+        with self._exclusive():
+            self._clear_colors[self._active_win] = value
 
     def set_background(self, background: Any | None) -> None:
         """Set the background behind the display list (see ``Backend.set_background``):
@@ -3255,6 +3273,7 @@ class WindowsBackend(Backend):
             return
         rt = self._render_target
         now = time.monotonic()
+        self._last_frame_at = now
         started = time.perf_counter()
         if self._brushes is not None and len(self._brushes) > _BRUSH_CACHE:
             self._drop_brushes()  # an alpha that animated; between frames only
@@ -5650,8 +5669,13 @@ class WindowsBackend(Backend):
             return 0
         if msg == _WM_CALL_ON_MAIN_THREAD:
             self._drain_main_thread_callbacks()
-            with self._exclusive():   # releases bitmaps a frame may be drawing
-                self._image_cache.drain()
+            if self._image_cache.has_dead():
+                # Releases bitmaps a frame may be drawing. Only when there are
+                # some: every callback posted to the UI thread (a terminal's
+                # output) comes through here, and waiting out the render
+                # thread's frame on each one held the UI thread (xefm#1034).
+                with self._exclusive():
+                    self._image_cache.drain()
             return 0
         if msg == _WM_TRAY_CALLBACK:
             if lparam == native.NIN_BALLOONUSERCLICK:
