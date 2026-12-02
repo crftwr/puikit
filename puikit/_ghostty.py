@@ -34,6 +34,9 @@ import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
+from itertools import groupby, repeat
+from operator import and_, rshift
 
 log = logging.getLogger(__name__)
 
@@ -511,6 +514,8 @@ def load_error() -> str | None:
     return _load_error
 
 
+_U64 = (1 << 64) - 1
+
 # --- the terminal -------------------------------------------------------------------
 @dataclass
 class Cell:
@@ -959,66 +964,129 @@ class Terminal:
         runs: list[Cell] = []
         texts: list[str] = []      # pending narrow run text, joined at the end
         cur: Cell | None = None
-        for col, v in enumerate(values):
-            wide = (v >> w_sh) & w_m
-            if wide >= WIDE_SPACER_TAIL:
-                continue
-            tag = (v >> t_sh) & t_m
-            sid = (v >> s_sh) & s_m
-            fg = bg = ul = None
-            flags = 0
-            if sid:
-                look = styles.get(sid)
-                if look is None:
-                    if not have_cells:
-                        lib.ghostty_render_state_row_get(self._rows_it, ROW_DATA_CELLS, C.byref(cells))
-                        have_cells = True
-                    lib.ghostty_render_state_row_cells_select(cells, col)
-                    lib.ghostty_render_state_row_cells_get(cells, CELL_STYLE, C.byref(style))
-                    f = b = None
-                    if lib.ghostty_render_state_row_cells_get(cells, CELL_FG, C.byref(rgb)) == SUCCESS:
-                        f = rgb.tuple()
-                    if lib.ghostty_render_state_row_cells_get(cells, CELL_BG, C.byref(rgb)) == SUCCESS:
-                        b = rgb.tuple()
-                    look = styles[sid] = (f, b, style.flags, self._ul_color(style, palette))
-                fg, bg, flags, ul = look
-            if tag == CONTENT_CODEPOINT:
-                cp = (v >> c_sh) & c_m
-                text = chr(cp) if cp else " "
-            elif tag == CONTENT_GRAPHEME:
+
+        def look_of(sid: int, col: int) -> tuple:
+            nonlocal have_cells
+            look = styles.get(sid)
+            if look is None:
                 if not have_cells:
                     lib.ghostty_render_state_row_get(self._rows_it, ROW_DATA_CELLS, C.byref(cells))
                     have_cells = True
                 lib.ghostty_render_state_row_cells_select(cells, col)
-                self._buf.cap = 64
-                if lib.ghostty_render_state_row_cells_get(cells, CELL_UTF8, C.byref(self._buf)) == SUCCESS:
-                    text = bytes(self._utf8[: self._buf.len]).decode("utf-8", "replace")
-                else:
-                    text = "\ufffd"
-            else:
-                text = " "
-                if tag == CONTENT_BG_PALETTE:
-                    bg = palette[(v >> p_sh) & p_m].tuple()
-                else:
-                    c = (v >> r_sh) & 0xFFFFFF
-                    bg = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
-            sel = sel_lo <= col <= sel_hi
-            if wide == WIDE_WIDE:
-                if cur is not None:
-                    cur.text = "".join(texts)
-                    cur = None
-                runs.append(Cell(col, text, 2, fg, bg, flags, wide=True, ul=ul, sel=sel))
-                continue
+                lib.ghostty_render_state_row_cells_get(cells, CELL_STYLE, C.byref(style))
+                f = b = None
+                if lib.ghostty_render_state_row_cells_get(cells, CELL_FG, C.byref(rgb)) == SUCCESS:
+                    f = rgb.tuple()
+                if lib.ghostty_render_state_row_cells_get(cells, CELL_BG, C.byref(rgb)) == SUCCESS:
+                    b = rgb.tuple()
+                look = styles[sid] = (f, b, style.flags, self._ul_color(style, palette))
+            return look
+
+        def narrow(col: int, text: str, fg, bg, flags, ul, sel, width: int = 0) -> None:
+            """Add ``width`` cells (one per character unless given: a
+            grapheme is several) to the run in progress, or start one."""
+            nonlocal cur, texts
+            width = width or len(text)
             if cur is not None and cur.fg == fg and cur.bg == bg and cur.flags == flags \
                     and cur.ul == ul and cur.sel == sel and cur.col + cur.width == col:
                 texts.append(text)
-                cur.width += 1
+                cur.width += width
             else:
                 if cur is not None:
                     cur.text = "".join(texts)
-                cur = Cell(col, "", 1, fg, bg, flags, ul=ul, sel=sel)
+                cur = Cell(col, "", width, fg, bg, flags, ul=ul, sel=sel)
                 texts = [text]
                 runs.append(cur)
+
+        def spans(col: int, text: str, fg, bg, flags, ul) -> None:
+            """Narrow cells, one character each, split where the selection
+            starts and ends."""
+            end = col + len(text) - 1
+            if sel_lo <= sel_hi and sel_lo <= end and col <= sel_hi:
+                i = max(col, sel_lo) - col
+                j = min(end, sel_hi) - col + 1
+                if i:
+                    narrow(col, text[:i], fg, bg, flags, ul, False)
+                narrow(col + i, text[i:j], fg, bg, flags, ul, True)
+                if j < len(text):
+                    narrow(col + j, text[j:], fg, bg, flags, ul, False)
+            else:
+                narrow(col, text, fg, bg, flags, ul, False)
+
+        palette_rgbs: dict[int, tuple] = {}
+
+        def palette_rgb(i: int) -> tuple:
+            got = palette_rgbs.get(i)
+            if got is None:
+                got = palette_rgbs[i] = palette[i].tuple()
+            return got
+
+        # Cells that differ only in their codepoint - a word, a stretch of
+        # blanks - come as one group (grouped and decoded by C iterators, not a
+        # Python step per column); the rest, cell by cell.
+        col = 0
+        for key, group in groupby(values, partial(and_, ~(c_m << c_sh) & _U64)):
+            vals = list(group)
+            n = len(vals)
+            wide = (key >> w_sh) & w_m
+            if wide >= WIDE_SPACER_TAIL:
+                col += n
+                continue
+            tag = (key >> t_sh) & t_m
+            if wide != WIDE_WIDE and tag != CONTENT_GRAPHEME:
+                sid = (key >> s_sh) & s_m
+                fg, bg, flags, ul = look_of(sid, col) if sid else (None, None, 0, None)
+                if tag == CONTENT_CODEPOINT:
+                    text = "".join(map(chr, map(and_, map(rshift, vals, repeat(c_sh)),
+                                                repeat(c_m)))).replace("\0", " ")
+                    spans(col, text, fg, bg, flags, ul)
+                    col += n
+                    continue
+                # Blank cells carrying a background: the key dropped part of
+                # their colour, so split on the whole value.
+                for v, same in groupby(vals):
+                    m = len(list(same))
+                    if tag == CONTENT_BG_PALETTE:
+                        bg = palette_rgb((v >> p_sh) & p_m)
+                    else:
+                        c = (v >> r_sh) & 0xFFFFFF
+                        bg = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
+                    spans(col, " " * m, fg, bg, flags, ul)
+                    col += m
+                continue
+            for v in vals:
+                tag = (v >> t_sh) & t_m
+                sid = (v >> s_sh) & s_m
+                fg, bg, flags, ul = look_of(sid, col) if sid else (None, None, 0, None)
+                if tag == CONTENT_CODEPOINT:
+                    cp = (v >> c_sh) & c_m
+                    text = chr(cp) if cp else " "
+                elif tag == CONTENT_GRAPHEME:
+                    if not have_cells:
+                        lib.ghostty_render_state_row_get(self._rows_it, ROW_DATA_CELLS, C.byref(cells))
+                        have_cells = True
+                    lib.ghostty_render_state_row_cells_select(cells, col)
+                    self._buf.cap = 64
+                    if lib.ghostty_render_state_row_cells_get(cells, CELL_UTF8, C.byref(self._buf)) == SUCCESS:
+                        text = bytes(self._utf8[: self._buf.len]).decode("utf-8", "replace")
+                    else:
+                        text = "\ufffd"
+                else:
+                    text = " "
+                    if tag == CONTENT_BG_PALETTE:
+                        bg = palette_rgb((v >> p_sh) & p_m)
+                    else:
+                        c = (v >> r_sh) & 0xFFFFFF
+                        bg = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
+                sel = sel_lo <= col <= sel_hi
+                if wide == WIDE_WIDE:
+                    if cur is not None:
+                        cur.text = "".join(texts)
+                        cur = None
+                    runs.append(Cell(col, text, 2, fg, bg, flags, wide=True, ul=ul, sel=sel))
+                else:
+                    narrow(col, text, fg, bg, flags, ul, sel, 1)
+                col += 1
         if cur is not None:
             cur.text = "".join(texts)
         while runs and not runs[-1].wide and runs[-1].bg is None and not runs[-1].flags \

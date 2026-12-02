@@ -597,6 +597,7 @@ def _bands_of(commands: list) -> "tuple[dict[int, list], list]":
 #: TextAttribute bits as ints, for the per-run text path (_render_text).
 _BOLD = int(TextAttribute.BOLD)
 _DIM = int(TextAttribute.DIM)
+_ITALIC = int(TextAttribute.ITALIC)
 _REVERSE = int(TextAttribute.REVERSE)
 _STRIKETHROUGH = int(TextAttribute.STRIKETHROUGH)
 _UNDERLINE = int(TextAttribute.UNDERLINE)
@@ -2968,8 +2969,9 @@ class MacOSBackend(Backend):
         Attribute bold/italic compose with the font's own weight/slant (the
         stronger wins; either italic source makes it italic — see §5)."""
         font = style.font
-        bold = bool(style.attr & TextAttribute.BOLD)
-        italic = bool(style.attr & TextAttribute.ITALIC)
+        attr = int(style.attr)
+        bold = bool(attr & _BOLD)
+        italic = bool(attr & _ITALIC)
         key = (font, bold, italic)
         ns = self._style_fonts.get(key)
         if ns is None:

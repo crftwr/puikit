@@ -50,6 +50,26 @@ from . import _terminal_trace
 from .base import Widget
 
 
+class _RowRecorder:
+    """Stands in for the DrawContext while a row is drawn once, keeping what
+    it asked for - fills and text, y relative to the row - for TerminalView
+    to replay wherever the row is drawn after. A row's drawing uses nothing
+    else of the context but measuring, which is passed through."""
+
+    def __init__(self, ctx) -> None:
+        self._ctx = ctx
+        self.ops: list = []
+
+    def fill_rect(self, x, y, w, h, style) -> None:
+        self.ops.append((True, x, y, w, h, style))
+
+    def draw_text(self, x, y, text, style) -> None:
+        self.ops.append((False, x, y, text, style))
+
+    def measure_text(self, text, style):
+        return self._ctx.measure_text(text, style)
+
+
 def available() -> str | None:
     """None when an embedded terminal can run here, else why not."""
     if not _pty.SUPPORTED:
@@ -146,6 +166,8 @@ class TerminalView(Widget):
         self._out_sync_open = False
         self._out_sync_done = False     # the last chunk ended a synchronized frame
         self._edge_cache: dict = {}             # _extend_edges: strip per row
+        self._row_ops: dict = {}                # a row's runs -> its drawing (_RowRecorder)
+        self._row_look = None                   # what those drawings were made with
         self._use_ticks = False
         self._ticking = False
         self._exited: int | None | bool = False
@@ -535,7 +557,7 @@ class TerminalView(Widget):
         if shapes:
             fm = ctx.font_metrics(mono)
             ul_y = fm.ascent + max(px[1] * 1.5, fm.descent * 0.35)
-        def draw_row(runs, ty):
+        def draw_row(ctx, runs, ty):
             for run in runs:
                 style = self._run_style(run, dfg, dbg, page_bg, sel_bg)
                 x = ox + run.col * cw
@@ -582,12 +604,40 @@ class TerminalView(Widget):
         if self._extend and self.extend_edges:
             self._extend_edges(ctx, ox, oy, cw, pitch, w_units, h_units,
                                dfg, dbg, page_bg, sel_bg)
+        # A row is drawn by replaying what drawing its runs asked for last
+        # time, shifted to where it is now: a row that scrolled, or came back,
+        # costs no styling, shaping or glyph tests (_RowRecorder).
+        look = (dfg, dbg, page_bg, sel_bg, shapes, cw, pitch, px, ox,
+                ul_y if shapes else None)
+        if look != self._row_look:
+            self._row_look = look
+            self._row_ops.clear()
+        row_ops = self._row_ops
+        if len(row_ops) > 4 * (rows + 8):
+            row_ops.clear()
+        recorder = _RowRecorder(ctx)
+        fill_rect, draw_text = ctx.fill_rect, ctx.draw_text
+
+        def replay(runs, ty):
+            key = tuple([(r.col, r.text, r.width, r.fg, r.bg, r.flags, r.wide, r.ul, r.sel)
+                         for r in runs])
+            ops = row_ops.get(key)
+            if ops is None:
+                ops = recorder.ops = []
+                draw_row(recorder, runs, 0.0)
+                row_ops[key] = ops
+            for op in ops:
+                if op[0]:
+                    fill_rect(op[1], op[2] + ty, op[3], op[4], op[5])
+                else:
+                    draw_text(op[1], op[2] + ty, op[3], op[4])
+
         for y, runs in enumerate(self._term.row_cache):
-            draw_row(runs, oy + y * pitch)
+            replay(runs, oy + y * pitch)
         # The rows above the viewport, into the top gap (clipped at the edge).
         above = self._term.above_rows
         for i, runs in enumerate(above):
-            draw_row(runs, oy - (len(above) - i) * pitch)
+            replay(runs, oy - (len(above) - i) * pitch)
         self._draw_cursor(ctx, cursor, colors, pitch, cw, dfg, dbg, ox, oy)
         if self._scrollbar_visible():
             total, offset, length = self._term.scrollbar()
