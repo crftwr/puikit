@@ -17,6 +17,7 @@ unavailable.
 from __future__ import annotations
 
 import math
+import logging
 import os
 import random
 import sys
@@ -928,6 +929,12 @@ class Animation:
 #: "the pointer is not inside any window we own". A distinct object because
 #: None is a real key in _pointer_cursors: the main window.
 _NO_CURSOR_WINDOW = object()
+
+
+#: A shader background is drawn first thing in every UI frame (present()), and
+#: by the animation timer only when no UI frame has drawn it for this long (a
+#: little under a display refresh): see MacOSBackend._background_with_ui.
+_BG_WITH_UI_GAP_S = 0.012
 
 
 class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
@@ -3526,6 +3533,10 @@ class MacOSBackend(Backend):
         old, self._front = self._front, self._back
         self._back = []
         view = self._target_view()
+        if view is not None and self._active_win is None:
+            # The background's frame goes to the GPU before the UI is rasterized,
+            # so the two overlap (_background_with_ui).
+            self._background_with_ui()
         if view is not None:
             # Only the rows whose drawing changed are marked (_dirty_bands): a
             # key in a terminal changes a row or two of a full window, and the
@@ -3654,10 +3665,11 @@ class MacOSBackend(Backend):
         # bare (or paints a translucent fill). Dispatch on the kind.
         if isinstance(bg, Wallpaper):
             self._render_wallpaper(bg)
-        # A Shader is deliberately absent here: it paints its own layer from the
-        # frame tick (see _background_tick), not from the UI's render pass, so a
-        # UI repaint neither needs nor triggers one. The transparent clear above is
-        # all this pass owes it.
+        # A Shader is deliberately absent here: it paints its own layer, kicked
+        # off by present() before this raster (_background_with_ui) and by the
+        # frame tick between UI frames; a repaint of the UI alone (a resize, an
+        # exposed area) never redraws it. The transparent clear above is all this
+        # pass owes it.
         group_stack: list[tuple] = []  # (group_state, reveal_exempt)
         # An overlay layer (modal viewer, dialog, menu) marks its group opaque so
         # its surface fills occlude rather than dissolve under an active reveal —
@@ -3798,9 +3810,8 @@ class MacOSBackend(Backend):
         """Draw one frame of the shader background onto its GPU layer. Returns
         whether the frame actually reached the layer.
 
-        Called from the render pass so the GPU frame is produced in step with the
-        UI frame that composites over it, rather than on a timer of its own (which
-        would let the two drift and tear). The whole cost here is packing 64 bytes
+        Called at the start of each UI frame (_background_with_ui) and, between
+        UI frames, from the animation timer (_background_tick). The whole cost here is packing 64 bytes
         of uniforms and encoding a three-vertex draw — it does not scale with what
         the shader actually paints, which is the entire reason this kind exists.
 
@@ -5030,6 +5041,8 @@ class MacOSBackend(Backend):
             self._bg_running = False
             return False
         now = time.monotonic()
+        if not self._bg_from_ui and now - self._bg_ui_drawn_at < _BG_WITH_UI_GAP_S:
+            return True     # a UI frame drew it just now (_background_with_ui)
         # Clamp dt so a stalled main thread (a modal drag, a slow directory read)
         # resumes by continuing the motion rather than lurching forward by the
         # whole stall.
@@ -5169,6 +5182,33 @@ class MacOSBackend(Backend):
         if effect is None or not self.reduced_motion:
             return effect
         return effect.without_motion()
+
+    _bg_from_ui = False
+    _bg_ui_drawn_at = 0.0
+
+    def _background_with_ui(self) -> None:
+        """Draw the background's frame first thing in a UI frame.
+
+        The scene is the GPU's work and the UI's raster the CPU's, so a frame
+        kicked off here is rendered while present() rasterizes the UI, and the
+        two reach the screen together. The animation timer draws it only
+        between UI frames (_BG_WITH_UI_GAP_S). Before this the timer alone drew
+        it, and a scrolling UI held the main thread so much of each refresh
+        that the timer, which never catches up on a missed fire, drew 20-26
+        frames a second at uneven gaps; drawn with the UI it keeps 48-57 at
+        an even 16.7 ms, with no cost to the UI (xefm#1034,
+        docs/frame_timing.md). A parked scene stays parked: a UI frame does
+        not wake it."""
+        if not self._bg_running:
+            return
+        self._bg_from_ui = True
+        try:
+            if self._background_tick():
+                self._bg_ui_drawn_at = time.monotonic()
+        except Exception as e:   # noqa: BLE001 - a background must not break a frame
+            logging.getLogger(__name__).error(f"background frame failed: {e}")
+        finally:
+            self._bg_from_ui = False
 
     def _ensure_background_ticker(self) -> None:
         """Re-arm the background tick if it parked itself while idle. Cheap to call

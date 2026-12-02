@@ -32,9 +32,18 @@ last. Frames are dropped (a render thread draws only the newest list, a
 compositor shows only the last frame of a refresh), and a diff against the
 last presented list would leave the rows a dropped frame changed undrawn.
 
-**Animations are a different clock.** Backgrounds and post effects are not
-event-driven; they run on the display's refresh (see `backgrounds.md`,
-`post_effects.md`) and are outside this document.
+**An animated background rides on the UI's frames.** A background is not
+event-driven, but whenever the UI draws a frame, the background's frame is
+started first: it is the GPU's work and the UI's raster is the CPU's, so the
+two overlap and reach the screen together. Between UI frames a timer keeps it
+moving. Windows does this by construction (the shader is the backdrop of the
+one swap chain); macOS starts the shader's own layer from `present()` (§3).
+
+**How a strategy is chosen.** First the architecture whose frame rate and
+steadiness are best with no animated background; then, on that architecture,
+the way to add a heavy background that costs the UI least. A background is
+not a reason to pick a different UI architecture, and a UI architecture is
+not judged without the background case.
 
 ## 2. Per backend
 
@@ -75,13 +84,33 @@ shadow, chrome at 70 % opacity; two runs each):
 | raster in `present()` (adopted) | 23-24.5 / 34-36 ms | 7-9.5 % | 24 | 70-72 / 113-136 ms |
 | render thread, IOSurfaces | 46-69 / 66-102 ms | 13-38 % | 59-60 | 20-21 / 38-68 ms |
 
-The background shader is drawn on the main thread by a timer, so whatever
-holds the main thread holds the background: rasterizing in `present()` keeps
-the UI fastest but leaves the background at 24 frames a second while
-scrolling. The render thread frees the main thread (the background keeps 60)
-but its raster, shadowed and whole every frame, took 31-45 ms.
+Until the change below, the background shader was drawn on the main thread by
+the animation timer alone, so whatever held the main thread held the
+background: rasterizing in `present()` kept the UI fastest but left the
+background at 24 frames a second while scrolling (an `NSTimer` that misses
+its time skips the fire, it does not catch up). The render thread freed the
+main thread (the background kept 60) but its raster, shadowed and whole every
+frame, took 31-45 ms.
 
-**A background that yields** (on hold until checked by eye; code, bench and
+**The background drawn with each UI frame (adopted).** `present()` starts the
+background's frame before it rasterizes the UI; the timer draws it only when
+no UI frame has for 12 ms. Four runs each, interleaved; the first half of a
+Tart session ran slower for both, so the halves are shown apart:
+
+| | half | UI update to raster p50 / p90 | UI skipped | UI raster p50 | background frames/s | background gap p50 / p90 / max |
+|---|---|---|---|---|---|---|
+| timer only | first | 24-25 / 38-41 ms | 8.5-10 % | 11-12 ms | 20-24 | 40-49 / 72-82 / 124-164 ms |
+| with the UI | first | 24-26 / 45-46 ms | 9-12 % | 11.5-15 ms | 48-51 | 17-20 / 32-34 / 89-144 ms |
+| timer only | second | 23.6-23.7 / 34 ms | 6.3-7.1 % | 9.8-9.9 ms | 26 | 32-34 / 69-71 / 112 ms |
+| with the UI | second | 20 / 37 ms | 4.4-6.0 % | 9.4-9.5 ms | 57 | 16.8 / 23 / 43-45 ms |
+
+The background doubles its frame rate at even gaps; the UI is no worse (the
+differences are within run-to-run spread). The main thread spends 0.5-0.75 ms
+per background frame (0.37 from the timer), the GPU's work overlapping the
+UI's raster.
+
+**A background that yields** (tried before the adopted change, on hold until
+checked by eye; code, bench and
 how to rerun it on the local branch `mac-bg-thread-experiment`,
 `experiments/xefm1034/README.md`). The background drawn on a thread of its
 own, from a display link, the UI rasterized in `present()` as adopted:
