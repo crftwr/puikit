@@ -81,24 +81,32 @@ class RenderDefer(unittest.TestCase):
         self.panel.render()
         self.assertEqual(self.frames, 2)
 
-    def test_a_frame_is_drawn_once_a_refresh_has_passed_with_input_waiting(self):
+
+    def test_the_owed_frame_is_drawn_even_with_input_still_waiting(self):
+        # The timer runs after the waiting input; input still there is input
+        # the backend has not handed over yet. Deferring again would re-arm
+        # the timer in a busy loop (seen on macOS, xefm#1034).
         self.panel.render()
         self.b.pending = True
-        self.panel._last_frame_time = time.monotonic() - Panel.FRAME_PERIOD_SECONDS
         self.panel.render()
+        self.b.timers.pop()()
         self.assertEqual(self.frames, 2)
+        self.assertEqual(self.b.timers, [], "no timer re-armed")
 
-    def test_a_costly_frame_leaves_events_as_long_again(self):
-        self.panel.render()
-        self.panel._last_frame_cost = 0.05
+    def test_the_owed_frame_goes_through_a_wrapped_render(self):
+        drawn = []
+        real = self.panel.render
+
+        def wrapped():
+            drawn.append(1)
+            real()
+        self.panel.render = wrapped
+        real()
         self.b.pending = True
-        self.panel._last_frame_time = time.monotonic() - 2 * Panel.FRAME_PERIOD_SECONDS
-        self.panel.render()
-        self.assertEqual(self.frames, 1, "put off: events have had less than the frame's cost")
-        self.panel._last_frame_time = time.monotonic() - 0.05
-        self.panel.render()
+        real()
+        self.b.timers.pop()()
+        self.assertEqual(drawn, [1])
         self.assertEqual(self.frames, 2)
-
 
 if __name__ == "__main__":
     unittest.main()
