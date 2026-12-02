@@ -56,6 +56,7 @@ from ..image import is_raster, source_key
 from ._image_cache import MISS, ImageCache
 from . import _image_loader as _loader
 from . import _frame_stats
+from . import _dirty_rows
 from ._render_thread import RenderThread, pipeline_wanted
 from ..easing import resolve as _resolve_easing
 from ..event import CONTROL_CHAR_KEYS, Event, EventType, char_key_event, is_typed_char
@@ -227,6 +228,10 @@ _GRID_LAYOUT_CACHE = 4096
 #: Solid brushes kept per (colour, alpha) (see _set_brush). A frame draws with
 #: a handful; past this many an alpha has been animating, and they all go.
 _BRUSH_CACHE = 512
+
+#: DIPs a redrawn band of the UI bitmap reaches past its rows, above and below
+#: (_acquire_ui_cache): a glyph's ink can stand a little outside its row.
+_BAND_MARGIN_DIP = 3.0
 
 #: Flow (proportional) text layouts kept between frames (see _flow_layout):
 #: the same budget as the grid's, a few screens of file names and labels.
@@ -2557,7 +2562,7 @@ class WindowsBackend(Backend):
         # be drawing the layer right now; it sees for itself that the layer
         # holds an older list (_acquire_ui_cache).
         if self._active_win is None and self._render_thread is None:
-            self._invalidate_ui_cache()  # a new display list to draw
+            self._invalidate_ui_cache(keep_pixels=True)  # a new display list to draw
         hwnd = self._target_hwnd()
         if hwnd:
             native.user32.InvalidateRect(hwnd, None, False)
@@ -3101,6 +3106,11 @@ class WindowsBackend(Backend):
     _brush_key: Any = None
     #: The display list _ui_cache holds (see _acquire_ui_cache).
     _ui_cache_front: Any = None
+    #: The list whose drawing the UI bitmap's pixels still are, and what they
+    #: were drawn at - while both hold, a new list redraws only the rows it
+    #: changed (_ui_bands). None once anything else made the pixels stale.
+    _ui_pixels_front: Any = None
+    _ui_pixels_key: Any = None
     #: The UI bitmap's bitmap and the client size it was made at.
     _ui_bitmap: Any = None
     _text_buffer: Any = None
@@ -3117,7 +3127,7 @@ class WindowsBackend(Backend):
     _gpu_timer: Any = None
     _gpu_timer_failed = False
 
-    def _invalidate_ui_cache(self, shadows: bool = True) -> None:
+    def _invalidate_ui_cache(self, shadows: bool = True, keep_pixels: bool = False) -> None:
         """Mark the UI bitmap stale, so the next frame draws the display list
         into it again. Called from every place its pixels would otherwise go
         stale (a new display list, a change to how it paints, the device
@@ -3126,9 +3136,15 @@ class WindowsBackend(Backend):
         The text shadow's run plans (their rects follow the fonts) go with
         it, except for ``shadows=False``: _acquire_ui_cache finding a layer of
         another list, none to keep during a transition, or a new size - a plan
-        is kept by its list and needs nothing more."""
+        is kept by its list and needs nothing more.
+
+        ``keep_pixels``: only the list changed (present, or a render thread
+        finding a newer one) - the pixels are still the old list's drawing,
+        and the next frame may redraw just the rows that changed."""
         self._ui_cache = None
         self._ui_cache_front = None
+        if not keep_pixels:
+            self._ui_pixels_front = None
         if shadows:
             if self._shadow_plans:
                 self._shadow_plans.clear()
@@ -3169,7 +3185,7 @@ class WindowsBackend(Backend):
             # it right then - there the list it was made from says it is stale.
             if self._ui_cache_front is front:
                 return self._ui_cache
-            self._invalidate_ui_cache(shadows=False)
+            self._invalidate_ui_cache(shadows=False, keep_pixels=True)
         rt = self._render_target
         size = self._client_size_px()
         if self._ui_bitmap is None or self._ui_bitmap_size != size:
@@ -3177,13 +3193,29 @@ class WindowsBackend(Backend):
             self._ui_bitmap = native.dc_create_target_bitmap(rt, *size)
             self._ui_bitmap_size = size
         layer = self._ui_bitmap
+        key = (size, self._base_w, self._base_h, self._surface_opacity)
+        bands = self._ui_bands(front, key)
+        self._ui_pixels_front = None   # until this draw is done
         native.dc_set_target(rt, layer)
         self._frame_target = layer
         native.rt_begin_draw(rt)
         try:
-            native.rt_clear(rt, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
             native.rt_set_antialias_mode(rt, native.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
-            self._render_display_list(now, front)
+            if bands is None:
+                native.rt_clear(rt, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
+                self._render_display_list(now, front)
+            else:
+                # Only the rows this list changed: each band cleared and its
+                # commands drawn inside a clip, the rest of the bitmap kept.
+                # The target is in device pixels (no SetDpi), as base_h is.
+                margin = _BAND_MARGIN_DIP * self._dpi_scale
+                for y0, y1 in bands:
+                    native.rt_push_axis_aligned_clip(rt, native.D2D1_RECT_F(
+                        0.0, y0 * self._base_h - margin, float(size[0]),
+                        y1 * self._base_h + margin), native.D2D1_ANTIALIAS_MODE_ALIASED)
+                    native.rt_clear(rt, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
+                    self._render_display_list(now, front, [(y0 - 1.0, y1 + 1.0)])
+                    native.rt_pop_axis_aligned_clip(rt)
         finally:
             hr = native.rt_end_draw(rt)
             native.dc_set_target(rt, self._target_bitmap)
@@ -3192,7 +3224,20 @@ class WindowsBackend(Backend):
             return None
         self._ui_cache = layer
         self._ui_cache_front = front
+        self._ui_pixels_front, self._ui_pixels_key = front, key
         return layer
+
+    def _ui_bands(self, front: list, key: tuple) -> "list[tuple[int, int]] | None":
+        """The rows of the UI bitmap ``front`` needs drawn, or None to draw it
+        all: the bitmap holds another list's pixels at the same size and
+        scale, and the lists differ only in some rows' text and fills
+        (_dirty_rows). The drop shadow draws all of it: its plan runs over
+        every text command in order."""
+        old = self._ui_pixels_front
+        if (old is None or key != self._ui_pixels_key or self._drop_shadow is not None
+                or _dirty_rows.FULL_REDRAW):
+            return None
+        return _dirty_rows.changed_rows(old, front)
 
     def _release_ui_bitmap(self) -> None:
         self._invalidate_ui_cache(shadows=False)
@@ -3330,19 +3375,22 @@ class WindowsBackend(Backend):
         timer.begin()
         return done
 
-    def _render_display_list(self, now: float, front: list | None = None) -> None:
+    def _render_display_list(self, now: float, front: list | None = None,
+                             rows: "list[tuple[float, float]] | None" = None) -> None:
         """:meth:`_render_display_list_inner`, with the frame's allowance for
         waiting on the image worker (see _image_loader.FRAME_WAIT) open."""
         self._image_wait_deadline = time.perf_counter() + _loader.FRAME_WAIT
         try:
-            self._render_display_list_inner(now, self._front if front is None else front)
+            self._render_display_list_inner(now, self._front if front is None else front, rows)
         finally:
             self._image_wait_deadline = None
 
-    def _render_display_list_inner(self, now: float, front: list | None = None) -> None:
+    def _render_display_list_inner(self, now: float, front: list | None = None,
+                                   rows: "list[tuple[float, float]] | None" = None) -> None:
         """Rasterize the front display list to the current target (the swap-chain
         bitmap, or the frame command list when a CRT effect is active). Assumes an
-        open BeginDraw and a cleared target."""
+        open BeginDraw and a cleared target. ``rows`` (base units) leaves out the
+        text and fills that touch none of them (a partial redraw's band)."""
         rt = self._render_target
         self._transform_stack = [native.D2D1_MATRIX_3X2_F.identity()]
         group_stack: list[tuple] = []  # (group_state, reveal_exempt)
@@ -3356,6 +3404,8 @@ class WindowsBackend(Backend):
         ordinal = 0
         for command in front:
             kind = command[0]
+            if rows is not None and _dirty_rows.skips(command, rows):
+                continue
             if kind == "text":
                 if plan is not None:
                     step = plan[ordinal]

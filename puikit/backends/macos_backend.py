@@ -159,6 +159,7 @@ from ..image import is_raster, source_key
 from ._image_cache import MISS, ImageCache
 from . import _image_loader as _loader
 from ..widgets import _terminal_trace
+from . import _dirty_rows
 from ._macos_image_loader import decode as _decode_image
 from ._macos_image_loader import pixel_size as _imageio_pixel_size
 from ..easing import resolve as _resolve_easing
@@ -562,37 +563,7 @@ _INPUT_EVENT_MASK = (
 _INPUT_PEEK_MODE = "PuiKitInputPeek"
 
 #: ``PUIKIT_FULL_REDRAW=1``: every frame repaints the whole view (_dirty_bands).
-_FULL_REDRAW = os.environ.get("PUIKIT_FULL_REDRAW") == "1"
-
-
-def _bands_of(commands: list) -> "tuple[dict[int, list], list]":
-    """A display list split for MacOSBackend._dirty_bands: the text and fill
-    commands of each base-unit row, in order, and every other command. Each
-    row command is preceded by how many other commands came before it, so a
-    row reads as changed when its commands moved across a clip or a group."""
-    rows: dict[int, list] = {}
-    rest: list = []
-    floor, ceil = math.floor, math.ceil
-    for command in commands:
-        kind = command[0]
-        if kind == "text":
-            y = command[2]
-            top, end = floor(y), ceil(y + 1)
-        elif kind == "fill":
-            y = command[2]
-            top, end = floor(y), ceil(y + command[4])
-        else:
-            rest.append(command)
-            continue
-        at = len(rest)
-        for r in range(top, end):
-            band = rows.get(r)
-            if band is None:
-                rows[r] = [at, command]
-            else:
-                band.append(at)
-                band.append(command)
-    return rows, rest
+_FULL_REDRAW = _dirty_rows.FULL_REDRAW
 
 #: TextAttribute bits as ints, for the per-run text path (_render_text).
 _BOLD = int(TextAttribute.BOLD)
@@ -3603,19 +3574,7 @@ class MacOSBackend(Backend):
         if (not old or not same_state or self._animations or _FULL_REDRAW
                 or (self._active_win is None and self._post_effect is not None)):
             return None
-        o_rows, o_rest = _bands_of(old)
-        n_rows, n_rest = _bands_of(new)
-        if o_rest != n_rest:
-            return None
-        dirty = sorted(r for r in o_rows.keys() | n_rows.keys()
-                       if o_rows.get(r) != n_rows.get(r))
-        bands: list[tuple[int, int]] = []
-        for r in dirty:
-            if bands and bands[-1][1] == r:
-                bands[-1] = (bands[-1][0], r + 1)
-            else:
-                bands.append((r, r + 1))
-        return bands
+        return _dirty_rows.changed_rows(old, new)
 
     def _paint_state(self) -> tuple:
         """What _render_frame paints with besides the display list, for
@@ -3707,14 +3666,8 @@ class MacOSBackend(Backend):
         self._reveal_exempt_depth = 0
         for command in self._front:
             kind = command[0]
-            if rows is not None and (kind == "text" or kind == "fill"):
-                top = command[2]
-                end = top + (1 if kind == "text" else command[4])
-                for r0, r1 in rows:
-                    if top < r1 and end > r0:
-                        break
-                else:
-                    continue  # nowhere AppKit is drawing
+            if rows is not None and _dirty_rows.skips(command, rows):
+                continue  # nowhere AppKit is drawing
             if kind == "text":
                 self._render_text(*command[1:])
             elif kind == "box":

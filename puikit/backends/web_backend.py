@@ -54,7 +54,7 @@ from ..backend import (
 from ..capability import PROFILE_GUI_WEB, CapabilityProfile
 from ..event import Event, EventType, char_key_event, is_typed_char
 from ..font import Font, FontMetrics, grid_aligned
-from . import _ttf
+from . import _dirty_rows, _ttf
 from ._web_server import WebServer
 
 _DEFAULT_FG = (230, 230, 230)
@@ -376,6 +376,12 @@ class WebBackend(Backend):
         self._group_opaque: list[bool] = []
         # Active full-screen post effect (a PostEffect, or None).
         self._post_effect: Any = None
+        # Per page: the (display list, size) it shows (_frame_dirty).
+        self._last_frames: dict[int, Any] = {}
+        # The items _drain took off the queue and is handling, and how far it
+        # got: input_pending looks at what is left of them.
+        self._batch: list = []
+        self._batch_at = 0
 
         # Animation ticks: callbacks driven by a repeating enqueue of _TICK.
         self._tick_callbacks: list[Any] = []
@@ -871,7 +877,6 @@ class WebBackend(Backend):
         for cmd in frame:
             if cmd[0] == "image":
                 self._ensure_image(cmd[3])
-        ops = self._serialize(frame)
         # The CSS-pixel size this frame was laid out for. The client sizes its
         # canvas backing store to match *this*, not the live window — so mid-
         # resize it CSS-scales the last frame instead of clearing to black while
@@ -880,7 +885,39 @@ class WebBackend(Backend):
             self._initial_size[0] * self._base_w,
             self._initial_size[1] * self._base_h,
         )
-        server.send(json.dumps({"type": "frame", "w": w, "h": h, "ops": ops}))
+        dirty = self._frame_dirty(frame, (w, h))
+        if dirty == []:
+            return      # the page shows this frame already
+        ops = self._serialize(frame)
+        msg: dict[str, Any] = {"type": "frame", "w": w, "h": h, "ops": ops}
+        if dirty is not None:
+            msg["dirty"], msg["lh"] = dirty, self._base_h
+        server.send(json.dumps(msg))
+
+    #: CSS pixels a redrawn band reaches past its rows, above and below: a
+    #: glyph's ink can stand a little outside its row.
+    _BAND_MARGIN_PX = 3.0
+
+    def _frame_dirty(self, frame: list, size: tuple) -> "list[list[float]] | None":
+        """The bands of the page's canvas this frame changes, ``[[top, bottom],
+        ...]`` in CSS pixels, so the page repaints only those (client.js); []
+        for a frame the page already shows; None to repaint it all - the first
+        frame on a connection, a new size, the text shadow (it reaches further
+        than a band's margin), or other commands than text and fills that
+        changed (_dirty_rows)."""
+        # Per page: a secondary window (Android) is a View of its own.
+        key = id(self._server)
+        last = self._last_frames.get(key)
+        self._last_frames[key] = (frame, size)
+        if (last is None or last[1] != size or _dirty_rows.FULL_REDRAW
+                or (self._post_effect is not None
+                    and getattr(self._post_effect, "drop_shadow", 0))):
+            return None
+        bands = _dirty_rows.changed_rows(last[0], frame)
+        if bands is None:
+            return None
+        m, bh = self._BAND_MARGIN_PX, self._base_h
+        return [[y0 * bh - m, y1 * bh + m] for y0, y1 in bands]
 
     def _ensure_image(self, source: Any) -> None:
         """Make sure the page holds the image this frame is about to reference,
@@ -1215,6 +1252,7 @@ class WebBackend(Backend):
         # A reconnected tab (a reload) starts with an empty image cache, a
         # default cursor, and no WebGL background, so forget what the previous
         # page was told and re-issue the background.
+        self._last_frames.clear()   # nothing on its canvas: the next frame is whole
         self._sent_images.clear()
         self._pointer_shape = None
         self._send_background()
@@ -1332,15 +1370,33 @@ class WebBackend(Backend):
             except queue.Empty:
                 break
         tick = False
-        for item in items:
+        self._batch = items
+        for i, item in enumerate(items):
+            self._batch_at = i
             if item is _TICK:
                 tick = True
             elif item is _WAKE:
                 pass
             elif isinstance(item, Event):
                 handler(item)
+        self._batch = []
         if tick and not self._quit:
             self._run_ticks()
+
+    def input_pending(self) -> bool:
+        """A key, mouse button, wheel or IME event is waiting: later in the
+        batch _drain is handling, or still in the queue. Panel.render skips a
+        frame the next event would replace. Pointer moves are left out, so a
+        moving pointer does not starve the frame."""
+        rest = self._batch[self._batch_at + 1:]
+        with self._queue.mutex:
+            rest = rest + list(self._queue.queue)
+        for item in rest:
+            if isinstance(item, tuple) and len(item) == 2:
+                item = item[1]      # (window, event) on Android
+            if isinstance(item, Event) and item.type in _INPUT_TYPES:
+                return True
+        return False
 
     def run_event_loop(self, handler: EventHandler) -> None:
         self._quit = False
@@ -1369,3 +1425,7 @@ class WebBackend(Backend):
 # Loop control sentinels (identity-compared in the loop).
 _TICK = object()
 _WAKE = object()
+
+#: What input_pending counts as waiting input.
+_INPUT_TYPES = frozenset({EventType.KEY, EventType.MOUSE_DOWN, EventType.MOUSE_UP,
+                          EventType.MOUSE_SCROLL, EventType.IME_COMPOSITION})

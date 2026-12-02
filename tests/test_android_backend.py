@@ -153,11 +153,31 @@ def test_key_timestamp_rides_on_the_next_frame_only():
     bridge, backend = make()
     with backend:
         panel = Panel(backend)
+        label = Label("one")
+        panel.add(label, x=1, y=1, w=10, h=1)
         backend.deliver(json.dumps({"type": "key", "key": "a", "mods": {}, "t": 42}))
+        backend._queue.queue.clear()    # the key handled (input_pending would defer)
         panel.render()
+        label.text = "two"          # a frame unchanged would not be sent at all
         panel.render()
     assert bridge.frames[-2]["key_t"] == 42
     assert "key_t" not in bridge.frames[-1]
+
+
+def test_an_unchanged_frame_is_not_sent_but_a_timed_key_still_is():
+    bridge, backend = make()
+    with backend:
+        panel = Panel(backend)
+        panel.add(Label("same"), x=1, y=1, w=10, h=1)
+        panel.render()
+        sent = len(bridge.frames)
+        panel.render()
+        assert len(bridge.frames) == sent
+        backend.deliver(json.dumps({"type": "key", "key": "a", "mods": {}, "t": 5}))
+        backend._queue.queue.clear()    # the key handled (input_pending would defer)
+        panel.render()
+        assert len(bridge.frames) == sent + 1
+        assert bridge.frames[-1]["key_t"] == 5 and bridge.frames[-1]["dirty"] == []
 
 
 def test_secondary_window_gets_its_own_frames_and_events():

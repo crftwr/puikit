@@ -397,7 +397,9 @@ class AndroidBackend(WebBackend):
             except queue.Empty:
                 break
         tick = False
-        for item in items:
+        self._batch = items
+        for i, item in enumerate(items):
+            self._batch_at = i
             if item is _TICK:
                 tick = True
             elif item is _WAKE:
@@ -408,6 +410,7 @@ class AndroidBackend(WebBackend):
                 window, event = item
                 if window.on_event is not None and not window.closed:
                     window.on_event(event)
+        self._batch = []
         if tick and not self._quit:
             self._run_ticks()
 
@@ -663,13 +666,19 @@ class AndroidBackend(WebBackend):
             if cmd[0] == "image":
                 self._ensure_image(cmd[3])
         t0 = time.perf_counter()
-        ops = self._serialize(frame)
         w, h = self._canvas_px or (
             self._initial_size[0] * self._base_w,
             self._initial_size[1] * self._base_h,
         )
+        dirty = self._frame_dirty(frame, (w, h))
+        if dirty == [] and self._pending_key_t is None:
+            return      # the View shows this frame already (a key's still goes,
+                        # empty, so the View can time the key)
+        ops = self._serialize(frame)
         msg: dict[str, Any] = {"type": "frame", "w": w, "h": h, "ops": ops,
                                "ser_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+        if dirty is not None:
+            msg["dirty"], msg["lh"] = dirty, self._base_h
         if self._pending_key_t is not None:
             msg["key_t"] = self._pending_key_t
             self._pending_key_t = None

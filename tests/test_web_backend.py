@@ -780,3 +780,46 @@ def test_the_client_runs_graphs_and_draws_the_text_shadow():
         js = f.read()
     assert 'msg.kind === "graph"' in js and "puikit_s(\\d)_" in js
     assert "msg.drop_shadow" in js and "shadowOffsetY = textShadow.dy" in js
+
+
+# --- frames: only the rows that changed ----------------------------------------
+
+
+def _present(b, commands):
+    b._back = list(commands)
+    b.present()
+    return b._server.sent[-1] if b._server.sent else None
+
+
+def test_a_frame_names_the_rows_it_changed_and_an_unchanged_one_is_not_sent():
+    from puikit import Style
+    b = _backend()
+    b._server = _FakeServer()
+    row = lambda y, t: ("text", 0, y, t, Style())
+    first = _present(b, [row(0, "a"), row(1, "b"), row(2, "c")])
+    assert "dirty" not in first                       # the page's first: whole
+    second = _present(b, [row(0, "a"), row(1, "B"), row(2, "c")])
+    bh, m = b._base_h, b._BAND_MARGIN_PX
+    assert second["dirty"] == [[1 * bh - m, 2 * bh + m]] and second["lh"] == bh
+    assert len(second["ops"]) == 3                    # the page keeps the whole list
+    sent = len(b._server.sent)
+    _present(b, [row(0, "a"), row(1, "B"), row(2, "c")])
+    assert len(b._server.sent) == sent                # nothing new: not sent
+    b._on_connect()                                   # a reloaded page starts blank
+    assert "dirty" not in _present(b, [row(0, "a"), row(1, "B"), row(2, "c")])
+
+
+def test_input_pending_sees_input_queued_or_left_in_the_batch():
+    from puikit import Event, EventType
+    b = _backend()
+    assert not b.input_pending()
+    b._queue.put(Event(type=EventType.MOUSE_MOVE, x=1, y=1))
+    assert not b.input_pending()                      # a pointer move is not input
+    b._queue.put(Event(type=EventType.KEY, key="a"))
+    assert b.input_pending()
+    b._queue.queue.clear()
+    seen = []
+    first = Event(type=EventType.KEY, key="x")
+    b._queue.put(Event(type=EventType.KEY, key="y"))
+    b._drain(first, lambda e: seen.append(b.input_pending()))
+    assert seen == [True, False]
