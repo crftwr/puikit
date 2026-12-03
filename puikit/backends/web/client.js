@@ -103,10 +103,8 @@
   function dispatch(msg) {
     switch (msg.type) {
       case "frame":
-        // A frame names the bands it changed (dirty) when the canvas holds the
-        // one before it; the frame kept for repainting later is always whole.
+        lastFrame = msg;
         render(msg);
-        lastFrame = msg.dirty ? Object.assign({}, msg, { dirty: null }) : msg;
         break;
       case "asset": {
         // Only a URL comes down the socket; the image is fetched on its own
@@ -199,58 +197,18 @@
     const fh = msg.h || window.innerHeight;
     const bw = Math.max(1, Math.round(fw * dpr));
     const bh = Math.max(1, Math.round(fh * dpr));
-    let dirty = msg.dirty;
     if (canvas.width !== bw || canvas.height !== bh) {
       canvas.width = bw;
       canvas.height = bh;
-      dirty = null; // resized: the canvas was cleared, paint all of it
     }
     resetClips();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (dirty && lastFrame) {
-      // Only the bands this frame changed: each cleared and repainted inside a
-      // clip with the ops that reach it, the rest of the canvas kept as it is.
-      // Text is placed by its baseline, so a text op counts within a line of
-      // the band (lh) - the macOS backend's "a row either side".
-      const lh = msg.lh || 0;
-      for (let b = 0; b < dirty.length; b++) {
-        const top = dirty[b][0], bottom = dirty[b][1];
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(0, top, fw, bottom - top);
-        ctx.clip();
-        ctx.clearRect(0, top, fw, bottom - top);
-        for (let i = 0; i < ops.length; i++) {
-          if (reaches(ops[i], top - lh, bottom + lh)) paint(ops[i]);
-        }
-        resetClips();
-        ctx.restore();
-      }
-    } else {
-      ctx.clearRect(0, 0, fw, fh);
-      for (let i = 0; i < ops.length; i++) {
-        paint(ops[i]);
-      }
-      resetClips();
+    ctx.clearRect(0, 0, fw, fh);
+    for (let i = 0; i < ops.length; i++) {
+      paint(ops[i]);
     }
-    if (!dirty || dirty.length) fxUiDirty = true; // the post-effect pass re-samples the UI
-  }
-
-  // Whether an op may draw between y = top and y = bottom (CSS px). Clips, a
-  // shadow (its blur reaches past its rect) and anything not listed here always
-  // count - a clip must be pushed and popped in order whatever it holds.
-  function reaches(op, top, bottom) {
-    switch (op[0]) {
-      case "fill": case "box": case "rrect": case "check": case "chevron":
-      case "dim": case "sbar":
-        return op[2] < bottom && op[2] + op[4] > top;
-      case "text":
-        return op[2] > top && op[2] < bottom;
-      case "gtext":
-        return op[3] > top && op[3] < bottom;
-      default:
-        return true;
-    }
+    resetClips();
+    fxUiDirty = true; // the UI changed; the post-effect pass should re-sample it
   }
 
   function roundRectPath(x, y, w, h, r) {

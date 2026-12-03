@@ -1574,15 +1574,15 @@ def test_no_text_buffer_without_a_drop_shadow(monkeypatch):
 
 def test_the_ui_bitmap_is_kept_until_the_list_changes(monkeypatch):
     """xefm#901: the display list is drawn into an offscreen bitmap once, and a
-    frame that does not change it (a background tick) draws that bitmap; a new
-    list, or a resize, draws the layer again."""
+    frame that does not change it (a background tick, an equal list presented
+    again) draws that bitmap; a new list, or a resize, draws the layer again."""
     backend = WindowsBackend(width=40, height=16, title="puikit-ui-bitmap-test")
     backend.open()
     _settled(backend)
     passes = []
     real = backend._render_display_list
     monkeypatch.setattr(backend, "_render_display_list",
-                        lambda now, front=None, rows=None: (passes.append(front), real(now, front, rows))[1])
+                        lambda now, front=None: (passes.append(front), real(now, front))[1])
     try:
         backend.clear()
         backend.draw_text(1, 1, "hello")
@@ -1592,6 +1592,11 @@ def test_the_ui_bitmap_is_kept_until_the_list_changes(monkeypatch):
         assert len(passes) == 1
         layer = backend._ui_bitmap
         assert layer is not None and backend._ui_cache is layer
+        backend.clear()
+        backend.draw_text(1, 1, "hello")
+        backend.present()
+        backend._render()
+        assert len(passes) == 1               # an equal list: the pixels stand
         backend.clear()
         backend.draw_text(1, 1, "world")
         backend.present()

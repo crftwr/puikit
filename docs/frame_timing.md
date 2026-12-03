@@ -1,6 +1,6 @@
-# Frame Timing and Partial Redraw
+# Frame Timing
 
-When a frame starts, what it redraws, and how both were measured. Written
+When a frame starts, what it draws, and how both were measured. Written
 from the terminal key-latency work (xefm#1034, December 2026); the numbers
 below are from that work and are the reference for any later change here.
 
@@ -25,12 +25,16 @@ timer in a busy loop (macOS holds a posted event back for a display refresh;
 the loop re-armed 400+ times in one bench run). `DEFER_MAX_SECONDS` (0.1 s) is
 a guard against input that arrives faster than it is handled, not a pace.
 
-**A partial redraw is computed against what the target holds.** A backend that
-redraws only the rows that changed must diff the new display list against the
-list whose pixels are actually in the target, not against the list presented
-last. Frames are dropped (a render thread draws only the newest list, a
-compositor shows only the last frame of a refresh), and a diff against the
-last presented list would leave the rows a dropped frame changed undrawn.
+**A changed list draws the whole UI; an equal one draws nothing.** The
+backends redraw the whole UI for every display list that differs from the
+one their target holds, and nothing for one equal to it (an app rendering
+when nothing it shows changed). Partial redraws - only the rows that changed,
+or a scroll moved as pixels - were tried and not adopted (§3, "Things that
+did not help"): what they apply to is too narrow to explain. Where drawing
+becomes the bottleneck, it calls for another approach. The equality is
+against the list whose pixels the target holds, not the list presented last:
+a render thread draws only the newest list, so the last presented may never
+have been drawn.
 
 **An animated background rides on the UI's frames.** A background is not
 event-driven, but whenever the UI draws a frame, the background's frame is
@@ -47,12 +51,15 @@ not judged without the background case.
 
 ## 2. Per backend
 
-| Backend | When a frame starts | Partial redraw | Dropped frames |
+| Backend | When a frame starts | An equal list | Dropped frames |
 |---|---|---|---|
-| macOS | `present()` marks the changed rows (`setNeedsDisplayInRect`) and rasterizes at once (`displayIfNeeded`) | AppKit's dirty region | AppKit unions every mark until it draws; the union of consecutive diffs covers the diff from what is on screen |
-| Windows | `present()` invalidates the window; `WM_PAINT` (sent when the message queue holds nothing else) draws, or hands the list to the render thread (free-threaded builds) | Bands of the UI bitmap | Diff against `_ui_pixels_front`, the list the bitmap holds, cleared while a draw is in progress; `Present` with sync interval 0 never blocks |
-| Web | The frame is sent at once; the page draws each frame as it arrives | Bands of the canvas (`dirty`) | Every frame reaches the page, in order; the canvas keeps what was drawn |
-| Android | The frame is sent at once; `PocketView` draws on the next Choreographer frame | None: every op of the newest frame is drawn | A newer frame replaces an undrawn one; it is drawn whole |
+| macOS | `present()` marks the view (`setNeedsDisplay`) and rasterizes at once (`displayIfNeeded`) | Not marked (`_frame_unchanged`) | AppKit draws once for every mark since it last drew |
+| Windows | `present()` invalidates the window; `WM_PAINT` (sent when the message queue holds nothing else) draws, or hands the list to the render thread (free-threaded builds) | The UI bitmap is kept (`_ui_unchanged`, against `_ui_pixels_front`, the list it holds) | The render thread draws only the newest list; `Present` with sync interval 0 never blocks |
+| Web | The frame is sent at once; the page draws each frame as it arrives | Not sent (`_frame_unchanged`) | Every frame reaches the page, in order |
+| Android | The frame is sent at once; `PocketView` draws on the next Choreographer frame | Sent marked unchanged only to carry a key's time | A newer frame replaces an undrawn one; it is drawn whole |
+
+The measurements below were taken while the backends still redrew only the
+rows that changed ("row diff"); they are kept as they were measured.
 
 ## 3. Measurements (xefm#1034)
 
@@ -71,7 +78,7 @@ Update to the end of the first raster that started after it:
 |---|---|---|---|
 | PuiKit 1.41.0 | 25-28 ms | 56-62 ms | 23-42 % |
 | row diff, raster at AppKit's display cycle | 21-23 ms | 27-41 ms | 2-10 % |
-| row diff, raster in `present()` (**adopted**) | 15-16 ms | 22-27 ms | 1.4-2.2 % |
+| row diff, raster in `present()` (the raster in `present()` **adopted**) | 15-16 ms | 22-27 ms | 1.4-2.2 % |
 | render thread, bitmap as layer contents | 20-22 ms | 28-36 ms | 0.7-2.9 % |
 | render thread, IOSurfaces as layer contents | 18-21 ms | 27-32 ms | 0.9-2.0 % |
 
@@ -183,7 +190,7 @@ list presented after the update, since the timer draws frames too):
 
 The shader costs the UI thread 0.09 ms a frame; the cost is the text shadow,
 which drew the whole UI bitmap again on every frame (its runs packed and
-blurred: 20 ms of a 28 ms frame). Three fixes followed:
+blurred: 20 ms of a 28 ms frame). These fixes followed:
 
 - **The UI thread no longer waits for the render thread.** `set_clear_color`
   (called on every `Panel.render`) and each main-thread callback's image-cache
@@ -192,35 +199,11 @@ blurred: 20 ms of a 28 ms frame). Three fixes followed:
   work per output went from 11-12 to 9.4-9.9 ms.
 - **The timer draws no frame right after one** (12 ms): with a shader, frames
   went from 75-80 to 64-72 a second, Present not waiting for the refresh.
-- **A scroll moves pixels** (`_dirty_rows.changed_rows_moving`): a scroll
-  changes every row, so the row diff drew the whole bitmap (10.8 ms of a
-  frame; 33 ms with the shadow). Lines of the new list that the old one drew
-  higher or lower (compared without their top, so a grid off the base rows
-  matches) are moved in the bitmap (`CopyFromBitmap` through a scratch
-  bitmap, 0.08 ms), and only the rows around the block's edges and those
-  changed otherwise are drawn. The shadow now redraws bands too: a band's clip
-  reaches as far as a shadow does, a run touching a band is drawn whole, and
-  the text buffer is cleared whole before a page, since the blur reads past a
-  slot's edge. A move is whole-width, so whatever else is drawn across the
-  block or its source must look the same moved (`_moves_alike`): a fill, a
-  scrim or a clip covering it top to bottom, a frame whose top and bottom
-  lie outside. A badge, an image, a cursor, a shadow or a clip edge there
-  would leave its copy a row off, and the frame is drawn instead.
-
-| | update to shown p50 / p90 | skipped | UI bitmap per frame p50 |
-|---|---|---|---|
-| no background, every row drawn | 22.3-22.7 / 25.6-33 ms | 1.3-6 % | 10.3-10.8 ms |
-| no background, moved | 20.4-22.2 / 24.4-28 ms | 1.3-3.7 % | 8.2-10.2 ms |
-| drop shadow, every row drawn | 57-83 / 75-122 ms | 12-34 % | 32-44 ms |
-| drop shadow, moved | 25-34 / 34-135 ms | 3-18 % | 13-15 ms |
-
-Each run ends by grabbing the window, drawing the list again whole, grabbing
-it again and comparing: after the fixes above, every run was identical to
-the pixel, with and without the shadow, and in bands of five rows as in one.
-Moving gains little without a shadow: the diff and the bands' passes are
-Python (4 ms of an 8.5 ms moved frame in the VM). With the whole of
-Shinagawa the VM's GPU stays the limit (50-100 ms, unsteady).
-
+- **The text buffer is cleared whole before a page** of shadow runs, not
+  only its slots: the blur reads past a slot's edge, and what an earlier page
+  left beside it shaded this one's shadow. The drop shadow itself still costs
+  a whole UI bitmap per changed frame (33 ms in the VM); with the whole of
+  Shinagawa the VM's GPU is the limit (50-100 ms, unsteady).
 - **A frame put off behind input no longer waits for a timer**: Panel puts
   a frame off while input waits and draws it from `call_later(0)` - after
   every key, since its release is already queued. On Windows that was a
@@ -266,17 +249,34 @@ the next Choreographer frame (drawing at once needs a `SurfaceView`).
 
 ### Things that did not help
 
-- **Rectangle diffs with a move per clip** (branch `rect-diff-experiment`):
-  every command taken with its clip and rectangle, so a list scrolling in one
-  pane, in a dialog or under a static layer moves only its own clip's block
-  and redraws only what does not agree with the move (the scrollbar's strip,
-  a layer's overlap). Pixel-exact in a pixel-model simulation and in the VM,
-  but slower everywhere measured: XeFM draws a whole frame in 2.8 ms (6 ms
-  with Shinagawa) in the VM, and the diff alone took 3-4 ms there (update to
-  shown p50 25.0 -> 28.6 ms, 29.3 -> 36.8 ms); on a terminal's list it took
-  19 ms (21.3 -> 42.6 ms). Moving pays only where a frame is costly to draw
-  and its diff cheap - a terminal's whole-width scroll, which the row diff
-  already moves.
+- **Moving a scroll's pixels instead of drawing them.** Lines the old list
+  drew higher or lower were moved in the UI bitmap (`CopyFromBitmap` through
+  a scratch bitmap) and only the rows around the block drawn. It saves
+  drawing, not building the list: the UI thread's work per output was the
+  same either way (8-11 ms on a terminal). It paid only where a frame is
+  costly to draw - a terminal scrolling under the drop shadow, update to
+  shown p50 57-83 -> 25-34 ms; without the shadow 22.5 -> 21 ms - and never
+  ran in XeFM's file list, whose scrollbar changes on every scroll. A move
+  copies every pixel of its block, so anything else drawn there that stays
+  put (a badge, an image, a cursor, a shadow, a clip's edge) must keep it
+  from moving. Not adopted: the cases it applies to are too narrow to
+  explain. A rectangle diff with a move per clip (branch
+  `rect-diff-experiment`: a list in one pane, in a dialog, under a layer)
+  was pixel-exact but slower everywhere measured - its diff cost 3-4 ms on
+  XeFM's list (whose whole frame draws in 2.8 ms) and 19 ms on a terminal's.
+  Where drawing is the bottleneck, it calls for another approach.
+
+- **Redrawing only the rows that changed** ("row diff", macOS, Windows and
+  the web): each display list was split by rows - text and fills to the rows
+  they cover, every other command to all - and only rows whose commands
+  differed were cleared and drawn again, in full-width bands. It applies
+  only where nothing but text and fills changed: a scrollbar's thumb, a
+  cursor drawn as a shape or any image that moved drew the whole UI, so a
+  scroll always did, and XeFM's file list never drew a band in the VM. It
+  paid in a terminal (a key changing a row or two: macOS update to raster
+  21 -> 15 ms with the raster in `present()`), but the cases are too narrow
+  to explain. Not adopted; what it found along the way stays: an equal list
+  draws nothing, and the text buffer is cleared whole.
 
 - **Drawing once a refresh has passed with input waiting** (deferral bounded
   by 1/60 s or the last frame's cost): fewer frames put off, skipped updates

@@ -160,7 +160,6 @@ from ..image import is_raster, source_key
 from ._image_cache import MISS, ImageCache
 from . import _image_loader as _loader
 from ..widgets import _terminal_trace
-from . import _dirty_rows
 from ._macos_image_loader import decode as _decode_image
 from ._macos_image_loader import pixel_size as _imageio_pixel_size
 from ..easing import resolve as _resolve_easing
@@ -550,10 +549,6 @@ def _with_cjk_faux_bold(ns_text: Any, text: str) -> Any:
 # small enough that a flood of unique text stays a bounded blip.
 _ATTR_CACHE_MAX = 8192
 
-#: Points a dirty band is widened by above and below (MacOSBackend.present):
-#: a glyph's ink can stand a little outside its row.
-_BAND_MARGIN_PT = 3.0
-
 # MacOSBackend.input_pending: the events that count as waiting input, and the
 # run-loop mode it looks in - one nothing is scheduled in, so the look runs no
 # timer or callback.
@@ -563,8 +558,6 @@ _INPUT_EVENT_MASK = (
     | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp | NSEventMaskScrollWheel)
 _INPUT_PEEK_MODE = "PuiKitInputPeek"
 
-#: ``PUIKIT_FULL_REDRAW=1``: every frame repaints the whole view (_dirty_bands).
-_FULL_REDRAW = _dirty_rows.FULL_REDRAW
 
 #: TextAttribute bits as ints, for the per-run text path (_render_text).
 _BOLD = int(TextAttribute.BOLD)
@@ -982,16 +975,12 @@ class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
         if self.backend is None:
             return
         window_handle = getattr(self, "pk_window", None)
-        # What AppKit asks for: the bounds of the rows MacOSBackend.present
-        # marked - one rectangle around them all, as the view is layer-backed
-        # (-needsToDrawRect: answers yes for the rows between, too).
-        rects = [rect]
         if window_handle is not None:
             # A secondary window's view renders its own display list.
             with self.backend._window_scope(window_handle):
-                self.backend._render_into_view(rects)
+                self.backend._render_into_view()
         else:
-            self.backend._render_into_view(rects)
+            self.backend._render_into_view()
 
     def _pk_dispatch(self, event):
         """Route input to this view's window: a secondary window's events go
@@ -3538,17 +3527,8 @@ class MacOSBackend(Backend):
             # so the two overlap (_background_with_ui).
             self._background_with_ui()
         if view is not None:
-            # Only the rows whose drawing changed are marked (_dirty_bands): a
-            # key in a terminal changes a row or two of a full window, and the
-            # rasterization below costs per run drawn.
-            bands = self._dirty_bands(old, self._front)
-            if bands is not None:
-                width = view.bounds().size.width
-                for y0, y1 in bands:
-                    view.setNeedsDisplayInRect_(NSMakeRect(
-                        0.0, y0 * self._base_h - _BAND_MARGIN_PT, width,
-                        (y1 - y0) * self._base_h + 2 * _BAND_MARGIN_PT))
-            else:
+            # A list the view shows already is not drawn again.
+            if not self._frame_unchanged(old, self._front):
                 view.setNeedsDisplay_(True)
             # Rasterize now rather than at AppKit's next display cycle, which
             # comes with a display refresh: a frame that starts at once is
@@ -3560,36 +3540,24 @@ class MacOSBackend(Backend):
             # first, and one frame shows them all.
             view.displayIfNeeded()
 
-    def _dirty_bands(self, old: list, new: list) -> "list[tuple[int, int]] | None":
-        """The rows (``[(first, end), ...]``, base units) where ``new`` may draw
-        differently from ``old``, or None when the whole view must be drawn.
-
-        A text or fill command belongs to the rows its rectangle covers; every
-        other command (clips, groups, images, shapes) to all of them. Where the
-        commands of every row and the others are the same in both lists, in
-        order, a row whose own sequence is unchanged is painted exactly as
-        before - replaying a band draws every command that touches it, in list
-        order, so partial and full repaints agree inside it.
-
-        None - a full repaint - when something drawn is not in the list: an
-        animation (its transform moves with the clock), a post effect (its roll
-        and scanlines), what the frame is painted with (_paint_state: the
-        clear colour, the background, the surface opacity, the fonts, the
-        view's size), the first frame, or a different set of other commands -
-        and always with ``PUIKIT_FULL_REDRAW=1``, for telling whether a drawing
-        fault comes from this."""
+    def _frame_unchanged(self, old: list, new: list) -> bool:
+        """Whether the view shows ``new`` already: the same display list as
+        the last, painted with the same things besides it (_paint_state).
+        Never while something drawn is not in the list moves: an animation
+        (its transform follows the clock), a post effect (its roll and
+        scanlines). Not the first frame."""
         state = self._paint_state()
         states = self.__dict__.setdefault("_painted_states", {})
         same_state = states.get(self._active_win) == state
         states[self._active_win] = state
-        if (not old or not same_state or self._animations or _FULL_REDRAW
+        if (not old or not same_state or self._animations
                 or (self._active_win is None and self._post_effect is not None)):
-            return None
-        return _dirty_rows.changed_rows(old, new)
+            return False
+        return old == new
 
     def _paint_state(self) -> tuple:
         """What _render_frame paints with besides the display list, for
-        _dirty_bands: a change here repaints the whole view. Add to it
+        _frame_unchanged: a change here repaints the view. Add to it
         whatever a render path starts to read from the backend."""
         view = self._target_view()
         size = (view.bounds().size.width, view.bounds().size.height) if view is not None else None
@@ -3599,36 +3567,18 @@ class MacOSBackend(Backend):
 
     # --- pixel rendering (called from the view's drawRect) --------------------
 
-    def _render_into_view(self, rects: "list | None" = None) -> None:
+    def _render_into_view(self) -> None:
         start = time.perf_counter()
         self._image_wait_deadline = start + _loader.FRAME_WAIT
         try:
-            self._render_frame(self._drawn_rows(rects))
+            self._render_frame()
         finally:
             self._image_wait_deadline = None
         # PUIKIT_TERM_TRACE (xefm#1034): when this frame reached the screen.
         _terminal_trace.rasterized(start, time.perf_counter())
 
-    def _drawn_rows(self, rects: "list | None") -> "list[tuple[float, float]] | None":
-        """The rows (base units, with a row's margin) that ``rects`` - what
-        AppKit asks drawRect_ for - cover, or None for the whole view."""
-        if not rects:
-            return None
-        view = self._target_view()
-        if view is None:
-            return None
-        bounds = view.bounds()
-        rows = []
-        for r in rects:
-            if r.size.width >= bounds.size.width and r.size.height >= bounds.size.height:
-                return None
-            rows.append((r.origin.y / self._base_h - 1.0,
-                         (r.origin.y + r.size.height) / self._base_h + 1.0))
-        return rows
-
-    def _render_frame(self, rows: "list[tuple[float, float]] | None" = None) -> None:
-        """Draw the display list. ``rows`` (from _drawn_rows) limits it to the
-        text and fill commands that touch those rows; AppKit clips the rest."""
+    def _render_frame(self) -> None:
+        """Draw the display list."""
         frame_start = time.perf_counter() if _BG_PROFILE else 0.0
         # Clear the frame, to the theme's page as the Panel set it for this window
         # (set_clear_color), else the neutral dark default - what shows where no
@@ -3678,8 +3628,6 @@ class MacOSBackend(Backend):
         self._reveal_exempt_depth = 0
         for command in self._front:
             kind = command[0]
-            if rows is not None and _dirty_rows.skips(command, rows):
-                continue  # nowhere AppKit is drawing
             if kind == "text":
                 self._render_text(*command[1:])
             elif kind == "box":

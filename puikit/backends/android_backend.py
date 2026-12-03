@@ -673,15 +673,15 @@ class AndroidBackend(WebBackend):
             self._initial_size[0] * self._base_w,
             self._initial_size[1] * self._base_h,
         )
-        dirty = self._frame_dirty(frame, (w, h))
-        if dirty == [] and self._pending_key_t is None:
+        unchanged = self._frame_unchanged(frame, (w, h))
+        if unchanged and self._pending_key_t is None:
             return      # the View shows this frame already (a key's still goes,
-                        # empty, so the View can time the key)
+                        # marked unchanged, so the View can time the key)
         ops = self._serialize(frame)
         msg: dict[str, Any] = {"type": "frame", "w": w, "h": h, "ops": ops,
                                "ser_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
-        if dirty is not None:
-            msg["dirty"], msg["lh"] = dirty, self._base_h
+        if unchanged:
+            msg["dirty"] = []   # the View keeps what it shows (PocketView)
         if self._pending_key_t is not None:
             msg["key_t"] = self._pending_key_t
             self._pending_key_t = None

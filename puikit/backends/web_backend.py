@@ -55,7 +55,7 @@ from ..backend import (
 from ..capability import PROFILE_GUI_WEB, CapabilityProfile
 from ..event import Event, EventType, char_key_event, is_typed_char
 from ..font import Font, FontMetrics, grid_aligned
-from . import _dirty_rows, _ttf
+from . import _ttf
 from ._web_server import WebServer
 
 _DEFAULT_FG = (230, 230, 230)
@@ -381,7 +381,7 @@ class WebBackend(Backend):
         self._group_opaque: list[bool] = []
         # Active full-screen post effect (a PostEffect, or None).
         self._post_effect: Any = None
-        # Per page: the (display list, size) it shows (_frame_dirty).
+        # Per page: the (display list, size) it shows (_frame_unchanged).
         self._last_frames: dict[int, Any] = {}
         # The items _drain took off the queue and is handling, and how far it
         # got: input_pending looks at what is left of them.
@@ -916,39 +916,21 @@ class WebBackend(Backend):
             self._initial_size[0] * self._base_w,
             self._initial_size[1] * self._base_h,
         )
-        dirty = self._frame_dirty(frame, (w, h))
-        if dirty == []:
+        if self._frame_unchanged(frame, (w, h)):
             return      # the page shows this frame already
         ops = self._serialize(frame)
         msg: dict[str, Any] = {"type": "frame", "w": w, "h": h, "ops": ops}
-        if dirty is not None:
-            msg["dirty"], msg["lh"] = dirty, self._base_h
         server.send(json.dumps(msg, separators=(",", ":")))
 
-    #: CSS pixels a redrawn band reaches past its rows, above and below: a
-    #: glyph's ink can stand a little outside its row.
-    _BAND_MARGIN_PX = 3.0
-
-    def _frame_dirty(self, frame: list, size: tuple) -> "list[list[float]] | None":
-        """The bands of the page's canvas this frame changes, ``[[top, bottom],
-        ...]`` in CSS pixels, so the page repaints only those (client.js); []
-        for a frame the page already shows; None to repaint it all - the first
-        frame on a connection, a new size, the text shadow (it reaches further
-        than a band's margin), or other commands than text and fills that
-        changed (_dirty_rows)."""
+    def _frame_unchanged(self, frame: list, size: tuple) -> bool:
+        """Whether the page shows this frame already: the same display list
+        at the same size as the last frame sent to it. Not the first frame on a
+        connection (a reloaded page has nothing on its canvas)."""
         # Per page: a secondary window (Android) is a View of its own.
         key = id(self._server)
         last = self._last_frames.get(key)
         self._last_frames[key] = (frame, size)
-        if (last is None or last[1] != size or _dirty_rows.FULL_REDRAW
-                or (self._post_effect is not None
-                    and getattr(self._post_effect, "drop_shadow", 0))):
-            return None
-        bands = _dirty_rows.changed_rows(last[0], frame)
-        if bands is None:
-            return None
-        m, bh = self._BAND_MARGIN_PX, self._base_h
-        return [[y0 * bh - m, y1 * bh + m] for y0, y1 in bands]
+        return last is not None and last[1] == size and last[0] == frame
 
     def _ensure_image(self, source: Any) -> None:
         """Make sure the page holds the image this frame is about to reference,
