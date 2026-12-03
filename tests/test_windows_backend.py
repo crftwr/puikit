@@ -1582,7 +1582,7 @@ def test_the_ui_bitmap_is_kept_until_the_list_changes(monkeypatch):
     passes = []
     real = backend._render_display_list
     monkeypatch.setattr(backend, "_render_display_list",
-                        lambda now, front=None: (passes.append(front), real(now, front))[1])
+                        lambda now, front=None, rows=None: (passes.append(front), real(now, front, rows))[1])
     try:
         backend.clear()
         backend.draw_text(1, 1, "hello")
@@ -2910,3 +2910,33 @@ def test_the_timer_draws_when_no_frame_came_lately(monkeypatch):
     be._last_frame_at = clock.now - 0.020
     be._on_animation_tick()
     assert asked == [1]
+
+
+def test_call_later_zero_runs_from_the_loop_not_a_timer(monkeypatch):
+    """call_later(0) is "once the input waiting is handled": the event loop
+    runs it, in order, instead of a WM_TIMER, which takes 10-16 ms - the wait
+    a frame Panel put off behind a key's release had (xefm#1034). A fallback
+    timer is armed once, for a modal loop of Windows' own, and killed when the
+    calls run; a cancelled call does not run."""
+    be = WindowsBackend.__new__(WindowsBackend)
+    be._hwnd = 1234
+    be._soon = []
+    be._soon_timer_armed = False
+    be._later_timers = {}
+    be._later_timer_next_id = 1000
+    be._assert_ui_thread = lambda name: None
+    be._watch_callback = lambda cb: cb
+    timers = []
+    monkeypatch.setattr(native.user32, "SetTimer", lambda hwnd, i, ms, cb: timers.append(("set", i, ms)))
+    monkeypatch.setattr(native.user32, "KillTimer", lambda hwnd, i: timers.append(("kill", i)))
+    ran = []
+    be.call_later(0, lambda: ran.append("a"))
+    cancel = be.call_later(0, lambda: ran.append("b"))
+    be.call_later(0, lambda: ran.append("c"))
+    cancel()
+    assert ran == [] and timers == [("set", windows_backend._SOON_TIMER_ID, windows_backend._SOON_TIMER_MS)]
+    be._run_soon()
+    assert ran == ["a", "c"]
+    assert timers[-1] == ("kill", windows_backend._SOON_TIMER_ID) and not be._soon_timer_armed
+    be.call_later(0.05, lambda: None)            # a real delay still takes a timer
+    assert timers[-1] == ("set", 1003, 50)

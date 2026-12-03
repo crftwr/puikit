@@ -221,6 +221,23 @@ Moving gains little without a shadow: the diff and the bands' passes are
 Python (4 ms of an 8.5 ms moved frame in the VM). With the whole of
 Shinagawa the VM's GPU stays the limit (50-100 ms, unsteady).
 
+- **A frame put off behind input no longer waits for a timer**: Panel puts
+  a frame off while input waits and draws it from `call_later(0)` - after
+  every key, since its release is already queued. On Windows that was a
+  `SetTimer`, which fires no sooner than 10 ms and only once the queue is
+  empty (10-16 ms). The event loop now runs `call_later(0)` itself as soon as
+  no key or button waits; a 10 ms timer stays as a fallback for a modal loop
+  of Windows' own (a menu, a window drag). XeFM's file list, key to shown:
+
+| | p50 / p90 before | p50 / p90 after |
+|---|---|---|
+| default theme | 24.9-25.2 / 34-35 ms | **7.8 / 9.0 ms** |
+| Shinagawa | 28.9 / 39.5 ms | **12.6 / 15.9 ms** |
+
+  (A terminal draws when its program answers, not from a put-off frame:
+  unchanged.) Of the 7.8 ms, Panel builds the display list in 5.7 ms, 5 of
+  them the two panes, and the render thread draws it in 3.
+
 ### Android (emulator, PuiKit's Python thread, GIL build)
 
 Python builds the display list, serializes it to JSON and hands it to Kotlin

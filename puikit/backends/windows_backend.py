@@ -464,6 +464,12 @@ _WIDTH_CACHE_MAX = 8192
 #: measure_text answers kept by (text, style) (see measure_text).
 _MEASURE_MEMO_MAX = 8192
 _TIMER_ID = 1
+#: call_later(0)'s fallback timer (see call_later): fires only while a modal
+#: loop of Windows' own (a menu, a window drag) keeps run_event_loop from
+#: running the calls first.
+_SOON_TIMER_ID = 2
+#: Its period: SetTimer's floor (USER_TIMER_MINIMUM).
+_SOON_TIMER_MS = 10
 #: Not a clear color: set_clear_color's "never set" (None is "no color").
 _NO_CLEAR = object()
 #: The animation timer asks for no frame when one started this recently (a
@@ -1339,6 +1345,10 @@ class WindowsBackend(Backend):
         # _TIMER_ID so the animation timer's id can never collide.
         self._later_timers: dict[int, Callable[[], None]] = {}
         self._later_timer_next_id = 1000
+        # call_later(0) calls, in order: run by the event loop once no input
+        # waits (_run_soon), not by a timer.
+        self._soon: list[tuple[int, Callable[[], None]]] = []
+        self._soon_timer_armed = False
         # Presses of a folded key repeat still to dispatch (see _dispatch_repeats).
         self._repeats_left = 0
         # Display list double buffer: widgets fill `_back`, WM_PAINT reads
@@ -2514,6 +2524,23 @@ class WindowsBackend(Backend):
             return super().call_later(delay_seconds, callback)
         timer_id = self._later_timer_next_id
         self._later_timer_next_id += 1
+        if delay_seconds <= 0:
+            # "As soon as the input waiting is handled": the event loop runs it
+            # once none waits. A timer would take 10-16 ms (USER_TIMER_MINIMUM,
+            # and WM_TIMER only when nothing else is queued) - the time a frame
+            # Panel put off behind a key's release waited for it (xefm#1034).
+            # The timer stays as a fallback for a modal loop of Windows' own,
+            # which runs no loop of ours.
+            self._soon.append((timer_id, self._watch_callback(callback)))
+            if not self._soon_timer_armed:
+                self._soon_timer_armed = True
+                native.user32.SetTimer(self._hwnd, _SOON_TIMER_ID, _SOON_TIMER_MS, None)
+
+            def cancel_soon() -> None:
+                self._assert_ui_thread("cancel (from call_later)")
+                self._soon = [(i, c) for i, c in self._soon if i != timer_id]
+
+            return cancel_soon
         self._later_timers[timer_id] = self._watch_callback(callback)
         # USER_TIMER_MINIMUM is 10 ms; SetTimer clamps shorter delays itself.
         native.user32.SetTimer(self._hwnd, timer_id, max(1, int(delay_seconds * 1000)), None)
@@ -2524,6 +2551,16 @@ class WindowsBackend(Backend):
                 native.user32.KillTimer(self._hwnd, timer_id)
 
         return cancel
+
+    def _run_soon(self) -> None:
+        """Run the call_later(0) calls queued so far; those they queue wait for
+        the next turn of the loop."""
+        calls, self._soon = self._soon, []
+        if self._soon_timer_armed and self._hwnd:
+            native.user32.KillTimer(self._hwnd, _SOON_TIMER_ID)
+        self._soon_timer_armed = False
+        for _timer_id, callback in calls:
+            callback()
 
     def _on_animation_tick(self) -> None:
         now = time.monotonic()
@@ -5707,6 +5744,8 @@ class WindowsBackend(Backend):
         if msg == native.WM_TIMER:
             if wparam == _TIMER_ID:
                 self._pump_animation_tick()
+            elif wparam == _SOON_TIMER_ID:
+                self._run_soon()
             else:
                 # A call_later one-shot: fire exactly once, then kill.
                 callback = self._later_timers.pop(wparam, None)
@@ -5809,6 +5848,14 @@ class WindowsBackend(Backend):
         while not self._quit_requested:
             self._pump_animation_tick()
             if not native.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, native.PM_REMOVE):
+                if self._soon:
+                    self._run_soon()
+                    # What those calls queued in turn waits a moment, so a
+                    # call that queues itself again cannot spin the loop.
+                    wait = 1 if self._soon else 0
+                    native.user32.MsgWaitForMultipleObjectsEx(
+                        0, None, wait, native.QS_ALLINPUT, native.MWMO_INPUTAVAILABLE)
+                    continue
                 native.user32.MsgWaitForMultipleObjectsEx(
                     0, None, self._animation_wait_ms(),
                     native.QS_ALLINPUT, native.MWMO_INPUTAVAILABLE,
@@ -5818,6 +5865,8 @@ class WindowsBackend(Backend):
                 break
             native.user32.TranslateMessage(ctypes.byref(msg))
             native.user32.DispatchMessageW(ctypes.byref(msg))
+            if self._soon and not self.input_pending():
+                self._run_soon()
             self._paint_if_starved()
         self._handler = None
 
@@ -5850,7 +5899,11 @@ class WindowsBackend(Backend):
         if native.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, native.PM_REMOVE):
             native.user32.TranslateMessage(ctypes.byref(msg))
             native.user32.DispatchMessageW(ctypes.byref(msg))
+            if self._soon and not self.input_pending():
+                self._run_soon()
             self._paint_if_starved()
+        elif self._soon:
+            self._run_soon()
         elif timeout_ms > 0:
             # Never sleep past the next animation frame, or a hand-driven loop
             # would animate at the caller's poll rate instead of 60fps.
