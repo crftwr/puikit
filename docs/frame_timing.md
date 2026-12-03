@@ -204,6 +204,31 @@ blurred: 20 ms of a 28 ms frame). These fixes followed:
   left beside it shaded this one's shadow. The drop shadow itself still costs
   a whole UI bitmap per changed frame (33 ms in the VM); with the whole of
   Shinagawa the VM's GPU is the limit (50-100 ms, unsteady).
+- **The text shadow keeps each run's shadow from list to list.** It drew
+  every run of a new list into the text buffer and blurred the whole buffer
+  again, so a key that changed one row of a terminal re-blurred all of them
+  (20-25 ms of a 33-41 ms frame). The buffer is now an atlas: a run's slot is
+  kept under a key of what its pixels depend on - its commands relative to
+  its first (text and style, colour included), its size and where its glyphs
+  fall within a pixel, not where on screen it is - so a scrolled row finds
+  its slot again, and only new runs are drawn and blurred (4-5 a frame in a
+  scrolling terminal, of ~330). Each slot holds its run's shadow and glyphs
+  composed (source-over is associative), so the frame draws a run with one
+  bitmap draw. A run is one row's text, cut to its clip and to the window. A
+  full atlas starts over with the list's runs; when those alone fill over
+  half of it, it grows twice as tall (up to Direct2D's 16384 px and 256 MB).
+
+| terminal with the drop shadow | key to shown p50 / p90 | skipped | UI bitmap p50 |
+|---|---|---|---|
+| shadows drawn again per list | 63-75 / 81-98 ms | 20-29 % | 33.5-41 ms |
+| shadows kept (**adopted**) | 29-34 / 36-52 ms | 1-7 % | 17-19.5 ms |
+| no shadow, for reference | 20 / 23 ms | 0.4 % | 9 ms |
+
+  XeFM with Shinagawa: key to shown p50 13 -> 10 ms, its frame 6.8 -> 3.4 ms
+  (the default theme's is 2.8). Pixel-identical to a frame drawn with the
+  atlas emptied. What is left of the terminal's frame is mostly Python: the
+  runs worked out (4 ms) and keyed (4.5 ms) for every new list.
+
 - **A frame put off behind input no longer waits for a timer**: Panel puts
   a frame off while input waits and draws it from `call_later(0)` - after
   every key, since its release is already queued. On Windows that was a

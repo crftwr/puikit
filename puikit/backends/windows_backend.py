@@ -283,21 +283,26 @@ def _text_shadow_runs(front: list) -> "list[tuple[int, int, tuple | None]]":
     the run's first text command, how many text commands it holds, the clip in
     force)``, where the clip is the intersection of the ``clip_push`` rects
     around it in base units ``(x0, y0, x1, y1)``, or None. A run is
-    consecutive ``text`` commands: it breaks at any other command (a fill, a
-    clip, a group boundary), so its shadow is drawn where the text was, over
-    what came before and under what comes after, and a text with a background
-    of its own starts a new one, so the shadow lands on that background. Pure,
-    for unit tests."""
+    consecutive ``text`` commands on one row: it breaks at any other command
+    (a fill, a clip, a group boundary), so its shadow is drawn where the text
+    was, over what came before and under what comes after; a text with a
+    background of its own starts a new one, so the shadow lands on that
+    background; and so does a text on another row, so a row's run is the same
+    wherever the row is drawn (a scroll finds its shadow kept,
+    _cache_text_runs) and the row below casts its shadow over this one, as
+    macOS's shadow per draw does. Pure, for unit tests."""
     runs: list = []
     current: "list | None" = None
     clips: list = []
     ordinal = 0
+    row = None
     for command in front:
         kind = command[0]
         if kind == "text":
-            if current is None or _text_bg(command[4]) is not None:
+            if current is None or _text_bg(command[4]) is not None or command[2] != row:
                 current = [ordinal, 0, clips[-1] if clips else None]
                 runs.append(current)
+                row = command[2]
             current[1] += 1
             ordinal += 1
             continue
@@ -320,18 +325,26 @@ class _TextBuffer:
     runs of text are drawn into, packed in rows, with its own device context,
     and ``shadow``, an alpha-only bitmap of the same size holding the runs'
     shadows, blurred once for all of them by ``blur`` / ``tint`` (effects of
-    the buffer's context). What it holds is a page of ``front``, the display
-    list: ``placed`` maps the ordinal of a run's first text command to the
-    run's slot ``(x, y, w, h)``, for the runs from the ``start``-th text
-    command on that fit (_pack_text_page). ``params`` are the shadow and DPI
-    the effects were set for."""
+    the buffer's context). What it holds for ``front``, the display list:
+    ``placed`` maps the ordinal of a run's first text command to the run's
+    slot ``(x, y, w, h)``, for the runs from the ``start``-th text command on
+    that fit (_pack_text_page). ``params`` are the shadow and DPI the effects
+    were set for.
+
+    Runs stay from frame to frame (_cache_text_runs): ``cache`` maps a run's
+    key (_run_key) to its slot, filled in ``shelves`` (``[y, height, x used]``)
+    down to ``next_y``; a slot is never reused, and a full buffer starts over
+    (``clear``: both bitmaps are cleared before the next draw)."""
 
     __slots__ = ("dc", "bitmap", "size", "shadow", "blur", "tint", "params",
-                 "front", "start", "placed")
+                 "front", "start", "placed", "cache", "shelves", "next_y", "clear", "final")
 
     def __init__(self) -> None:
         self.dc: Any = None
         self.bitmap: Any = None
+        #: Each slot's shadow with its run over it, composed once (_compose_slots):
+        #: what the frame draws, one bitmap draw a run.
+        self.final: Any = None
         self.size: "tuple[int, int]" = (0, 0)
         self.shadow: Any = None
         self.blur: Any = None
@@ -340,16 +353,41 @@ class _TextBuffer:
         self.front: Any = None
         self.start = 0
         self.placed: dict = {}
+        self.cache: dict = {}
+        self.shelves: list = []
+        self.next_y = 0
+        self.clear = True
+
+    def forget(self, clear: bool = True) -> None:
+        """Drop the runs kept (``clear``: what is in the bitmaps goes too)."""
+        self.cache = {}
+        self.shelves = []
+        self.next_y = 0
+        self.clear = clear
 
     def release(self) -> None:
-        for resource in (self.tint, self.blur, self.shadow, self.bitmap, self.dc):
+        for resource in (self.tint, self.blur, self.shadow, self.final, self.bitmap, self.dc):
             if resource is not None:
                 resource.release()
-        self.dc = self.bitmap = self.shadow = self.blur = self.tint = None
+        self.dc = self.bitmap = self.shadow = self.blur = self.tint = self.final = None
         self.size = (0, 0)
         self.params = None
         self.front = None
         self.placed = {}
+        self.forget()
+
+
+#: ``PUIKIT_SHADOW_CACHE=0``: the text shadow's runs are drawn and blurred
+#: again for every new display list, as before the cache (_cache_text_runs).
+_SHADOW_CACHE = os.environ.get("PUIKIT_SHADOW_CACHE", "1") != "0"
+#: More new runs than this in a frame blur the whole buffer in one pass rather
+#: than each run's slot on its own.
+_SHADOW_SLOTS_ONE_BY_ONE = 32
+#: The text buffer's tallest (Direct2D's bitmap limit), and the most memory
+#: its three bitmaps take (BGRA text, A8 shadow, BGRA composite: 9 bytes a
+#: pixel) when it grows (_grow_text_buffer).
+_SHADOW_BUFFER_MAX = 16384
+_SHADOW_BUFFER_BYTES = 256 * 1024 * 1024
 
 
 def _color_f(color: tuple, alpha: float = 1.0) -> "native.D2D1_COLOR_F":
@@ -1309,6 +1347,8 @@ class WindowsBackend(Backend):
         # with a shadow, released when the shadow goes. And the run plans of
         # the last few display lists (_text_shadow_plan).
         self._text_buffer: "_TextBuffer | None" = None
+        # The text buffer's height in window heights (_grow_text_buffer).
+        self._text_buffer_rows = 2.0
         self._shadow_plans: dict[int, tuple] = {}
         # The current frame's render target: the swap-chain bitmap normally, or a
         # command list while the CRT pass captures the frame for compositing.
@@ -3164,6 +3204,7 @@ class WindowsBackend(Backend):
     #: The UI bitmap's bitmap and the client size it was made at.
     _ui_bitmap: Any = None
     _text_buffer: Any = None
+    _text_buffer_rows = 2.0
     _shadow_plans: Any = None
     _ui_bitmap_size: Any = None
     #: Per-colour brushes, and the brush made with the render target.
@@ -3200,6 +3241,7 @@ class WindowsBackend(Backend):
                 self._shadow_plans.clear()
             if self._text_buffer is not None:
                 self._text_buffer.front = None
+                self._text_buffer.forget()   # the glyphs may draw otherwise now
 
     def _acquire_ui_cache(self, now: float, front: list | None = None) -> Any:
         """The UI bitmap: an offscreen bitmap holding ``front`` drawn over
@@ -3576,9 +3618,9 @@ class WindowsBackend(Backend):
         first command of a run (_text_shadow_runs), the run's commands and its
         rect in pixels, or 0 (inside a run, or a run clipped away whole). The
         rect is the run's cells padded by the shadow's reach (its offset and
-        three sigmas) and the glyphs' overhang, cut to the clip in force: a
+        three sigmas) and the glyphs' overhang, cut to the clip in force (a
         file name past its pane's edge would otherwise reach into the other
-        pane. Kept for the last few lists drawn."""
+        pane) and to the window. Kept for the last few lists drawn."""
         hit = self._shadow_plans.get(id(front))
         if hit is not None and hit[0] is front:
             return hit[1]
@@ -3589,6 +3631,7 @@ class WindowsBackend(Backend):
         reach_y = math.ceil(abs(dy * s) + 3 * sigma * s) + math.ceil(0.25 * bh)
         texts = [command for command in front if command[0] == "text"]
         plan: list = [0] * len(texts)
+        win_w, win_h = self._client_size_px()
         for first, count, clip in _text_shadow_runs(front):
             commands = tuple(texts[first:first + count])
             x0 = y0 = math.inf
@@ -3598,11 +3641,19 @@ class WindowsBackend(Backend):
                 x0, y0 = min(x0, x * bw), min(y0, y * bh)
                 x1 = max(x1, (x + self._text_width(text, style)) * bw)
                 y1 = max(y1, (y + 1) * bh)
-            rect = (math.floor(x0 - reach_x), math.floor(y0 - reach_y),
-                    math.ceil(x1 + reach_x), math.ceil(y1 + reach_y))
+            # Rounded first: a row at (0.88 + i) * 25 px is 22 px give or take
+            # a float's last bit, and the same row must get the same rect
+            # wherever it is drawn (its key, _run_key).
+            rect = (math.floor(round(x0 - reach_x, 6)), math.floor(round(y0 - reach_y, 6)),
+                    math.ceil(round(x1 + reach_x, 6)), math.ceil(round(y1 + reach_y, 6)))
             if clip is not None:
-                rect = (max(rect[0], math.floor(clip[0] * bw)), max(rect[1], math.floor(clip[1] * bh)),
-                        min(rect[2], math.ceil(clip[2] * bw)), min(rect[3], math.ceil(clip[3] * bh)))
+                rect = (max(rect[0], math.floor(round(clip[0] * bw, 6))),
+                        max(rect[1], math.floor(round(clip[1] * bh, 6))),
+                        min(rect[2], math.ceil(round(clip[2] * bw, 6))),
+                        min(rect[3], math.ceil(round(clip[3] * bh, 6))))
+            # And to the window: nothing past it shows, and so no run is wider
+            # or taller than the window, the text buffer's width.
+            rect = (max(rect[0], 0), max(rect[1], 0), min(rect[2], win_w), min(rect[3], win_h))
             if rect[0] < rect[2] and rect[1] < rect[3]:
                 plan[first] = (commands, rect)
         if len(self._shadow_plans) >= 4:
@@ -3633,7 +3684,172 @@ class WindowsBackend(Backend):
         buffer = self._ensure_text_buffer()
         if buffer.front is front and buffer.start == 0:
             return
+        if _SHADOW_CACHE and self._cache_text_runs(buffer, front, plan):
+            return
         self._pack_text_page(buffer, front, plan, 0)
+
+    def _run_key(self, step: tuple) -> tuple:
+        """What a run's slot holds depends on: its slot's size, where its first
+        glyph stands in it (to the fraction of a pixel, which the glyphs are
+        drawn at), and its commands relative to the first - text and style,
+        colour included (the frame draws the text itself out of the buffer).
+        Not where on screen it is: a scrolled row finds its slot again."""
+        commands, rect = step
+        fx, fy = commands[0][1], commands[0][2]
+        return (rect[2] - rect[0], rect[3] - rect[1],
+                round(fx * self._base_w - rect[0], 6), round(fy * self._base_h - rect[1], 6),
+                tuple((round(c[1] - fx, 6), round(c[2] - fy, 6), c[3], c[4]) for c in commands))
+
+    def _cache_text_runs(self, buffer: "_TextBuffer", front: list, plan: list) -> bool:
+        """Place ``front``'s runs in the buffer, drawing and blurring only those
+        it does not hold from an earlier list: a key changes a row, a scroll
+        brings one in, and the rest are where they were. A full buffer starts
+        over with this list's runs. False when even they do not fit: the
+        caller pages them (_pack_text_page)."""
+        placed: dict = {}
+        missing: list = []
+        cache = buffer.cache
+        for index, step in enumerate(plan):
+            if step:
+                key = self._run_key(step)
+                slot = cache.get(key)
+                if slot is None:
+                    missing.append((index, step, key))
+                else:
+                    placed[index] = slot
+        if missing:
+            new = self._allocate_runs(buffer, missing)
+            if new is None:
+                buffer.forget()
+                placed = {}
+                missing = [(index, step, self._run_key(step)) for index, step in enumerate(plan) if step]
+                new = self._allocate_runs(buffer, missing)
+                # This list's runs alone take over half of it: little room is
+                # left for the runs of the lists after it, and it would start
+                # over again soon - grow it, while there is room to.
+                while (new is None or buffer.next_y > buffer.size[1] // 2) and self._grow_text_buffer():
+                    buffer = self._text_buffer
+                    new = self._allocate_runs(buffer, missing)
+                if new is None:
+                    buffer.forget()
+                    return False
+            self._draw_new_runs(buffer, new)
+            cache = buffer.cache            # a new dict if it started over
+            for index, _step, key, slot in new:
+                placed[index] = slot
+                cache[key] = slot
+        buffer.front, buffer.start, buffer.placed = front, 0, placed
+        return True
+
+    def _grow_text_buffer(self) -> bool:
+        """Make the text buffer twice as tall, empty, if Direct2D's limit and
+        the memory budget allow; the size is kept, as a multiple of the
+        window's height, for the buffers made after it."""
+        buffer = self._text_buffer
+        if buffer is None:
+            return False
+        width, height = self._client_size_px()
+        taller = min(2 * buffer.size[1], _SHADOW_BUFFER_MAX,
+                     _SHADOW_BUFFER_BYTES // (9 * max(1, buffer.size[0])))
+        if taller <= buffer.size[1] or height <= 0:
+            return False
+        self._text_buffer_rows = taller / height
+        buffer.release()
+        self._ensure_text_buffer()
+        return True
+
+    def _allocate_runs(self, buffer: "_TextBuffer", missing: list) -> "list | None":
+        """Slots for ``missing`` (``(index, step, key)``), tallest first, in the
+        buffer's shelves after what they hold; None (and nothing taken) when
+        they do not all fit. Runs with one key share a slot."""
+        width, height = buffer.size
+        shelves = [list(shelf) for shelf in buffer.shelves]
+        next_y = buffer.next_y
+        out: list = []
+        seen: dict = {}
+        for index, step, key in sorted(missing, key=lambda m: m[1][1][1] - m[1][1][3]):
+            slot = seen.get(key)
+            if slot is None:
+                rect = step[1]
+                w, h = min(rect[2] - rect[0], width), min(rect[3] - rect[1], height)
+                for shelf in shelves:
+                    if h <= shelf[1] and shelf[2] + w <= width:
+                        slot = (shelf[2], shelf[0], w, h)
+                        shelf[2] += w
+                        break
+                else:
+                    if next_y + h > height:
+                        return None
+                    shelves.append([next_y, h, w])
+                    slot = (0, next_y, w, h)
+                    next_y += h
+                seen[key] = slot
+            out.append((index, step, key, slot))
+        buffer.shelves, buffer.next_y = shelves, next_y
+        return out
+
+    def _draw_new_runs(self, buffer: "_TextBuffer", new: list) -> None:
+        """Draw the new runs' glyphs into their slots, then their shadows: each
+        slot's own through the blur when there are a few (an effect computes
+        only what its clip shows), the whole buffer in one pass when many."""
+        dc = buffer.dc
+        identity = native.D2D1_MATRIX_3X2_F.identity()
+        clear = buffer.clear
+        buffer.clear = False
+        slots: dict = {}
+        native.rt_begin_draw(dc)
+        if clear:
+            native.rt_set_transform(dc, identity)
+            native.rt_clear(dc, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
+        for _index, (commands, rect), key, slot in new:
+            if key not in slots:
+                slots[key] = slot
+                self._draw_run_into_buffer(buffer, commands, rect, *slot)
+        native.rt_end_draw(dc)
+        native.dc_set_target(dc, buffer.shadow)
+        native.rt_begin_draw(dc)
+        native.rt_set_transform(dc, identity)
+        shadow = native.effect_get_output(buffer.tint)
+        if clear or len(slots) > _SHADOW_SLOTS_ONE_BY_ONE:
+            native.rt_clear(dc, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
+            native.dc_draw_image(dc, shadow)
+        else:
+            for x, y, w, h in slots.values():
+                native.rt_push_axis_aligned_clip(dc, native.D2D1_RECT_F(x, y, x + w, y + h),
+                                                 native.D2D1_ANTIALIAS_MODE_ALIASED)
+                native.rt_clear(dc, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
+                native.dc_draw_image(dc, shadow)
+                native.rt_pop_axis_aligned_clip(dc)
+        shadow.release()
+        native.rt_end_draw(dc)
+        self._compose_slots(buffer, list(slots.values()))
+        native.dc_set_target(dc, buffer.bitmap)
+
+    def _compose_slots(self, buffer: "_TextBuffer", slots: list) -> None:
+        """Into ``final``, each slot's shadow (black through its alpha, at the
+        shadow's offset, cut to the slot) and its run over it: what the frame
+        did per run, done once a run. Source-over is associative, so drawing
+        the composite is drawing the two in turn. Leaves the buffer's context
+        targeting ``final``."""
+        dc = buffer.dc
+        dx, dy, _peak, _sigma = self._drop_shadow
+        ox, oy = dx * self._dpi_scale, dy * self._dpi_scale
+        native.dc_set_target(dc, buffer.final)
+        native.rt_begin_draw(dc)
+        native.rt_set_transform(dc, native.D2D1_MATRIX_3X2_F.identity())
+        native.rt_set_antialias_mode(dc, native.D2D1_ANTIALIAS_MODE_ALIASED)
+        self._set_brush((0, 0, 0))
+        brush = self._brush
+        for x, y, w, h in slots:
+            slot = native.D2D1_RECT_F(x, y, x + w, y + h)
+            native.rt_push_axis_aligned_clip(dc, slot, native.D2D1_ANTIALIAS_MODE_ALIASED)
+            native.rt_clear(dc, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
+            native.rt_fill_opacity_mask(dc, buffer.shadow, brush, native.D2D1_RECT_F(
+                x + ox, y + oy, x + w + ox, y + h + oy), slot)
+            native.rt_draw_bitmap(dc, buffer.bitmap, slot, 1.0, slot)
+            native.rt_pop_axis_aligned_clip(dc)
+        native.rt_set_antialias_mode(dc, native.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+        native.rt_end_draw(dc)
 
     def _pack_text_page(self, buffer: "_TextBuffer", front: list, plan: list, start: int,
                         first: bool = False) -> None:
@@ -3647,6 +3863,7 @@ class WindowsBackend(Backend):
         buffer's own context, whose batches end here, so its draws are queued
         before any draw of the frame that reads them."""
         buffer.front, buffer.start, buffer.placed = None, start, {}
+        buffer.forget(clear=False)      # cleared whole below
         width, height = buffer.size
         runs = sorted(((index, step) for index, step in enumerate(plan) if step and index >= start),
                       key=lambda item: item[1][1][1] - item[1][1][3])
@@ -3679,6 +3896,7 @@ class WindowsBackend(Backend):
         native.dc_draw_image(dc, shadow)
         shadow.release()
         native.rt_end_draw(dc)
+        self._compose_slots(buffer, list(buffer.placed.values()))
         native.dc_set_target(dc, buffer.bitmap)
         buffer.front = front
 
@@ -3707,13 +3925,15 @@ class WindowsBackend(Backend):
         macOS draws the shadow with the glyphs (an NSShadow attribute);
         Direct2D has no per-draw shadow. So the run's glyphs and rules are in
         the text buffer (_TextBuffer), drawn there before the frame
-        (_prepare_text_shadows). Here the frame draws the run's own
-        background; the buffer through a Gaussian blur and a ColorMatrix that
-        keeps only alpha times the shadow's peak, at the shadow's offset and
-        clipped to the run's rect; and the run itself, out of the buffer, on
-        top. The blur matches the NSShadow one, the text is drawn once, and
-        all of it lands under the clip, transform and group opacity in force
-        at the run, so the shadow keeps its place in the display list.
+        (_prepare_text_shadows), blurred through a Gaussian blur and a
+        ColorMatrix that keeps only alpha times the shadow's peak, and composed
+        with the shadow under them, at its offset and cut to the run's rect
+        (_compose_slots) - once a run, kept for the lists after it while the
+        run stays the same (_cache_text_runs). Here the frame draws the run's
+        own background and then the composite, one bitmap draw. The blur
+        matches the NSShadow one, the text is drawn once, and all of it lands
+        under the clip, transform and group opacity in force at the run, so
+        the shadow keeps its place in the display list.
 
         Every run gets its blur, however many come before it: at a run the
         page does not hold (past a full buffer, or in a secondary window), the
@@ -3741,27 +3961,20 @@ class WindowsBackend(Backend):
             slot = buffer.placed[index]
         bx, by, w, h = slot
         x0, y0 = rect[0], rect[1]
-        dx, dy, _peak, _sigma = self._drop_shadow
-        s = self._dpi_scale
-        here = native.D2D1_RECT_F(x0, y0, x0 + w, y0 + h)
-        slot_rect = native.D2D1_RECT_F(bx, by, bx + w, by + h)
-        native.rt_push_axis_aligned_clip(rt, here)
-        self._set_brush((0, 0, 0))
-        native.rt_set_antialias_mode(rt, native.D2D1_ANTIALIAS_MODE_ALIASED)
-        native.rt_fill_opacity_mask(rt, buffer.shadow, self._brush, native.D2D1_RECT_F(
-            x0 + dx * s, y0 + dy * s, x0 + w + dx * s, y0 + h + dy * s), slot_rect)
-        native.rt_set_antialias_mode(rt, native.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
-        native.rt_pop_axis_aligned_clip(rt)
-        native.rt_draw_bitmap(rt, buffer.bitmap, here, 1.0, slot_rect)
+        # The run's shadow and glyphs, composed in the buffer (_compose_slots).
+        native.rt_draw_bitmap(rt, buffer.final, native.D2D1_RECT_F(x0, y0, x0 + w, y0 + h), 1.0,
+                              native.D2D1_RECT_F(bx, by, bx + w, by + h))
 
     def _ensure_text_buffer(self) -> "_TextBuffer":
-        """The text buffer, at least the size of the window being drawn (a
-        run's rect never exceeds it), made or grown on demand, its effects set
-        for the current shadow and DPI."""
+        """The text buffer, at least the width of the window being drawn and
+        ``_text_buffer_rows`` times its height (a run's rect never exceeds the
+        window; the rest keeps runs of earlier lists, _cache_text_runs), made
+        or grown on demand, its effects set for the current shadow and DPI."""
         buffer = self._text_buffer
         if buffer is None:
             buffer = self._text_buffer = _TextBuffer()
         width, height = self._client_size_px()
+        height = min(round(self._text_buffer_rows * height), _SHADOW_BUFFER_MAX)
         if buffer.bitmap is None or width > buffer.size[0] or height > buffer.size[1]:
             width, height = max(width, buffer.size[0]), max(height, buffer.size[1])
             buffer.release()
@@ -3773,6 +3986,7 @@ class WindowsBackend(Backend):
             native.dc_set_target(buffer.dc, buffer.bitmap)
             buffer.size = (width, height)
             buffer.shadow = native.dc_create_target_bitmap(rt, width, height, alpha_only=True)
+            buffer.final = native.dc_create_target_bitmap(rt, width, height)
             # Effects of the buffer's context, which draws the shadows.
             buffer.blur = native.dc_create_effect(buffer.dc, native.CLSID_D2D1GaussianBlur)
             buffer.tint = native.dc_create_effect(buffer.dc, native.CLSID_D2D1ColorMatrix)

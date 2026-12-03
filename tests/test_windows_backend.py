@@ -1338,11 +1338,12 @@ def _settled(backend):
         assert backend._render_thread.wait_idle()
 
 
-def test_text_shadow_runs_break_at_other_commands_and_own_backgrounds():
+def test_text_shadow_runs_break_at_other_commands_own_backgrounds_and_rows():
     plain, filled = Style(fg=(1, 2, 3)), Style(fg=(1, 2, 3), bg=(9, 9, 9))
     front = [
         ("clip_push", 0, 0, 10, 5),
-        ("text", 0, 0, "a", plain), ("text", 0, 1, "b", plain),
+        ("text", 0, 0, "a", plain), ("text", 1, 0, "b", plain),   # one row: one run
+        ("text", 0, 1, "x", plain),                     # another row: a new run
         ("text", 0, 2, "c", filled),                    # its own bg: a new run
         ("fill", 0, 3, 10, 1, plain),
         ("clip_push", 2, 0, 20, 2),
@@ -1351,21 +1352,32 @@ def test_text_shadow_runs_break_at_other_commands_and_own_backgrounds():
         ("text", 0, 4, "e", plain),                     # no clip in force
     ]
     assert _text_shadow_runs(front) == [
-        (0, 2, (0, 0, 10, 5)), (2, 1, (0, 0, 10, 5)), (3, 1, (2, 0, 10, 2)), (4, 1, None)]
+        (0, 2, (0, 0, 10, 5)), (2, 1, (0, 0, 10, 5)), (3, 1, (0, 0, 10, 5)), (4, 1, (2, 0, 10, 2)),
+        (5, 1, None)]
 
 
 def _text_and_blits(monkeypatch):
-    """Count text draws (into the text buffer or the frame) and bitmap draws
-    (a run out of the buffer), and the frame's flushes."""
+    """Count text draws (into the text buffer or the frame) and the frame's
+    bitmap draws (a run out of the buffer; not the buffer's own, which
+    composes each run once), and the frame's flushes."""
     calls = {"text": [], "blit": 0, "flush": 0}
     real_layout, real_bitmap, real_flush = native.rt_draw_text_layout, native.rt_draw_bitmap, native.rt_flush
     monkeypatch.setattr(native, "rt_draw_text_layout",
                         lambda rt, x, y, layout, brush, *o: (calls["text"].append((x, y)),
                                                              real_layout(rt, x, y, layout, brush, *o))[1])
+    buffer_dcs = set()
+    real_context = native.d2d_device_create_context
 
-    def bitmap(*a, **k):
-        calls["blit"] += 1
-        return real_bitmap(*a, **k)
+    def context(*a, **k):
+        dc = real_context(*a, **k)
+        buffer_dcs.add(dc.addr)
+        return dc
+    monkeypatch.setattr(native, "d2d_device_create_context", context)
+
+    def bitmap(rt, *a, **k):
+        if rt.addr not in buffer_dcs:
+            calls["blit"] += 1
+        return real_bitmap(rt, *a, **k)
 
     def flush(rt):
         calls["flush"] += 1
@@ -1406,7 +1418,8 @@ def test_drop_shadow_draws_the_text_once_through_the_buffer(monkeypatch):
         assert len(calls["text"]) == 2              # each row once, into the buffer
         assert calls["blit"] == 2                   # a run per row (the box breaks it)
         assert calls["flush"] == 0                  # both fit: no wait for the frame
-        assert backend._text_buffer.size == backend._client_size_px()
+        w, h = backend._client_size_px()
+        assert backend._text_buffer.size == (w, 2 * h)   # room for runs of lists before
         _reset(calls)
         backend._render()
         assert calls["text"] == [] and calls["blit"] == 0   # the UI bitmap, drawn again
@@ -1438,10 +1451,13 @@ def test_a_full_text_buffer_costs_a_flush_not_the_blur(monkeypatch):
         # A run a row, each as wide as the window and padded taller than a row:
         # one per row of the buffer, so sixteen do not fit.
         rows = [f"{i:02d} " + "x" * 36 for i in range(16)]
+        monkeypatch.setattr(windows_backend, "_SHADOW_BUFFER_MAX", backend._client_size_px()[1])
         _shadowed_rows(backend, rows)
         _reset(calls)
         backend._render()
-        assert len(calls["text"]) == len(rows)
+        # Each at least once: a page packs the tallest runs first, and a page
+        # started at a run the first one left out may take some again.
+        assert len(calls["text"]) >= len(rows)
         assert calls["blit"] == len(rows)
         assert calls["flush"] >= 1
     finally:
@@ -1496,6 +1512,8 @@ def _paged_and_roomy(monkeypatch, draw):
         _settled(backend)
         calls = _text_and_blits(monkeypatch)
         try:
+            monkeypatch.setattr(windows_backend, "_SHADOW_BUFFER_MAX",
+                                16384 if roomy else backend._client_size_px()[1])   # the window's
             backend.set_post_effect(PostEffect(drop_shadow=0.6))
             if roomy:
                 with backend._exclusive():
@@ -2945,3 +2963,73 @@ def test_call_later_zero_runs_from_the_loop_not_a_timer(monkeypatch):
     assert timers[-1] == ("kill", windows_backend._SOON_TIMER_ID) and not be._soon_timer_armed
     be.call_later(0.05, lambda: None)            # a real delay still takes a timer
     assert timers[-1] == ("set", 1003, 50)
+
+
+def test_a_shadow_run_keeps_its_slot_wherever_it_is_drawn():
+    """The text shadow's runs stay in the buffer from list to list
+    (_cache_text_runs): a run's key leaves out where on screen it is, so a
+    scrolled row finds its slot again, but keeps what its pixels depend on -
+    text, style and where its glyphs fall within a pixel."""
+    be = WindowsBackend.__new__(WindowsBackend)
+    be._base_w, be._base_h = 9.0, 19.0
+    style = Style(fg=(200, 200, 200))
+    run = lambda y, text="name.txt", s=style: (((("text", 2.0, y, text, s),), (10, int(y * 19) - 6, 120, int(y * 19) + 25)))
+    assert be._run_key(run(3)) == be._run_key(run(7))
+    assert be._run_key(run(3)) != be._run_key(run(3, "other.txt"))
+    assert be._run_key(run(3)) != be._run_key(run(3, s=Style(fg=(1, 2, 3))))
+
+
+def test_shadow_runs_fill_shelves_and_a_full_buffer_takes_none():
+    from puikit.backends.windows_backend import _TextBuffer
+    be = WindowsBackend.__new__(WindowsBackend)
+    buffer = _TextBuffer()
+    buffer.size = (100, 50)
+    step = lambda w, h: ((), (0, 0, w, h))
+    got = be._allocate_runs(buffer, [(0, step(60, 20), "a"), (1, step(30, 20), "b"), (2, step(60, 20), "c"),
+                                     (3, step(60, 20), "a")])
+    slots = {key: slot for _i, _s, key, slot in got}
+    assert slots == {"a": (0, 0, 60, 20), "b": (60, 0, 30, 20), "c": (0, 20, 60, 20)}
+    assert [slot for i, _s, _k, slot in got if i == 3] == [(0, 0, 60, 20)]       # one key, one slot
+    assert be._allocate_runs(buffer, [(4, step(60, 20), "d")]) is None              # 40 + 20 > 50
+    assert buffer.next_y == 40                                                      # nothing taken
+
+
+def test_a_full_shadow_buffer_starts_over_and_keeps_the_runs_it_placed(monkeypatch):
+    """A list whose runs do not fit beside those kept starts the buffer over
+    with its own runs, and those are kept for the next list (they were once
+    put in the dict the buffer had just dropped)."""
+    from puikit.backends.windows_backend import _TextBuffer
+    be = WindowsBackend.__new__(WindowsBackend)
+    be._base_w, be._base_h = 10.0, 20.0
+    buffer = _TextBuffer()
+    buffer.size = (100, 60)
+    monkeypatch.setattr(be, "_draw_new_runs", lambda buffer, new: None)
+    style = Style(fg=(1, 1, 1))
+    plan = lambda texts: [((("text", 0.0, float(i), t, style),), (0, i * 20, 100, i * 20 + 20))
+                          for i, t in enumerate(texts)]
+    assert be._cache_text_runs(buffer, object(), plan(["a", "b"]))
+    assert len(buffer.cache) == 2
+    assert be._cache_text_runs(buffer, object(), plan(["c", "d"]))     # 4 rows of 20 > 60: over
+    assert set(k[4][0][2] for k in buffer.cache) == {"c", "d"}
+    assert be._cache_text_runs(buffer, object(), plan(["d", "c"]))     # both kept: no new run
+    assert buffer.next_y == 40
+
+
+def test_a_shadow_buffer_its_runs_crowd_grows_twice_as_tall(monkeypatch):
+    """When a list's runs alone take over half of the text buffer, it starts
+    over twice as tall, so runs keep being found from list to list; the
+    height is kept, in window heights, for the buffers made after it."""
+    backend = WindowsBackend(width=40, height=16, title="puikit-text-shadow-grow-test")
+    backend.open()
+    _settled(backend)
+    try:
+        backend.set_post_effect(PostEffect(drop_shadow=0.6))
+        backend._text_buffer_rows = 1.0                      # the window's height
+        rows = [f"{i:02d} " + "x" * 36 for i in range(16)]   # a run a row, a window's worth
+        _shadowed_rows(backend, rows)
+        backend._render()
+        w, h = backend._client_size_px()
+        assert backend._text_buffer.size[1] >= 2 * h
+        assert backend._text_buffer_rows >= 2.0
+    finally:
+        backend.close()
