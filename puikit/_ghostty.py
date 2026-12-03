@@ -165,6 +165,10 @@ KEYS = _key_table()
 
 
 # --- structs ----------------------------------------------------------------------
+
+#: Rows kept built by their cells (Terminal._build_row_fast): a few screens'.
+_ROW_MEMO_MAX = 2048
+
 class Rgb(C.Structure):
     _fields_ = [("r", C.c_uint8), ("g", C.c_uint8), ("b", C.c_uint8)]
 
@@ -630,6 +634,10 @@ class Terminal:
                                        C.addressof(self._buf))
         self._style = GStyle()
         self._rgb = Rgb()
+        # Rows built, by what their cells hold (_build_row_fast): a scroll
+        # moves every row, but each row's cells are the ones it had.
+        self._row_memo: dict = {}
+        self._row_memo_palette = b""
         self._wide = C.c_int()
         self.row_cache: list[list[Cell]] = [[] for _ in range(rows)]
         #: Rows captured above the viewport (see :meth:`set_overscan_above`),
@@ -876,6 +884,10 @@ class Terminal:
         cursor.size = C.sizeof(RenderCursor)
         lib.ghostty_render_state_get(self._rs, RS_DATA_CURSOR, C.byref(cursor))
         self._palette = colors.palette
+        palette = bytes(colors.palette)
+        if palette != self._row_memo_palette:     # a palette bg is read from the cells
+            self._row_memo_palette = palette
+            self._row_memo.clear()
         dirty = C.c_int()
         lib.ghostty_render_state_get(self._rs, RS_DATA_DIRTY, C.byref(dirty))
         rebuilt = 0
@@ -951,6 +963,7 @@ class Terminal:
         cells = self._cells
         have_cells = False
         styles: dict[int, tuple] = {}
+        first_col: dict[int, int] = {}
         rgb = self._rgb
         style = self._style
         palette = colors.palette
@@ -980,7 +993,22 @@ class Terminal:
                 if lib.ghostty_render_state_row_cells_get(cells, CELL_BG, C.byref(rgb)) == SUCCESS:
                     b = rgb.tuple()
                 look = styles[sid] = (f, b, style.flags, self._ul_color(style, palette))
+                first_col[sid] = col
             return look
+
+        # The same cells built before: the runs are those, if each style id in
+        # them still means what it meant (an id is only good within a page).
+        memo_key = (raw, sel_lo, sel_hi)
+        memo = self._row_memo
+        hit = memo.get(memo_key)
+        if hit is not None:
+            built, checks = hit
+            if all(look_of(sid, col) == look for sid, col, look in checks):
+                return built
+            del memo[memo_key]
+            styles.clear()
+            first_col.clear()
+        cacheable = True
 
         def narrow(col: int, text: str, fg, bg, flags, ul, sel, width: int = 0) -> None:
             """Add ``width`` cells (one per character unless given: a
@@ -1062,6 +1090,7 @@ class Terminal:
                     cp = (v >> c_sh) & c_m
                     text = chr(cp) if cp else " "
                 elif tag == CONTENT_GRAPHEME:
+                    cacheable = False       # its other codepoints are not in the cells
                     if not have_cells:
                         lib.ghostty_render_state_row_get(self._rows_it, ROW_DATA_CELLS, C.byref(cells))
                         have_cells = True
@@ -1097,6 +1126,10 @@ class Terminal:
                 runs[-1].text = stripped
                 break
             runs.pop()
+        if cacheable:
+            if len(memo) >= _ROW_MEMO_MAX:
+                memo.clear()
+            memo[memo_key] = (runs, [(sid, first_col[sid], look) for sid, look in styles.items()])
         return runs
 
     def _build_row(self) -> list[Cell]:

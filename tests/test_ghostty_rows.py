@@ -69,6 +69,27 @@ def test_the_fast_decode_matches_the_cell_by_cell_one(selection):
         assert t.has_selection()
 
 
+def test_rows_found_again_by_their_cells_match_a_fresh_decode():
+    """A scroll moves every row: each is found again by its cells
+    (_build_row_fast's memo) and gives what decoding it again gives - also
+    after the palette changes, which a palette background reads directly."""
+    rng = random.Random(901)
+    t = G.Terminal(COLS, ROWS, write_pty=lambda b: None)
+    if t._layout is None:
+        pytest.skip("this libghostty has no packed-cell layout")
+    t.write(_content(rng))
+    list(_rows(t))                                   # every row built once
+    for step in range(6):
+        t.write(b"\r\n" + _content(rng)[:200])      # scroll a little
+        if step == 3:
+            t.write(b"\x1b]4;1;rgb:12/34/56\x1b\\")   # palette entry 1 changes
+            t.update()                               # the memo sees the new palette
+        hits_before = len(t._row_memo)
+        for fast, ref in _rows(t):
+            assert fast == ref
+        assert t._row_memo or hits_before == 0
+
+
 # --- TerminalView replays a row's drawing ----------------------------------------
 
 from puikit import PROFILE_GUI_DESKTOP, Panel                       # noqa: E402
