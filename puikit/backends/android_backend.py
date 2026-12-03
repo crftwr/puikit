@@ -451,7 +451,9 @@ class AndroidBackend(WebBackend):
         if msg.get("type") == "notification_clicked":
             callback = getattr(self, "_notify_click", None)
             if callback is not None:
-                self.call_later(0, callback)  # on the UI thread
+                # This runs on the thread input arrives on; call_later is
+                # UI-thread-only.
+                self.call_on_main_thread(callback)
             return
         if msg.get("type") == "visibility":
             # The activity started or stopped (Back, Home, another app).

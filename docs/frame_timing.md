@@ -371,6 +371,18 @@ the next Choreographer frame (drawing at once needs a `SurfaceView`).
   to explain. Not adopted; what it found along the way stays: an equal list
   draws nothing, and the text buffer is cleared whole.
 
+- **Building no frame while the last one waits to be drawn** (Windows' render
+  thread, the web's frame slot, Android's draw thread): Panel put a frame off
+  while the one handed over was not taken yet, and built it once it was, so
+  no frame was built only to be replaced. Measured, no frame was built for
+  nothing on the web or Android (every frame sent was drawn), and on Windows
+  the terminal under the drop shadow got worse - update to shown p90 31.7 ->
+  37-38 ms, skipped 0.6 -> 1.3-1.9 %: an update arriving while the render
+  thread drew waited for the frame after the one already built, where the
+  newest frame used to replace that one. While building a frame costs less
+  than drawing one and cores are free, the newest frame winning shows new
+  content sooner. Withdrawn; it would pay only for a drawer that falls far
+  behind, where the UI thread still never waits and the newest still wins.
 - **Drawing once a refresh has passed with input waiting** (deferral bounded
   by 1/60 s or the last frame's cost): fewer frames put off, skipped updates
   unchanged (3.9-4.2 % -> 3.5-3.7 % on macOS). Replaced by the queue-first

@@ -570,3 +570,21 @@ def test_a_post_effect_goes_to_the_main_window():
     assert msg["on"] and msg["bloom"] == 0.5 and msg["scanline"] == 0.3
     assert msg["drop_shadow"] == 0.0
     assert not [m for m in bridge.children[window.window_id].messages if m["type"] == "posteffect"]
+
+
+def test_a_notification_click_reaches_the_ui_thread_from_the_input_thread():
+    """The click arrives on the thread input comes in on, where call_later
+    (UI-thread-only) raised; it is handed to the UI thread instead."""
+    bridge, backend = make()
+    backend.open()
+    try:
+        clicked = []
+        backend._notify_click = lambda: clicked.append(threading.get_ident())
+        worker = threading.Thread(target=backend.deliver,
+                                  args=(json.dumps({"type": "notification_clicked"}),))
+        worker.start()
+        worker.join()
+        run_briefly(backend)
+        assert clicked == [threading.get_ident()]
+    finally:
+        backend.close()
