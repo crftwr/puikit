@@ -340,6 +340,58 @@ drawn) but adds ~2 ms to each frame. What is left: serializing (~10 ms, about
 10 us per op, colours and the font string formatted per op) and the wait for
 the next Choreographer frame (drawing at once needs a `SurfaceView`).
 
+**The app's side, December 2026** (XeFM Pocket, `pocket-surface-frames`).
+Measured to the frame *shown* now: SurfaceFlinger's present time for each
+buffer (`dumpsys SurfaceFlinger --latency`, read every second - the emulator
+keeps 128), matched to the frame drawn. The earlier numbers above end at
+`onDraw`, ~20 ms before the screen.
+
+| key / update to shown p50 (p90) | XeFM | XeFM, Shinagawa | XeFM, Sci-Fi (post effect) | terminal |
+|---|---|---|---|---|
+| `View`, drawn in `onDraw` | 35 (42) ms | 40 (47) | 52 (59) | 40.5 (53) |
+| `SurfaceView` drawn by a thread of the app's own as a frame arrives | 22-24 (30) | 30.5 (38) | 37.5 (44) | 36 (49) |
+| + frames as kept pieces (web below) | 22 (30) | | | 41.7 (54) |
+| + one buffer a display refresh | 22.7 (30) | 24-29 (32-36) | | 31.3 (40) |
+| + a piece's drawing kept (`Picture`) | 22.5 (29) | | | 30.4 (40) |
+
+- A `View` draws only at the next Choreographer frame, ~9 ms after the
+  frame arrived; drawn into a surface at once, as every other backend
+  starts drawing, the frame is shown 13 ms sooner.
+- The JSON is parsed on the draw thread, not inside the call Python waits
+  on, and only the newest frame's; Python hands it over and goes on.
+- Frames as pieces drew a terminal's frame 7 ms sooner yet showed it later:
+  ~53 frames a second, a buffer posted while one was still queued for the
+  refresh waited a refresh of its own (13.6 ms from GPU done to shown).
+  The draw thread now posts one buffer a refresh: the first frame after a
+  refresh at once, one more at the next refresh (Choreographer), the newest.
+- Python's present() for a terminal frame: 17 -> 4 ms; the frame 104 -> 14
+  KB. What is left is mostly the emulator's GPU (~12 ms from posted to done)
+  and the widgets' own drawing (~6 ms).
+
+### Web (headless Chromium 1600x1000 at 2x, in a container; 600 keys, every 30 ms)
+
+Key pressed in the page to the frame drawn by the page (its `onmessage`);
+the page draws a frame as it arrives.
+
+| key to drawn p50 (p90) | XeFM | terminal | terminal frame |
+|---|---|---|---|
+| before | 7.2 (7.6) ms | 15.8 (29-31) | 75 KB |
+| frames from a sender thread, the newest replacing one not sent | 7.3 (7.8) | 16 (25) | |
+| each command's JSON kept | 5.1 (5.6) | 13.5-14 (23-25) | |
+| frames as kept pieces (+ `TCP_NODELAY`) | 5.0 (5.5) | 10 (11.8) | 10 KB |
+
+The text shadow costs the page 0.5 ms a frame (canvas shadows); no atlas
+needed. Shinagawa's shader in the container's software WebGL takes 140 ms a
+frame, which is what made the sender thread matter: before it, the UI thread
+blocked on the socket for up to 4.4 s.
+
+### Terminal backends (XeFM on the VT backend in a pty, in a container)
+
+| | key to frame p50 (p90), keys every 30 ms | after the last of 400 keys every 10 ms |
+|---|---|---|
+| a frame per key | 11.5 (12.7) ms | output went on 607 ms |
+| frames put off behind input (`input_pending`, `call_later(0)`) | 11.4 (12.6-13.4) | 19-22 ms |
+
 ### Things that did not help
 
 - **Moving a scroll's pixels instead of drawing them.** Lines the old list
