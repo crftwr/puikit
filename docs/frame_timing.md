@@ -214,24 +214,43 @@ blurred: 20 ms of a 28 ms frame). These fixes followed:
   its slot again, and only new runs are drawn and blurred (4-5 a frame in a
   scrolling terminal, of ~330). Each slot holds its run's shadow and glyphs
   composed (source-over is associative), so the frame draws a run with one
-  bitmap draw. A run is one row's text, cut to its clip and to the window. A
-  full atlas empties one shelf (a band of slots) at a time, the one the list
-  draws least out of and longest unused, clears its band and puts the new
-  runs there: scrolling on through a long text it is a ring of shelves (one
-  shelf emptied a frame, 0.3 ms). It starts over only when that cannot make
-  room, and grows twice as tall when the list's runs alone fill over half of
-  it (up to Direct2D's 16384 px and 256 MB). Starting over every time it
-  filled (every 2.4 s of a scroll) cost a frame 33-46 ms, up to 300.
+  bitmap draw. A run is one row's text, cut to its clip and to the window.
+
+  The runs a list brings are drawn as **one band**: their glyphs into a
+  scratch bitmap the window's size, its blur drawn into the band at the
+  shadow's offset, the glyphs over it - one blur and two draws, however many
+  runs. A run is padded by the shadow's reach (three sigmas, moved by the
+  offset: more below than above), so no shadow crosses into another slot.
+  Only that composite is kept (4 bytes a pixel; the glyphs, the blurred
+  alpha and the composite were three bitmaps, 9). The bands are a **ring**:
+  the next goes below the last, and room for it is made by dropping the
+  oldest; a run of a dropped band the list still draws goes into the new
+  band, drawn again. So the free room is one stretch and never fragments; a
+  run shown all along is drawn again once a lap. The buffer grows only when
+  a band does not fit, or when runs moved from dropped bands crowd it, and
+  then once, to twice what is needed.
+
+  Measured to the GPU's end in the VM (2568 px wide, the window's drop
+  shadow): a blur pass costs ~1.2 ms however small, plus ~0.5 ms a million
+  pixels; the same 2048 rows in 32 parts 19-24 ms, in one 3.2 ms; 32
+  run-sized slots one by one 6-8 ms, one band over them 2.3-2.7 ms. Glyphs
+  and compositing cost ~0.1 ms a run each, and making the bitmaps 150-190 ms
+  for 81 MB, 400-570 for 268 MB - so the count of passes and of bitmaps made
+  is what to cut, not the area. The shelf atlas before the ring opened
+  XeFM's text viewer the first time in a 641 ms frame (the buffer grew
+  twice, ~550 ms) and changed directory in up to 73 ms; with the ring, 40
+  and 7 ms.
 
 | terminal with the drop shadow | key to shown p50 / p90 | skipped | UI bitmap p50 |
 |---|---|---|---|
 | shadows drawn again per list | 63-75 / 81-98 ms | 20-29 % | 33.5-41 ms |
-| shadows kept (**adopted**) | 29-34 / 36-52 ms | 1-7 % | 17-19.5 ms |
+| shadows kept, shelf atlas | 29-34 / 36-52 ms | 1-7 % | 17-19.5 ms |
+| shadows kept, ring of bands (**adopted**) | 26.5 / 31.7 ms | 0.6 % | 7 ms |
 | no shadow, for reference | 20 / 23 ms | 0.4 % | 9 ms |
 
   XeFM with Shinagawa: key to shown p50 13 -> 10 ms, its frame 6.8 -> 3.4 ms
   (the default theme's is 2.8). Pixel-identical to a frame drawn with the
-  atlas emptied. What is left of the terminal's frame is mostly Python: the
+  atlas emptied (the ring too). What is left of the terminal's frame is mostly Python: the
   runs worked out (4 ms) and keyed (4.5 ms) for every new list.
 
 - **A frame put off behind input no longer waits for a timer**: Panel puts
