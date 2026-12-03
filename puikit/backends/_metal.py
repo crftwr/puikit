@@ -26,6 +26,7 @@ from typing import Any
 
 from . import _bg_graph
 from ._bg_textures import TextureLoad
+from ._frame_gate import FrameGate
 
 try:
     import Metal
@@ -325,7 +326,7 @@ class MetalBackground:
         # The bake: every (step, slice) of the once passes, and how far it got.
         self._bake_work: list = []
         self._bake_next = 0
-        self._last_render = 0.0             # see _too_soon
+        self._gate = FrameGate()            # see _too_soon
 
     @property
     def available(self) -> bool:
@@ -668,14 +669,10 @@ class MetalBackground:
 
     def _too_soon(self, fade: float) -> bool:
         """True when ``Shader.frame_rate`` says this frame can be skipped: the
-        last one is recent enough, and the scene is not fading. Records the time
-        of every frame it lets through."""
+        last one is recent enough, and the scene is not fading (_frame_gate:
+        the tick nearest the interval draws)."""
         rate = float(getattr(self._shader, "frame_rate", 0.0) or 0.0)
-        now = time.monotonic()
-        if rate > 0.0 and fade >= 1.0 and now - self._last_render < 1.0 / rate:
-            return True
-        self._last_render = now
-        return False
+        return not self._gate.due(time.monotonic(), rate if fade >= 1.0 else 0.0)
 
     def render_to_texture(self, width: int, height: int, elapsed: float,
                           fade: float = 1.0, seed: float = 0.0,

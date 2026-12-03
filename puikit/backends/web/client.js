@@ -1160,7 +1160,10 @@
       }
       if (seedMix < 1) seedMix = Math.min(1, seedMix + dt / SEED_BLEND_S);
       const parked = rate <= 0 && fade === fadeTarget;
-      if (parked || fade < 1 || lastDrawn === 0 || now - lastDrawn >= 1000 / current.frameRate) {
+      // Due once the interval less half a tick has passed: the tick nearest
+      // it draws, whichever side it falls (puikit/backends/_frame_gate.py).
+      const interval = 1000 / current.frameRate;
+      if (parked || fade < 1 || lastDrawn === 0 || now - lastDrawn >= interval - 0.5 * Math.min(dt * 1000, interval)) {
         lastDrawn = now;
         draw();
       }

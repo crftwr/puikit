@@ -50,6 +50,7 @@ from typing import Any, Callable
 from . import _bg_graph
 from . import _win32_native as native
 from ._bg_textures import TextureLoad
+from ._frame_gate import FrameGate
 from ._win32_native import ComPtr, hresult_ok
 from ..background import shader_cache_dir
 
@@ -467,7 +468,7 @@ class D3DShaderBackground:
         self._bake_next = 0
         # What the last complete frame was rendered from (see render_to_texture).
         self._last_frame: tuple | None = None
-        self._last_render = 0.0
+        self._gate = FrameGate()            # Shader.frame_rate
         # A compile running in the background (set_shader(wait=False)): which
         # set_shader it belongs to, and what it produced once done.
         self._generation = 0
@@ -840,12 +841,10 @@ class D3DShaderBackground:
             return self._tex
         # Shader.frame_rate: within the interval, the last frame stands.
         rate = float(getattr(self._shader, "frame_rate", 0.0) or 0.0)
-        now = time.monotonic()
-        if (rate > 0.0 and fade >= 1.0 and self._last_frame is not None
-                and self._last_frame[1:3] == (width, height)
-                and now - self._last_render < 1.0 / rate):
+        if self._last_frame is None or self._last_frame[1:3] != (width, height) or fade < 1.0:
+            rate = 0.0
+        if not self._gate.due(time.monotonic(), rate):
             return self._tex
-        self._last_render = now
         self._last_frame = None
         ctx = self._ctx
         clear = _rgba(getattr(self._shader, "backdrop", None), 0.08)
