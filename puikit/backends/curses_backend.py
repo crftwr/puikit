@@ -22,6 +22,7 @@ from ..text import glyph_runs as _glyph_runs
 from ..text import is_emoji_glyph as _is_emoji_glyph
 from ..text import truncate_to_width as _truncate_to_width
 from . import _terminal_graphics
+from ._loop_timers import LoopTimers
 from ..theme import DEFAULT_THEME, THEME_TUI
 # The xterm escape-sequence decoding shared with the VT backend's POSIX
 # console. Re-imported by name here because tests (and possibly hosts) have
@@ -486,6 +487,9 @@ class CursesBackend(Backend):
         # invoked on each idle wake to advance its own re-render. A callback
         # returning False unregisters itself, exactly as on the GUI backends.
         self._tick_callbacks: list[Any] = []
+        # call_later and the ticks by the clock (_loop_timers), at the loop's
+        # 50 ms cadence.
+        self._timers = LoopTimers(0.05)
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -1889,13 +1893,20 @@ class CursesBackend(Backend):
         if self._quit_requested:
             return False
         handler = self._watch_handler(handler)
+        ticking = bool(self._tick_callbacks)
         # Deliver an event deferred by coalescing before reading more, so it is
         # never dropped and keeps its arrival order (see _coalesce_input).
         if self._pending_event is not None:
             event = self._pending_event
             self._pending_event = None
             handler(event)
+            self._timers.run_due(self._run_ticks, ticking)
             return not self._quit_requested
+        if self._timers.has_soon and not self._input_waiting():
+            # call_later(0): once what the terminal has sent is handled.
+            self._timers.run_soon()
+            ticking = bool(self._tick_callbacks)
+        timeout_ms = self._timers.timeout_ms(timeout_ms, ticking)
         self._stdscr.timeout(timeout_ms)
         # get_wch() (not getch()) assembles multibyte UTF-8 input into one
         # character, so committed IME / CJK text arrives whole instead of as
@@ -1909,7 +1920,7 @@ class CursesBackend(Backend):
             # detection, advance any self-driven animation (which re-renders
             # itself), then loop.
             self._note_idle_wake(timeout_ms, time.monotonic() - start)
-            self._run_ticks()
+            self._timers.run_due(self._run_ticks, ticking)
             return not self._quit_requested
         self._empty_wake_streak = 0
         event = self._char_to_event(ch)
@@ -1922,7 +1933,45 @@ class CursesBackend(Backend):
                     or event.type in self._COALESCE_MOTION_TYPES):
                 event = self._coalesce_input(event)
             handler(event)
+        self._timers.run_due(self._run_ticks, ticking)
         return not self._quit_requested
+
+    def _input_waiting(self) -> bool:
+        """Whether the terminal has sent something not read yet: looked at
+        without waiting, and pushed back to be read in turn. A mouse report
+        is not counted - it may be a mere move, which must not starve the
+        frame, and telling would take it off the queue."""
+        if self._pushback is not None:
+            return True
+        self._stdscr.timeout(0)
+        try:
+            ch = self._stdscr.get_wch()
+        except curses.error:
+            return False
+        self._pushback = ch                 # read next by _get_wch
+        return ch != curses.KEY_MOUSE
+
+    def input_pending(self) -> bool:
+        """A key or a click waits: deferred by coalescing, or sent by the
+        terminal and not read yet. Panel.render puts off a frame the next
+        event would replace."""
+        if self._stdscr is None:
+            return False
+        if self._pending_event is not None and self._pending_event.type not in self._COALESCE_MOTION_TYPES:
+            return True
+        return self._input_waiting()
+
+    def call_later(self, delay_seconds: float, callback: Any) -> Any:
+        """A timer of the event loop's own (_loop_timers): ``0`` runs once the
+        input waiting is handled, a delay at its deadline - not at the next
+        idle wake, as the base class's tick fallback would. UI-thread-only."""
+        self._assert_ui_thread("call_later")
+        cancel = self._timers.call_later(delay_seconds, self._watch_callback(callback))
+
+        def guarded() -> None:
+            self._assert_ui_thread("cancel (from call_later)")
+            cancel()
+        return guarded
 
     def _get_wch(self) -> "int | str":
         """``get_wch()``, after any ESC that _collect_escape handed back."""

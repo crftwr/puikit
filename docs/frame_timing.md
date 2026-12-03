@@ -57,6 +57,45 @@ not judged without the background case.
 | Windows | `present()` invalidates the window; `WM_PAINT` (sent when the message queue holds nothing else) draws, or hands the list to the render thread (free-threaded builds) | The UI bitmap is kept (`_ui_unchanged`, against `_ui_pixels_front`, the list it holds) | The render thread draws only the newest list; `Present` with sync interval 0 never blocks |
 | Web | The frame is queued at once and sent by a thread of the server's; the page draws each frame as it arrives and says so | Not sent (`_frame_unchanged`) | A newer frame replaces one not sent; at most two are on their way undrawn |
 | Android | The frame is sent at once; `PocketView` draws on the next Choreographer frame | Sent marked unchanged only to carry a key's time | A newer frame replaces an undrawn one; it is drawn whole |
+| Terminal (VT, curses) | `present()` writes the changed cells at once | Nothing to write | None: a frame is written whole before the loop goes on |
+
+The same contract on every backend, each in its own means:
+
+| | macOS | Windows | Web / Android | Terminal |
+|---|---|---|---|---|
+| `input_pending` (a key, button or wheel waits; pointer moves never count) | peeks the app's queue | `PeekMessage` | the rest of the batch being handled, and the queue | VT: reads what the terminal sent, kept in order; curses: one character, pushed back (a mouse report does not count: telling a move takes it off the queue) |
+| `call_later(0)` (after the input waiting) | a zero-delay `NSTimer` | the loop's own list, run when no input waits | queued behind the events | the loop's own list, run before it waits again |
+| `call_later(d)` | `NSTimer` | `WM_TIMER` | a timer thread queues it | the loop's wait cut short (`_loop_timers`) |
+| Animation ticks | 60 Hz timer | 60 Hz, paced by the loop | 30 Hz ticker thread | every 50 ms by the clock |
+
+**Where they differ, and why** - a difference without a reason is a bug:
+
+- **Which thread rasterizes.** macOS draws on the UI thread, in `present()`:
+  a render thread of its own was measured (section 3) and was slower - 18-22
+  ms update to raster against 15-16, and 46-69 against 23-24.5 under
+  Shinagawa. Windows
+  draws on a render thread of its own only in free-threaded builds: with the
+  GIL, two Python threads take turns, and the hand-over costs more than it
+  frees. The web page draws in the browser, another process by nature.
+  Android builds the list on a Python thread of its own (the main thread
+  must never wait for the GIL) and draws in `onDraw` on the main thread.
+- **When drawing starts.** At once everywhere but Android, whose view can draw
+  only at the next Choreographer frame (~9 ms after the frame arrives, p90
+  15). No reason beyond the `View` it draws into: a `SurfaceView` drawn as
+  the frame arrives is the next step (xefm#1034, D).
+- **Frames dropped.** The terminal writes each frame before going on, so none
+  waits to be dropped; the others hand a frame to a thread or a process that
+  may be busy, and keep only the newest.
+- **Tick rates.** 60 Hz where the OS draws locally; 30 Hz on the web (and on
+  Android, its subclass), whose frames may cross a network link to a remote
+  browser; 50 ms in a terminal, the cadence the curses backend always had
+  (each tick is terminal output).
+- **Until December 2026** the web, Android and terminal backends had no
+  `call_later` of their own: the base class's ran at the next animation tick,
+  so a frame Panel put off behind input waited up to 33 ms (web, Android) or
+  until the keys stopped (terminal, whose ticks ran only on an idle wake, so
+  a held key also stopped every animation); and the terminal had no
+  `input_pending`, so it drew a frame per key. Fixed; the same holds now.
 
 The measurements below were taken while the backends still redrew only the
 rows that changed ("row diff"); they are kept as they were measured.

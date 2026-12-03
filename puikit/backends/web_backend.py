@@ -1401,6 +1401,35 @@ class WebBackend(Backend):
         if tick and not self._quit:
             self._run_ticks()
 
+    def call_later(self, delay_seconds: float, callback: Callable[[], None]) -> Callable[[], None]:
+        """A call queued with the events, as call_on_main_thread queues one:
+        ``0`` now, behind the input already queued (Panel's frame put off
+        behind input runs right after it), a delay from a timer thread at its
+        deadline - not at the next 30 Hz animation tick, as the base class's
+        fallback would. UI-thread-only."""
+        self._assert_ui_thread("call_later")
+        state = {"cancelled": False, "timer": None}
+
+        def run() -> None:
+            if not state["cancelled"]:
+                state["cancelled"] = True
+                callback()
+        item = _MainThreadCall(run)
+        if delay_seconds <= 0:
+            self._queue.put(item)
+        else:
+            timer = threading.Timer(delay_seconds, self._queue.put, (item,))
+            timer.daemon = True
+            state["timer"] = timer
+            timer.start()
+
+        def cancel() -> None:
+            self._assert_ui_thread("cancel (from call_later)")
+            state["cancelled"] = True
+            if state["timer"] is not None:
+                state["timer"].cancel()
+        return cancel
+
     def call_on_main_thread(self, callback: Callable[[], None]) -> None:
         """Run ``callback`` on the event-loop thread, in order with the events
         queued before it; wakes a loop blocked on the queue. Thread-safe."""

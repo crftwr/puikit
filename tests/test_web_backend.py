@@ -598,6 +598,36 @@ def test_a_page_that_has_not_drawn_its_frame_is_sent_only_the_newest_after_it():
         server.close()
 
 
+def test_a_zero_delay_call_runs_behind_the_input_queued_before_it():
+    """call_later(0) - Panel's frame put off behind input - is queued with the
+    events, not left for the next 30 Hz animation tick (xefm#1034)."""
+    from puikit import Event
+    b = WebBackend()
+    log = []
+
+    def handler(e):
+        log.append(e.key)
+        if e.key == "a":
+            b.call_later(0, lambda: log.append("later"))
+            assert b.input_pending()                # b, later in this batch
+    b._queue.put(Event(EventType.KEY, key="b"))
+    b._drain(Event(EventType.KEY, key="a"), handler)
+    b._drain(b._queue.get_nowait(), handler)
+    assert log == ["a", "b", "later"]
+
+
+def test_a_delayed_call_arrives_from_a_timer_and_can_be_cancelled():
+    b = WebBackend()
+    log = []
+    b.call_later(0.02, lambda: log.append("late"))
+    cancel = b.call_later(0.02, lambda: log.append("never"))
+    cancel()
+    time.sleep(0.1)
+    while not b._queue.empty():
+        b._drain(b._queue.get_nowait(), lambda e: None)
+    assert log == ["late"]
+
+
 def test_gtext_breaks_out_glyphs_that_do_not_advance_one_column():
     # A gtext cell is one fillText, so the browser lays it out at the font's own
     # advances: every glyph batched into a cell must advance exactly one base
