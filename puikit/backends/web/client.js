@@ -105,6 +105,9 @@
       case "frame":
         lastFrame = msg;
         render(msg);
+        // The server sends the next frame once this one is drawn, the newest
+        // it has by then (_web_server.send_frame).
+        send({ type: "drawn" });
         break;
       case "asset": {
         // Only a URL comes down the socket; the image is fetched on its own

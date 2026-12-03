@@ -566,6 +566,38 @@ def test_transport_handshake_and_roundtrip():
         server.close()
 
 
+def test_a_page_that_has_not_drawn_its_frame_is_sent_only_the_newest_after_it():
+    """The UI thread never waits on the socket: frames go from a sender
+    thread, at most two on their way. Frames made while the page has not said
+    it drew the last one replace each other; other messages all go, in
+    order, without waiting for the page."""
+    connected = []
+    server = WebServer("/nonexistent", "/nonexistent", lambda m: None, lambda: connected.append(True))
+    port = server.start()
+    try:
+        s = _ws_connect(port)
+        for _ in range(50):
+            if connected:
+                break
+            time.sleep(0.02)
+        for n in (1, 2):                                          # two on their way
+            assert server.send_frame('{"type":"frame","n":%d}' % n)
+            assert json.loads(_ws_recv_text(s))["n"] == n
+        for n in (3, 4, 5):
+            server.send_frame('{"type":"frame","n":%d}' % n)
+        server.send('{"type":"cursor","shape":"text"}')
+        assert json.loads(_ws_recv_text(s))["type"] == "cursor"   # not held for the page
+        s.settimeout(0.3)
+        with pytest.raises(socket.timeout):
+            _ws_recv_text(s)                                      # 3-5 wait for "drawn"
+        s.settimeout(5)
+        _ws_send_text(s, '{"type":"drawn"}')
+        assert json.loads(_ws_recv_text(s))["n"] == 5             # only the newest
+        s.close()
+    finally:
+        server.close()
+
+
 def test_gtext_breaks_out_glyphs_that_do_not_advance_one_column():
     # A gtext cell is one fillText, so the browser lays it out at the font's own
     # advances: every glyph batched into a cell must advance exactly one base

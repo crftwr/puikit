@@ -55,7 +55,7 @@ not judged without the background case.
 |---|---|---|---|
 | macOS | `present()` marks the view (`setNeedsDisplay`) and rasterizes at once (`displayIfNeeded`) | Not marked (`_frame_unchanged`) | AppKit draws once for every mark since it last drew |
 | Windows | `present()` invalidates the window; `WM_PAINT` (sent when the message queue holds nothing else) draws, or hands the list to the render thread (free-threaded builds) | The UI bitmap is kept (`_ui_unchanged`, against `_ui_pixels_front`, the list it holds) | The render thread draws only the newest list; `Present` with sync interval 0 never blocks |
-| Web | The frame is sent at once; the page draws each frame as it arrives | Not sent (`_frame_unchanged`) | Every frame reaches the page, in order |
+| Web | The frame is queued at once and sent by a thread of the server's; the page draws each frame as it arrives and says so | Not sent (`_frame_unchanged`) | A newer frame replaces one not sent; at most two are on their way undrawn |
 | Android | The frame is sent at once; `PocketView` draws on the next Choreographer frame | Sent marked unchanged only to carry a key's time | A newer frame replaces an undrawn one; it is drawn whole |
 
 The measurements below were taken while the backends still redrew only the

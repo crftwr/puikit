@@ -920,7 +920,10 @@ class WebBackend(Backend):
             return      # the page shows this frame already
         ops = self._serialize(frame)
         msg: dict[str, Any] = {"type": "frame", "w": w, "h": h, "ops": ops}
-        server.send(json.dumps(msg, separators=(",", ":")))
+        # A frame replaces one not sent yet (WebServer.send_frame); a transport
+        # without that slot (Android's) sends every frame.
+        send = getattr(server, "send_frame", server.send)
+        send(json.dumps(msg, separators=(",", ":")))
 
     def _frame_unchanged(self, frame: list, size: tuple) -> bool:
         """Whether the page shows this frame already: the same display list
