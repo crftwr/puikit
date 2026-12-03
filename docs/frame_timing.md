@@ -86,10 +86,15 @@ The same contract on every backend, each in its own means:
 - **Frames dropped.** The terminal writes each frame before going on, so none
   waits to be dropped; the others hand a frame to a thread or a process that
   may be busy, and keep only the newest.
-- **Tick rates.** 60 Hz where the OS draws locally; 30 Hz on the web (and on
-  Android, its subclass), whose frames may cross a network link to a remote
-  browser; 50 ms in a terminal, the cadence the curses backend always had
-  (each tick is terminal output).
+- **Tick rates.** 60 Hz where the OS draws locally; 30 Hz on the web, chosen
+  so a perpetual animation would not saturate the socket and starve input
+  (frames may cross a network link to a remote browser; since the sender
+  thread, a frame not sent is replaced instead); 50 ms in a terminal, the
+  cadence the curses backend always had (each tick is terminal output).
+  Android has the web's 30 Hz by inheritance, not by choice: a frame there
+  costs its JSON both ways (a terminal's: ~10 ms to write, ~8 to parse), so
+  60 would double that during an animation. To be weighed again once those
+  costs are down, against a tick paced by the display (Choreographer).
 - **Until December 2026** the web, Android and terminal backends had no
   `call_later` of their own: the base class's ran at the next animation tick,
   so a frame Panel put off behind input waited up to 33 ms (web, Android) or
@@ -376,6 +381,14 @@ the next Choreographer frame (drawing at once needs a `SurfaceView`).
   Windows it held event handling for up to 20 ms. Removed.
 
 ## 4. What is left
+
+To be judged again at the end of this work (xefm#1034), when the backends
+are as they will be - reasons above that rest on measurements taken before:
+
+- Whether Windows' render thread still pays, against drawing on the UI
+  thread.
+- Android's tick rate (30 Hz by inheritance; above).
+- The web's 30 Hz, now that a frame not sent is replaced.
 
 - The Windows text shadow's heaviest frames are the ones that bring many new
   runs at once (XeFM's viewer opened the first time: 40 ms) and the one that
