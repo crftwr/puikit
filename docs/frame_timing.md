@@ -392,6 +392,46 @@ blocked on the socket for up to 4.4 s.
 | a frame per key | 11.5 (12.7) ms | output went on 607 ms |
 | frames put off behind input (`input_pending`, `call_later(0)`) | 11.4 (12.6-13.4) | 19-22 ms |
 
+### XeFM's picture themes on every backend (December 2026)
+
+XeFM scrolling its 3000-file list, keys every 30 ms (33 a second) and every
+10 ms (100 a second, more than a 60 Hz display shows), two runs each: no
+background, Shinagawa (the `wave` shader, no `frame_rate`) and Pelagic
+(`frame_rate` 30, its scene clock held at one moment so every frame costs
+the same), both with their 0.5 text shadow. "Shown" is what each backend can
+observe: Android SurfaceFlinger's present, the web page's end of drawing the
+frame (headless Chromium on the host's GPU, XeFM in a container), macOS the
+end of the raster in `present()`, Windows the render thread's Present.
+
+| | keys/s | none | Shinagawa | Pelagic |
+|---|---|---|---|---|
+| Android (emulator), key to shown p50 | 33 | 22-23 ms | 26-28 ms | 24.5-26 ms |
+| | 100 | 29 ms, UI 60/s | 29-32 ms, UI 53-59/s | 29-32 ms, UI 57-58/s |
+| Web, key to drawn p50 | 33 | 11-12 ms | 11.5-12 ms | 10-10.5 ms |
+| | 100 | 10-11 ms | 12 ms | 11-12 ms |
+| macOS (Tart VM), key to raster p50 | 33 | 10-11 ms | 12-17 ms | 11.5 ms |
+| | 100 | 17-18 ms, UI 60/s | 19-21 ms, UI 60/s | 18-19 ms, UI 60/s |
+| Windows (VMware), key to Present p50 | 33 | 7 ms | 8.5 ms | 14-19 ms |
+| | 100 | 7 ms, UI 97/s | 8.5-17 ms | 18-31 ms, UI 45-70/s |
+
+At 100 keys a second every backend but Windows shows a frame each refresh
+(60); Windows presents without waiting for one (sync interval 0), so it
+draws up to every key, and the web page draws each frame it receives (91-97 a
+second) though it shows 60. Windows under Pelagic is the VM's GPU: the key
+injector in the same guest ran hundreds of ms late, so its numbers say
+nothing of a real machine; the first Shinagawa run there stalled the same way.
+
+**The background's own frame rate** was short of what the scene asks on every
+backend that gates it: Android and the web drew Shinagawa (60 there by
+default) at 39-40 frames a second and Pelagic at 22-23, macOS Pelagic at
+21-24. Each drew a frame only once `1/frame_rate` had passed since the last,
+checked at display ticks that are never exactly a refresh apart, so a tick a
+little early skipped and the frame waited a whole tick more. A frame is now
+due once the interval less half a tick has passed (`_frame_gate.FrameGate`;
+the web client and Android's `BackgroundView` the same rule): Android and the
+web 60 and 30, macOS Pelagic 28-32, the UI's numbers unchanged. Windows' VM
+could not show it (its GPU is the limit under Pelagic).
+
 ### Things that did not help
 
 - **Moving a scroll's pixels instead of drawing them.** Lines the old list
