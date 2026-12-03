@@ -361,6 +361,34 @@ def test_serialize_fill_and_text_to_pixels():
     assert all(round(v, 2) == v for v in text[6:8])  # pixels to 1/100
 
 
+def test_frame_json_keeps_each_commands_ops_and_matches_dumping_them():
+    """present() writes a frame from each command's JSON kept between frames
+    (_serialize_json, xefm#1034): the text is what dumping the ops writes,
+    the same again from the memo, and new once the base unit changes."""
+    from puikit import Font
+    b = _backend()
+
+    def draw():
+        b.clear()
+        b.fill_rect(0, 0, 10, 2, Style(bg=(10, 20, 30)))
+        b.draw_text(1, 1, "Hi あ", Style(fg=(255, 0, 0)))
+        b.draw_text(1, 2, "sans", Style(fg=(1, 2, 3), font=Font(monospace=False)))
+        b.draw_box(0, 0, 5, 3, hints={"fill": True}, style=Style(bg=(4, 5, 6)))   # a dict: not kept
+        b.draw_scrollbar(9, 0, 3, 0.2, 0.5, Style())
+        return b._back
+    frame = draw()
+    want = json.dumps(b._serialize(frame), separators=(",", ":"))
+    assert b._serialize_json(frame) == want
+    assert b._serialize_json(draw()) == want                 # from the memo
+    assert len(b._ser_memo) == 4                             # all but the box
+    msg = json.loads(b._frame_json({"type": "frame", "w": 1.0, "h": 2.0}, want))
+    assert msg["type"] == "frame" and msg["ops"] == json.loads(want)
+    b._base_w *= 2                                           # what the ops depend on
+    frame = draw()
+    assert b._serialize_json(frame) == json.dumps(b._serialize(frame), separators=(",", ":"))
+    assert b._serialize_json(frame) != want
+
+
 def test_serialize_reverse_swaps_and_dim_alpha():
     ops = _ops_after(
         lambda b: b.draw_text(0, 0, "x", Style(fg=(255, 255, 255), bg=(0, 0, 0),

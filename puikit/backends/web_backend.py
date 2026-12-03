@@ -704,6 +704,53 @@ class WebBackend(Backend):
     _px_cache_w: tuple = (None, {})
     _px_cache_h: tuple = (None, {})
 
+    #: Commands whose JSON is kept (_serialize_json); past it the memo restarts.
+    _SER_MEMO_MAX = 20000
+    _ser_memo: dict = {}
+    _ser_epoch: tuple = ()
+
+    def _serialize_json(self, display_list: list[tuple]) -> str:
+        """The frame's ops as JSON text, as ``json.dumps(self._serialize(...))``
+        writes them. Each command's ops are kept as text from frame to frame,
+        under the command itself: a list from an unchanged widget, a terminal
+        row that only moved, repeats most of its commands, and those cost a
+        lookup instead of the pixel math and the dumping (xefm#1034). What the
+        ops depend on besides the command - the base unit, the fonts, the
+        scrollbar's width - is the memo's epoch; a command that cannot be a
+        key (one holding a dict of hints) is serialized every time."""
+        epoch = (self._base_w, self._base_h, self._base_pt, id(self._face_cache), self.scrollbar_units)
+        if epoch != self._ser_epoch:
+            self._ser_memo, self._ser_epoch = {}, epoch
+        memo = self._ser_memo
+        parts: list = []
+        for cmd in display_list:
+            try:
+                frag = memo.get(cmd)
+                keyed = True
+            except TypeError:           # unhashable: a hints dict
+                frag, keyed = None, False
+            if frag is None:
+                handler = getattr(self, "_ser_" + cmd[0], None)
+                if handler is None:
+                    frag = ""
+                else:
+                    ops: list = []
+                    handler(cmd, ops)
+                    frag = ",".join(json.dumps(op, separators=(",", ":")) for op in ops)
+                if keyed:
+                    if len(memo) >= self._SER_MEMO_MAX:
+                        memo.clear()
+                    memo[cmd] = frag
+            if frag:
+                parts.append(frag)
+        return "[" + ",".join(parts) + "]"
+
+    @staticmethod
+    def _frame_json(msg: dict, ops_json: str) -> str:
+        """``msg`` as JSON with ``"ops"`` (already JSON text) last."""
+        head = json.dumps(msg, separators=(",", ":"))
+        return head[:-1] + ',"ops":' + ops_json + "}"
+
     def _serialize(self, display_list: list[tuple]) -> list:
         ops: list = []
         for cmd in display_list:
@@ -918,12 +965,11 @@ class WebBackend(Backend):
         )
         if self._frame_unchanged(frame, (w, h)):
             return      # the page shows this frame already
-        ops = self._serialize(frame)
-        msg: dict[str, Any] = {"type": "frame", "w": w, "h": h, "ops": ops}
+        msg: dict[str, Any] = {"type": "frame", "w": w, "h": h}
         # A frame replaces one not sent yet (WebServer.send_frame); a transport
         # without that slot (Android's) sends every frame.
         send = getattr(server, "send_frame", server.send)
-        send(json.dumps(msg, separators=(",", ":")))
+        send(self._frame_json(msg, self._serialize_json(frame)))
 
     def _frame_unchanged(self, frame: list, size: tuple) -> bool:
         """Whether the page shows this frame already: the same display list
