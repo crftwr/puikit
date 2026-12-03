@@ -80,3 +80,45 @@ def test_pick_keeps_text_that_was_apart_apart():
     a, far, b = _text(1.0, "a"), _fill(9.0, 1.0), _text(1.0, "b")
     assert dr.pick([a, far, b], [(0.0, 3.0)]) == [a, dr.RUN_BREAK, b]
     assert dr.pick([a, b], [(0.0, 3.0)]) == [a, b]
+
+
+# What else is drawn where the block and its source are: the same in both
+# lists, so it does not move, and a move must leave it as it is.
+
+def _moved_with(extra):
+    return dr.changed_rows_moving(_lines(0) + extra, _lines(1) + extra, ROWS, unit_px=19.0)[1]
+
+
+def test_a_badge_over_the_lines_stops_the_move():
+    assert _moved_with([("round_rect", 10, 8, 10, 2, None, None, {"fill": True})]) == []
+
+
+def test_an_image_over_the_lines_stops_the_move():
+    assert _moved_with([("image", 10, 8, "icon", {"w": 2, "h": 1})]) == []
+    assert _moved_with([("image", 10, 8, "icon", {})]) == []     # its size unknown here
+
+
+def test_a_shadow_reaching_the_lines_stops_the_move():
+    assert _moved_with([("shadow", 10, -3, 10, 2, None, None, None)]) == []
+
+
+def test_a_clip_ending_among_the_lines_stops_the_move():
+    assert _moved_with([("clip_push", 0, 0, 80, 10.5), ("clip_pop",)]) == []
+
+
+def test_a_frame_whose_sides_run_past_the_lines_lets_it_move():
+    assert _moved_with([("box", 0, -1, 80, ROWS + 2, None, {})]) != []
+
+
+def test_a_frame_drawn_across_the_lines_stops_the_move():
+    assert _moved_with([("box", 0, 5, 80, 4, None, {})]) == []
+
+
+def test_a_scrim_or_clip_covering_every_line_lets_it_move():
+    assert _moved_with([("dim", 0, -1, 80, ROWS + 2)]) != []
+    assert _moved_with([("clip_push", 0, -1, 80, ROWS + 2), ("clip_pop",)]) != []
+
+
+def test_what_stands_clear_of_the_lines_lets_it_move():
+    assert _moved_with([("image", 10, ROWS + 3, "icon", {"w": 2, "h": 1}),
+                        ("scrollbar", 79, ROWS + 3, 5, 0.0, 0.5, None, "horizontal")]) != []

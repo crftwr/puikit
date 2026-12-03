@@ -201,7 +201,11 @@ blurred: 20 ms of a 28 ms frame). Three fixes followed:
   changed otherwise are drawn. The shadow now redraws bands too: a band's clip
   reaches as far as a shadow does, a run touching a band is drawn whole, and
   the text buffer is cleared whole before a page, since the blur reads past a
-  slot's edge.
+  slot's edge. A move is whole-width, so whatever else is drawn across the
+  block or its source must look the same moved (`_moves_alike`): a fill, a
+  scrim or a clip covering it top to bottom, a frame whose top and bottom
+  lie outside. A badge, an image, a cursor, a shadow or a clip edge there
+  would leave its copy a row off, and the frame is drawn instead.
 
 | | update to shown p50 / p90 | skipped | UI bitmap per frame p50 |
 |---|---|---|---|
@@ -244,6 +248,18 @@ drawn) but adds ~2 ms to each frame. What is left: serializing (~10 ms, about
 the next Choreographer frame (drawing at once needs a `SurfaceView`).
 
 ### Things that did not help
+
+- **Rectangle diffs with a move per clip** (branch `rect-diff-experiment`):
+  every command taken with its clip and rectangle, so a list scrolling in one
+  pane, in a dialog or under a static layer moves only its own clip's block
+  and redraws only what does not agree with the move (the scrollbar's strip,
+  a layer's overlap). Pixel-exact in a pixel-model simulation and in the VM,
+  but slower everywhere measured: XeFM draws a whole frame in 2.8 ms (6 ms
+  with Shinagawa) in the VM, and the diff alone took 3-4 ms there (update to
+  shown p50 25.0 -> 28.6 ms, 29.3 -> 36.8 ms); on a terminal's list it took
+  19 ms (21.3 -> 42.6 ms). Moving pays only where a frame is costly to draw
+  and its diff cheap - a terminal's whole-width scroll, which the row diff
+  already moves.
 
 - **Drawing once a refresh has passed with input waiting** (deferral bounded
   by 1/60 s or the last frame's cost): fewer frames put off, skipped updates

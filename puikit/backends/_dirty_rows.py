@@ -201,6 +201,11 @@ def changed_rows_moving(old: list, new: list, view_rows: float, unit_px: float =
         y0, y1 = command[2], command[2] + command[4]
         if not (y0 <= lo and y1 >= hi) and not (y1 <= lo or y0 >= hi):
             return bands, []
+    # So must everything else drawn there (the same in both lists, or
+    # _diff gave up): moved along, a badge, an image, a cursor or a shadow
+    # that stays put would leave its copy a row off.
+    if not all(_moves_alike(command, lo, hi, unit_px) for command in _last[0][1][1]):
+        return bands, []
     floor, ceil = math.floor, math.ceil
     inner = range(floor(top) + 2, ceil(bottom) - 2)     # rows the move alone gets right
     redraw = {r for r in o_rows.keys() | n_rows.keys()
@@ -216,6 +221,52 @@ def changed_rows_moving(old: list, new: list, view_rows: float, unit_px: float =
     if len(redraw) >= rows - 1:
         return bands, []
     return _merge(redraw), [(top, bottom, shift)]
+
+
+#: Pixels a drawn shape's edge can reach past its rectangle (antialiasing),
+#: and a drop shadow past its caster's (the backends blur about 8 px, 8 down).
+_EDGE_PX = 1.0
+_SHADOW_PX = 32.0
+
+
+def _moves_alike(command: tuple, lo: float, hi: float, unit_px: float) -> bool:
+    """Whether ``command``, not moving, draws the rows ``lo .. hi`` the same
+    after they move up or down: it stays clear of them, or covers them top
+    to bottom with what does not change down its length - a fill or a scrim,
+    a frame whose top and bottom sides and corners lie outside, a clip whose
+    top and bottom do. A whole-width move leaves what is beside it alone
+    only when what is beside it is like that too."""
+    kind = command[0]
+    if kind in ("clip_pop", "group_begin", "group_end"):
+        return True
+    if kind == "clip_push":
+        y0, y1 = command[2], command[2] + command[4]
+        return y1 <= lo or y0 >= hi or (y0 <= lo and y1 >= hi)
+    if kind in ("fill", "dim"):
+        y0, y1 = command[2], command[2] + command[4]
+        return y1 <= lo or y0 >= hi or (y0 <= lo and y1 >= hi)
+    edge = _EDGE_PX / unit_px
+    if kind in ("box", "round_rect"):
+        y0, y1 = command[2], command[2] + command[4]
+        hints = command[-1] if isinstance(command[-1], dict) else {}
+        side = float(hints.get("line_width", 1.0))
+        if kind == "round_rect":
+            r = command[5]
+            side += (command[4] * unit_px / 2.0) if r is None else r
+        side = side / unit_px + edge
+        return y1 + edge <= lo or y0 - edge >= hi or (y0 + side <= lo and y1 - side >= hi)
+    if kind == "scrollbar":
+        y0, y1 = command[2], command[2] + (1.0 if command[7] == "horizontal" else command[3])
+    elif kind == "shadow":
+        pad = _SHADOW_PX / unit_px
+        y0, y1 = command[2] - pad, command[2] + command[4] + pad
+    elif kind in ("check", "chevron"):
+        y0, y1 = command[2], command[2] + command[4]
+    elif kind == "image" and "h" in command[4]:
+        y0, y1 = command[2], command[2] + command[4]["h"]
+    else:
+        return False    # an image of its own size, or a command not known here
+    return y1 + edge <= lo or y0 - edge >= hi
 
 
 #: Stands where pick() left commands out: draws nothing, but ends a run of
