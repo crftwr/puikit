@@ -389,6 +389,12 @@ are as they will be - reasons above that rest on measurements taken before:
   thread.
 - Android's tick rate (30 Hz by inheritance; above).
 - The web's 30 Hz, now that a frame not sent is replaced.
+- macOS paints the post effect's scanlines, vignette and roll band into the
+  UI raster itself (AppKit's layer content filters drop custom CIFilters), so
+  every tick of a roll sweep rasterizes the whole UI again. Windows, the web
+  and Android composite the effect over a UI bitmap they keep, and a roll
+  re-runs only that composite. An overlay layer of its own under the same
+  content filters may give macOS the same shape.
 
 - The Windows text shadow's heaviest frames are the ones that bring many new
   runs at once (XeFM's viewer opened the first time: 40 ms) and the one that
