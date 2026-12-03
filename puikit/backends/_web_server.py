@@ -20,6 +20,7 @@ import base64
 import hashlib
 import os
 import shutil
+import socket
 import struct
 import threading
 import time
@@ -237,6 +238,13 @@ class WebServer:
         handler.wfile.flush()
 
         conn = handler.connection
+        # Every message goes at once: Nagle's algorithm held a small one (a
+        # frame of a few pieces, xefm#1034) until the last was acknowledged -
+        # 25 ms with the peer's delayed ACK.
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         with self._out_lock:
             # A new page: what waited for the old one is not for it.
             self._outbox.clear()

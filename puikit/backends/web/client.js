@@ -102,6 +102,12 @@
 
   function dispatch(msg) {
     switch (msg.type) {
+      case "defs":
+        // Pieces of frames to come, kept until the server starts them over
+        // (web_backend._frame_parts).
+        if (msg.reset) pieces.clear();
+        for (const [id, ops] of msg.defs) pieces.set(id, ops);
+        break;
       case "frame":
         lastFrame = msg;
         render(msg);
@@ -188,6 +194,38 @@
     }
   }
 
+  // A frame's pieces, by id (web_backend._frame_parts): a frame is a list of
+  // them, each placed moved down by its dy.
+  const pieces = new Map();
+
+  function paintPieces(msg) {
+    const temp = new Map(msg.tdefs || []);
+    let missing = false;
+    for (const entry of msg.list) {
+      const id = typeof entry === "number" ? entry : entry[0];
+      const dy = typeof entry === "number" ? 0 : entry[1];
+      const ops = id < 0 ? temp.get(id) : pieces.get(id);
+      if (!ops) { missing = true; continue; }
+      if (!dy) {
+        for (let i = 0; i < ops.length; i++) paint(ops[i]);
+        continue;
+      }
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        if (op[0] === "clip") {
+          // A clip saves the canvas state: moved by its rect, not the
+          // transform, or the move would come back with its unclip.
+          paint(["clip", op[1], op[2] + dy, op[3], op[4]]);
+        } else {
+          ctx.translate(0, dy);
+          paint(op);
+          ctx.translate(0, -dy);
+        }
+      }
+    }
+    if (missing) send({ type: "defs_missing" });
+  }
+
   function render(msg) {
     const ops = msg.ops || [];
     // The CSS size this frame was laid out for (from the server). Size the
@@ -207,9 +245,8 @@
     resetClips();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, fw, fh);
-    for (let i = 0; i < ops.length; i++) {
-      paint(ops[i]);
-    }
+    if (msg.list) paintPieces(msg);
+    else for (let i = 0; i < ops.length; i++) paint(ops[i]);
     resetClips();
     fxUiDirty = true; // the UI changed; the post-effect pass should re-sample it
   }

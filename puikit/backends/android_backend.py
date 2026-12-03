@@ -679,7 +679,9 @@ class AndroidBackend(WebBackend):
         if unchanged and self._pending_key_t is None:
             return      # the View shows this frame already (a key's still goes,
                         # marked unchanged, so the View can time the key)
-        ops = self._serialize_json(frame)
+        defs, order, tdefs = self._frame_parts(frame, server)
+        if defs:
+            server.send(defs)       # the pieces the View lacks, ahead of the frame
         msg: dict[str, Any] = {"type": "frame", "w": w, "h": h,
                                "ser_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
         if unchanged:
@@ -687,4 +689,5 @@ class AndroidBackend(WebBackend):
         if self._pending_key_t is not None:
             msg["key_t"] = self._pending_key_t
             self._pending_key_t = None
-        server.send(self._frame_json(msg, ops))
+        head = json.dumps(msg, separators=(",", ":"))
+        server.send(head[:-1] + ',"list":' + order + ',"tdefs":' + tdefs + "}")

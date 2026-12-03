@@ -389,6 +389,60 @@ def test_frame_json_keeps_each_commands_ops_and_matches_dumping_them():
     assert b._serialize_json(frame) != want
 
 
+def test_a_frame_goes_as_pieces_the_page_keeps_and_a_moved_row_is_the_same_piece():
+    """A frame is a list of pieces the page keeps (_frame_parts, xefm#1034):
+    put together it is what serializing the frame gives, a row that moved is
+    the same piece placed lower (nothing defined again), a command that
+    cannot be a key goes as the frame's own piece, and a new base unit
+    starts the pieces over."""
+    b = _backend()
+    server = _FakeServer()
+    b._server = server
+    defs = []
+    real_take = server.pieces.take
+
+    def take(msg):
+        if msg.get("type") == "defs":
+            defs.append(msg)
+        return real_take(msg)
+    server.pieces.take = take
+
+    def frame(rows):
+        b.clear()
+        for y, text in rows:
+            b.fill_rect(0, y, 10, 1, Style(bg=(10, 20, 30)))
+            b.draw_text(1, y, text, Style(fg=(255, 0, 0)))
+        b.draw_box(0, 0, 5, 3, hints={"fill": True}, style=Style(bg=(4, 5, 6)))
+        display = list(b._back)
+        b.present()
+        return display, server.sent[-1]
+
+    def same(display, sent):
+        want = b._serialize(display)
+        got = sent["ops"]
+        assert len(got) == len(want)
+        for g, w in zip(got, want):
+            assert g[0] == w[0]
+            for a, c in zip(g, w):
+                if isinstance(a, float):
+                    assert abs(a - c) <= 0.011
+                else:
+                    assert a == c
+    display, sent = frame([(0, "alpha"), (1, "beta"), (2, "gamma")])
+    same(display, sent)
+    # The three rows' fills are one piece, row-relative; the texts are three.
+    assert defs[-1]["reset"] is True and len(defs[-1]["defs"]) == 4
+    n = len(defs)
+    display, sent = frame([(1, "alpha"), (2, "beta"), (3, "gamma")])  # scrolled down a row
+    same(display, sent)
+    assert len(defs) == n                    # nothing new to define
+    assert sent["tdefs"]                     # the box, a dict of hints: the frame's own
+    b._base_h *= 1.5
+    display, sent = frame([(1, "alpha")])
+    same(display, sent)
+    assert defs[-1]["reset"] is True
+
+
 def test_serialize_reverse_swaps_and_dim_alpha():
     ops = _ops_after(
         lambda b: b.draw_text(0, 0, "x", Style(fg=(255, 255, 255), bg=(0, 0, 0),
@@ -433,20 +487,12 @@ def test_serialize_clip_pair_and_scrollbar():
 def test_panel_render_sends_a_frame():
     b = _backend()
 
-    class FakeServer:
-        def __init__(self):
-            self.sent = []
-
-        def send(self, text):
-            self.sent.append(text)
-            return True
-
-    b._server = FakeServer()
+    b._server = _FakeServer()
     panel = Panel(b)
     panel.add(Label("Hi"), x=0, y=0, w=10, h=1)
     panel.add(Button("OK"), x=0, y=2, w=8, h=1)
     panel.render()
-    frame = json.loads(b._server.sent[-1])
+    frame = b._server.sent[-1]
     assert frame["type"] == "frame"
     assert isinstance(frame["ops"], list) and frame["ops"]
     # The frame carries the CSS size it was laid out for, so the client can size
@@ -704,11 +750,18 @@ def test_gtext_marks_solo_cells_with_the_cell_to_seat_them_in():
 
 
 class _FakeServer:
+    """Keeps what it is sent, a frame with its pieces put together ("ops")."""
+
     def __init__(self):
         self.sent = []
+        self.pieces = web_backend.FramePieces()
 
     def send(self, text):
-        self.sent.append(json.loads(text))
+        msg = json.loads(text)
+        if msg.get("type") == "defs":
+            self.pieces.take(msg)
+            return True
+        self.sent.append(self.pieces.take(msg) or msg)
         return True
 
 

@@ -745,6 +745,98 @@ class WebBackend(Backend):
                 parts.append(frag)
         return "[" + ",".join(parts) + "]"
 
+    #: Command kinds whose ops are kept at y = 0 and placed by the page with
+    #: a vertical offset (_frame_parts): their second field is the row.
+    _ROW_RELATIVE = frozenset({"fill", "box", "rrect", "check", "chevron", "dim", "flash",
+                               "shadow", "sbar", "text", "clip", "image"})
+    _piece_ids = 0
+    _piece_gen = 0
+
+    def _frame_parts(self, display_list: list[tuple], transport: Any) -> "tuple[str, str, str]":
+        """The frame as pieces the page keeps (xefm#1034): ``(defs, list,
+        tdefs)`` as JSON text. Each command's ops are kept as a numbered piece
+        under the command - its row taken out, so a row that moved is the
+        same piece - and the page keeps every piece it was sent (``defs``,
+        sent ahead of the frame in order, never dropped); the frame is the
+        list of pieces, ``id`` or ``[id, dy]`` (drawn moved down ``dy``
+        px). ``tdefs`` are this frame's own pieces, for a command that cannot
+        be a key. ``defs`` is empty when the page holds them all. A new
+        epoch (another base unit, other fonts) or a full memo starts the
+        pieces over (``reset``)."""
+        epoch = (self._base_w, self._base_h, self._base_pt, id(self._face_cache), self.scrollbar_units)
+        if epoch != self._ser_epoch:
+            self._ser_memo, self._ser_epoch = {}, epoch
+            self._piece_gen += 1
+        memo = self._ser_memo
+        known_by = self.__dict__.setdefault("_piece_known", {})
+        known = known_by.get(id(transport))
+        if known is None or known[0] != self._piece_gen:
+            known = known_by[id(transport)] = (self._piece_gen, set())
+            reset = True
+        else:
+            reset = False
+        sent = known[1]
+        defs: list = []
+        tdefs: list = []
+        order: list = []
+        rel = self._ROW_RELATIVE
+        temp = 0
+        for cmd in display_list:
+            kind = cmd[0]
+            y = 0
+            if kind in rel:
+                y = cmd[2]
+                key = (kind, cmd[1]) + cmd[3:]
+            else:
+                key = cmd
+            try:
+                entry = memo.get(key)
+                keyed = True
+            except TypeError:           # unhashable: a hints dict
+                entry, keyed = None, False
+            if entry is None:
+                handler = getattr(self, "_ser_" + kind, None)
+                ops: list = []
+                if handler is not None:
+                    handler((kind, cmd[1], 0) + cmd[3:] if kind in rel else cmd, ops)
+                frag = ",".join(json.dumps(op, separators=(",", ":")) for op in ops)
+                if keyed and frag:
+                    if len(memo) >= self._SER_MEMO_MAX:
+                        # Full: start the pieces over, the page's too.
+                        memo.clear()
+                        self._piece_gen += 1
+                        return self._frame_parts(display_list, transport)
+                    self._piece_ids += 1
+                    entry = (self._piece_ids, frag)
+                    memo[key] = entry
+                elif keyed:
+                    entry = (0, "")
+                    memo[key] = entry
+                elif frag:
+                    temp -= 1
+                    entry = (temp, frag)
+                    tdefs.append(f"[{temp},[{frag}]]")
+                else:
+                    continue
+            pid, frag = entry
+            if not frag:
+                continue
+            if pid > 0 and pid not in sent:
+                sent.add(pid)
+                defs.append(f"[{pid},[{frag}]]")
+            dy = self._px_h(y) if y else 0
+            order.append(f"[{pid},{json.dumps(dy)}]" if dy else str(pid))
+        defs_json = ""
+        if defs or reset:
+            defs_json = ('{"type":"defs","reset":' + ("true" if reset else "false")
+                         + ',"defs":[' + ",".join(defs) + "]}")
+        return defs_json, "[" + ",".join(order) + "]", "[" + ",".join(tdefs) + "]"
+
+    def _forget_pieces(self, transport: Any) -> None:
+        """The page behind ``transport`` holds no pieces (a reload, or it says
+        one is missing): the next frame sends every piece it draws."""
+        self.__dict__.get("_piece_known", {}).pop(id(transport), None)
+
     @staticmethod
     def _frame_json(msg: dict, ops_json: str) -> str:
         """``msg`` as JSON with ``"ops"`` (already JSON text) last."""
@@ -965,11 +1057,14 @@ class WebBackend(Backend):
         )
         if self._frame_unchanged(frame, (w, h)):
             return      # the page shows this frame already
-        msg: dict[str, Any] = {"type": "frame", "w": w, "h": h}
+        defs, order, tdefs = self._frame_parts(frame, server)
+        if defs:
+            server.send(defs)       # in order, never replaced: ahead of the frame
         # A frame replaces one not sent yet (WebServer.send_frame); a transport
         # without that slot (Android's) sends every frame.
         send = getattr(server, "send_frame", server.send)
-        send(self._frame_json(msg, self._serialize_json(frame)))
+        send('{"type":"frame","w":%s,"h":%s,"list":%s,"tdefs":%s}' % (
+            json.dumps(w), json.dumps(h), order, tdefs))
 
     def _frame_unchanged(self, frame: list, size: tuple) -> bool:
         """Whether the page shows this frame already: the same display list
@@ -1315,6 +1410,7 @@ class WebBackend(Backend):
         # default cursor, and no WebGL background, so forget what the previous
         # page was told and re-issue the background.
         self._last_frames.clear()   # nothing on its canvas: the next frame is whole
+        self._forget_pieces(self._server)   # and no pieces kept
         self._sent_images.clear()
         self._pointer_shape = None
         self._send_background()
@@ -1326,6 +1422,10 @@ class WebBackend(Backend):
         except ValueError:
             return
         kind = msg.get("type")
+        if kind == "defs_missing":
+            # The page met a piece it does not hold: send them all again.
+            self.call_on_main_thread(lambda: self._forget_pieces(self._server))
+            return
         if kind == "resize":
             self._handle_resize(msg)
         elif kind == "key":
@@ -1538,6 +1638,47 @@ class _MainThreadCall:
             backend._watch_callback(self.callback, "main-thread call")()
         except Exception:   # noqa: BLE001 - one bad callback must not end the loop
             logger.exception("call_on_main_thread callback failed")
+
+#: Where an op names its y: a page places a piece ``[id, dy]`` by moving it
+#: down ``dy`` px (client.js and PocketView translate the canvas instead).
+_OP_Y = {"fill": 2, "box": 2, "rrect": 2, "check": 2, "chevron": 2, "dim": 2, "shadow": 2,
+         "sbar": 2, "clip": 2, "text": 2, "gtext": 3, "img": 7}
+
+
+class FramePieces:
+    """What a page does with the pieces (_frame_parts), in Python: the
+    reference the page and PocketView follow, and what tests read frames
+    through. Feed it each message in order."""
+
+    def __init__(self) -> None:
+        self.pieces: dict = {}
+
+    def take(self, msg: dict) -> "dict | None":
+        """Keep a ``defs`` message's pieces; return a ``frame`` message with
+        its pieces put together as ``"ops"``; None for anything else."""
+        kind = msg.get("type")
+        if kind == "defs":
+            if msg.get("reset"):
+                self.pieces.clear()
+            for pid, ops in msg.get("defs", []):
+                self.pieces[pid] = ops
+            return None
+        if kind != "frame" or "list" not in msg:
+            return None
+        temp = {pid: ops for pid, ops in msg.get("tdefs", [])}
+        ops: list = []
+        for entry in msg["list"]:
+            pid, dy = (entry, 0) if isinstance(entry, int) else entry
+            for op in temp.get(pid) if pid < 0 else self.pieces[pid]:
+                if dy and op[0] in _OP_Y:
+                    op = list(op)
+                    i = _OP_Y[op[0]]
+                    op[i] = round(op[i] + dy, 2)
+                ops.append(op)
+        out = dict(msg)
+        out["ops"] = ops
+        return out
+
 
 #: What input_pending counts as waiting input.
 _INPUT_TYPES = frozenset({EventType.KEY, EventType.MOUSE_DOWN, EventType.MOUSE_UP,

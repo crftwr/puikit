@@ -13,6 +13,7 @@ import pytest
 from puikit import Event, EventType, Panel
 from puikit.backends import create_backend
 from puikit.backends.android_backend import PROFILE_ANDROID, AndroidBackend
+from puikit.backends.web_backend import FramePieces
 from puikit.widgets import Label
 
 
@@ -26,9 +27,14 @@ class FakeBridge:
         self.messages = []
         self.children = {}
         self.specs = []
+        self.pieces = FramePieces()
 
     def onMessage(self, text):
         msg = json.loads(text)
+        if msg["type"] == "defs":
+            self.pieces.take(msg)
+            return
+        msg = self.pieces.take(msg) or msg
         self.messages.append(msg)
         if msg["type"] == "hello":
             self.backend.deliver(
