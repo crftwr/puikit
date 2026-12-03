@@ -1562,6 +1562,7 @@ class WindowsBackend(Backend):
         self._bg_scale = ScaleCalibration()
         self._bg_size_seen: tuple = ()
         self._bg_size_since = 0.0
+        self._bg_opacity = 1.0
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -2751,6 +2752,7 @@ class WindowsBackend(Backend):
             self._bg_fade = 1.0
             self._bg_seeds.background_set()
             self._bg_running = False
+            self._bg_scale.reset()          # measured again, faded in (_render_scale)
             self._ensure_background_ticker()
         self._sync_shader_layer()
         if self._hwnd:
@@ -4266,9 +4268,10 @@ class WindowsBackend(Backend):
 
     def _render_shader_texture(self, now: float) -> Any:
         """Render the shader background for this frame at the scale measured
-        for this machine (_render_scale): when the scene or the settled size
-        is new, a few frames render every level, timed to the GPU's end, and
-        show the finest; then the chosen one stays."""
+        for this machine (_render_scale): a new background, or a settled new
+        size, is measured one level a frame, coarsest first, each timed to the
+        GPU's end; then the chosen level stays. Returns the texture to show
+        (None: the bare backdrop); how much of it is self._bg_opacity."""
         d3d, bg, cal = self._d3d_shader, self._background, self._bg_scale
         cw, ch = self._client_size_px()
         base = bg.render_scale(self._dpi_scale)
@@ -4276,7 +4279,10 @@ class WindowsBackend(Backend):
         if size != self._bg_size_seen:
             self._bg_size_seen, self._bg_size_since = size, now
         if now - self._bg_size_since >= _BG_SCALE_SETTLE and d3d.settled:
-            cal.begin((id(bg), size))
+            # A new scene fades in as it is measured; a new size keeps the
+            # level in use on screen meanwhile.
+            cal.begin((id(bg), size), fade_in=cal.pending or cal.key[0] != id(bg))
+        self._bg_opacity = cal.opacity(now)
         args = (self._bg_clock, _smoothstep(self._bg_fade))
         kwargs = dict(seed=self._bg_seeds.seed, seed_prev=self._bg_seeds.prev,
                       seed_mix=self._bg_seeds.mix)
@@ -4284,26 +4290,26 @@ class WindowsBackend(Backend):
         def dims(level: float) -> tuple:
             scale = base * level
             return max(1, int(cw * scale)), max(1, int(ch * scale)), self._dpi_scale * scale
+        if cal.pending:
+            return None                    # not measurable yet: the backdrop alone
         if not cal.measuring:
             w, h, px = dims(cal.factor)
             return d3d.render_to_texture(w, h, *args, pixel_scale=px, **kwargs)
         d3d.keep_sizes(True)
-        shown = None
-        for level in reversed(cal.levels):           # the finest last: it is shown
-            w, h, px = dims(level)
-            tex, ms = d3d.timed_render(w, h, *args, pixel_scale=px, **kwargs)
-            if ms is not None:
-                cal.record(level, ms)
-            shown = tex
+        level, shown_level = cal.level, cal.factor
+        w, h, px = dims(level)
+        shown, ms = d3d.timed_render(w, h, *args, pixel_scale=px, **kwargs)
         rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
-        if cal.frame_done(rate):
+        if cal.record(ms, rate, now):
             w, h, px = dims(cal.factor)
             d3d.keep_sizes(False, current=(w, h))
-            # The finest level's texture went with the rest: show the chosen one.
-            shown = d3d.render_to_texture(w, h, *args, pixel_scale=px, **kwargs)
             _logger.info("background scale %.2f (%s ms a frame by level, %d a second)",
-                        cal.factor, ", ".join(f"{lv}: {ms:.1f}" for lv, ms in sorted(cal.measured.items(), reverse=True)),
-                        rate)
+                         cal.factor, ", ".join(f"{lv}: {t:.1f}" for lv, t in sorted(cal.measured.items())),
+                         rate)
+            return d3d.render_to_texture(w, h, *args, pixel_scale=px, **kwargs)
+        if not cal.fade_in and level != shown_level:
+            w, h, px = dims(shown_level)
+            shown = d3d.render_to_texture(w, h, *args, pixel_scale=px, **kwargs)
         return shown
 
     def _render_shader_backdrop(self, shader_tex: Any) -> None:
@@ -4320,7 +4326,8 @@ class WindowsBackend(Backend):
         try:
             cw, ch = self._client_size_px()
             dest = native.D2D1_RECT_F(0.0, 0.0, float(cw), float(ch))
-            native.rt_draw_bitmap(self._render_target, bitmap, dest, 1.0, None)
+            # Below 1 while a new background is measured and fades in (_render_scale).
+            native.rt_draw_bitmap(self._render_target, bitmap, dest, self._bg_opacity, None)
         finally:
             bitmap.release()
 

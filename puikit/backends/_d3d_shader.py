@@ -823,7 +823,8 @@ class D3DShaderBackground:
     def render_to_texture(self, width: int, height: int, elapsed: float,
                           fade: float = 1.0, block: bool = False,
                           seed: float = 0.0, seed_prev: float | None = None,
-                          seed_mix: float = 1.0, pixel_scale: float = 1.0) -> Any:
+                          seed_mix: float = 1.0, pixel_scale: float = 1.0,
+                          force: bool = False) -> Any:
         """Draw one frame into the (recreated-on-resize) offscreen texture and
         return its ``ComPtr``, or ``None`` when there is nothing to draw. The
         texture is owned by this object and reused across frames — the caller must
@@ -850,11 +851,12 @@ class D3DShaderBackground:
         key = (id(self._shader), width, height, float(elapsed), float(fade), float(seed),
                None if seed_prev is None else float(seed_prev), float(seed_mix),
                float(pixel_scale))
-        if key == self._last_frame:
+        if key == self._last_frame and not force:
             return self._tex
         # Shader.frame_rate: within the interval, the last frame stands.
         rate = float(getattr(self._shader, "frame_rate", 0.0) or 0.0)
-        if self._last_frame is None or self._last_frame[1:3] != (width, height) or fade < 1.0:
+        if (self._last_frame is None or self._last_frame[1:3] != (width, height) or fade < 1.0
+                or force):
             rate = 0.0
         if not self._gate.due(time.monotonic(), rate):
             return self._tex
@@ -1164,9 +1166,14 @@ class D3DShaderBackground:
     @property
     def settled(self) -> bool:
         """Compiled, textures on the GPU, once passes baked: a frame now is a
-        frame of the scene, worth timing."""
-        return (self._plan is not None and self._textures is not None
-                and self._bake_next >= len(self._bake_work))
+        frame of the scene, worth timing. Asking moves that along as
+        render_to_texture would (a finished compile adopted, a decoded texture
+        uploaded, a few bake slices), drawing nothing: a caller that waits for
+        it before drawing would otherwise wait for good."""
+        self._adopt_pending()
+        if self._plan is None or not self.available:
+            return False
+        return self._textures_ready(False) and self._bake(False)
 
     def _switch_size(self, width: int, height: int) -> None:
         if not self._keep_sizes or self._tex is None or self._tex_size == (width, height):
@@ -1223,7 +1230,7 @@ class D3DShaderBackground:
         if not self.wait_gpu():
             return self.render_to_texture(width, height, *args, **kwargs), None
         start = time.perf_counter()
-        tex = self.render_to_texture(width, height, *args, **kwargs)
+        tex = self.render_to_texture(width, height, *args, force=True, **kwargs)
         ok = self.wait_gpu()
         return tex, ((time.perf_counter() - start) * 1000.0 if ok else None)
 
