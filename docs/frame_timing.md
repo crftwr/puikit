@@ -245,7 +245,7 @@ blurred: 20 ms of a 28 ms frame). These fixes followed:
 |---|---|---|---|
 | shadows drawn again per list | 63-75 / 81-98 ms | 20-29 % | 33.5-41 ms |
 | shadows kept, shelf atlas | 29-34 / 36-52 ms | 1-7 % | 17-19.5 ms |
-| shadows kept, ring of bands (**adopted**) | 26.5 / 31.7 ms | 0.6 % | 7 ms |
+| shadows kept, ring of bands (**adopted**) | 26.5 / 31.7 ms | 0.6 % | - |
 | no shadow, for reference | 20 / 23 ms | 0.4 % | 9 ms |
 
   XeFM with Shinagawa: key to shown p50 13 -> 10 ms, its frame 6.8 -> 3.4 ms
@@ -337,6 +337,13 @@ the next Choreographer frame (drawing at once needs a `SurfaceView`).
   Windows it held event handling for up to 20 ms. Removed.
 
 ## 4. What is left
+
+- The Windows text shadow's heaviest frames are the ones that bring many new
+  runs at once (XeFM's viewer opened the first time: 40 ms) and the one that
+  grows its buffer. Kept as an idea, not tried: cap the new runs a frame
+  takes and carry the rest to the next frames - a steady frame rate for some
+  text shown a few frames late ([`windows_backend.md`](windows_backend.md)
+  §3, "The text drop shadow").
 
 - A macOS key reaches the app only at a display refresh in the Tart VM: key
   dispatch clusters at 17 and 34 ms after the last raster's start, whether the

@@ -75,9 +75,10 @@ ignores it.
 
 macOS draws it with the glyphs (an `NSShadow` attribute). Direct2D has no
 per-draw shadow, so the Windows backend draws each run of text (consecutive
-text commands) once into a transparent buffer, and where the run stands in the
-frame draws the buffer's blurred alpha in the shadow's colour, offset, then
-the run itself on top. The blur matches the `NSShadow` one (σ is half its
+text commands on a row) once into a buffer, over its own blurred shadow, and
+keeps it there while the run stays the same; the runs a list brings are drawn
+and blurred together, as one band of a ring. Where the run stands in the
+frame it is one bitmap draw. The blur matches the `NSShadow` one (σ is half its
 radius), and the shadow keeps its place in the display list: over the run's
 own background, under what comes after, inside the clip. A theme without a
 shadow makes no buffer. The details are in

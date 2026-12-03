@@ -227,64 +227,168 @@ were the same before and after. Details in xefm#866.
 ### The text drop shadow
 
 macOS draws a theme's `drop_shadow` with the glyphs (an `NSShadow`
-attribute); Direct2D has no per-draw shadow. Each run of text (consecutive
-text commands, broken by any other command and by a text with a background of
-its own; `_text_shadow_runs`) is drawn once, into a text buffer: a
-transparent bitmap the size of the window (`_TextBuffer`).
+attribute); Direct2D has no per-draw shadow. So the backend makes each run's
+shadow itself, once, in a buffer of its own (`_TextBuffer`), keeps it from
+list to list while the run stays the same, and the frame draws a run with
+its shadow as one bitmap draw. The design follows from what the GPU work
+costs (measured to the GPU's end in the ARM VM, 2568 px wide):
 
-1. Before the frame opens a batch, `_prepare_text_shadows` draws the list's
-   runs into the buffer, as many as fit (a page, `_pack_text_page`; the rest
-   below), packed in rows (tallest first), each in a slot of
-   its own, in one batch of the buffer's own device context (a second
-   context on the same Direct2D device; it shares the bitmaps and brushes).
-   Then that context blurs the whole buffer once, through a `GaussianBlur`
-   and a `ColorMatrix` that keeps only alpha times the shadow's peak, into an
-   alpha-only (A8) bitmap of the same size: every run's shadow at once.
-2. Where a run stands in the display list, the frame draws its own
-   background, then its shadow (`FillOpacityMask` of its slot of the A8
-   bitmap, black, at the shadow's offset, clipped to the run's rect), then
-   the run out of its slot on top (`_shadow_run`). All of it lands under the
-   clip, transform and group opacity in force at the run, so the shadow keeps
-   its place in the display list.
+| step | cost |
+|---|---|
+| a blur pass | ~1.2 ms however small, plus ~0.5 ms a million pixels |
+| the same 2048 rows blurred in 1 / 8 / 32 / 128 passes | 3.2 / 6 / 19-24 / 60 ms |
+| 32 run-sized slots blurred one by one / one band over them | 6-8 / 2.3-2.7 ms |
+| drawing a run's glyphs; compositing a run | ~0.1 ms a run each |
+| making the bitmaps: 81 MB / 268 MB | 150-190 / 400-570 ms |
 
-A run's rect (`_text_shadow_plan`) is its cells padded by the shadow's reach
-(offset plus three sigmas) and the glyphs' overhang, cut to the clip in force;
-without the cut, a file name past its pane's edge reaches into the other pane.
-The padding also keeps the blur of one slot from picking up the next.
+The count of blur passes and of bitmaps made is what to cut, not the area;
+and a run drawn once and kept costs nothing later.
 
-The runs go in before the frame because Direct2D flushes one context's batch
-whenever another context on the device draws. Drawing each run into the
-buffer as the frame reached it took a flush of both batches a run, about 7 ms
-a frame of a file list in the ARM VM; blurring each run in the frame (an
-effect draw a run) cost about 3 ms more than the one blur. None of this
-waits for the GPU: Direct2D queues a batch's draws when it flushes or ends,
-and the buffer's batches end before the frame's begins. Measured in the ARM
-VM at 2400x2000 (Shinagawa, a frame with a new file list), the shadow costs
-about 3-4 ms over none (8.5-10.5 ms against 5.7-6.3).
+**Runs and their keys.** A run is consecutive text commands on one row
+(`_text_shadow_runs`): it breaks at another row, at any other command (a
+fill, a clip, a group boundary) and at a text with a background of its own,
+so its shadow lands over what was drawn before it and under what comes after,
+and the row below casts its shadow over this one, as macOS's shadow per draw
+does. A run's rect (`_text_shadow_plan`) is its cells padded by the shadow's
+reach - three sigmas, moved by the shadow's offset, so more below and right
+than above and left - and the glyphs' overhang, then cut to the clip in force
+(a file name past its pane's edge would reach into the other pane) and to the
+window. A run's key (`_run_key`) is what its pixels depend on: its rect's
+size, where its first glyph falls within a pixel, and its commands relative
+to the first (text and style, colour included). Not where on screen it is: a
+scrolled row finds its run again.
 
-A list whose runs do not fit in the buffer at once (a dialog over the file
-list, or a cursor row splitting a pane's run, can make the runs together
-larger than the window) is drawn in pages. At the first run the page does
-not hold, the frame flushes its batch, which queues its reads of the page so
-far, and the buffer is filled again from that run on, blurred again in one
-pass (`_pack_text_page`); a secondary window's list starts that way. So there
-is no limit past which the shadow changes, and a list that does not fit
-costs a flush and a blur a page, not a run. The buffer's batches always end
-before the frame draws what they drew: an earlier version drew each run that
-did not fit as the frame reached it, with the buffer's batch left open, and
-the frame then read slots still holding the runs drawn there before (file
-names landed on other rows, xefm#901).
+**The buffer** is two bitmaps and a device context of its own (a second
+context on the same Direct2D device):
 
-The two bitmaps (the window's size, 5 bytes a pixel together: about 24 MB
-at 2400x2000) exist only while a shadow is on: `set_post_effect` releases
-them when the shadow goes, as does device loss, and they grow to the largest
-window drawn. The runs are kept while the list is, so a background tick or a
-transition draws nothing into them. Blits under a fractional transform (a
-transition) are resampled, which softens the text for those frames.
+- `final` (BGRA): every run kept, each over its shadow, ready to draw. Twice
+  the window's height to start.
+- `scratch` (BGRA, the window's size): a band's glyphs while it is made.
 
-Two earlier versions drew the text twice: a recorded silhouette per run, each
-through its own blur (over half of a scrolling frame, xefm#901), and then an
-unblurred offset copy.
+The blur (`GaussianBlur`, then a `ColorMatrix` keeping only alpha times the
+shadow's peak) reads `scratch`.
+
+**A list's new runs are one band.** Before the frame opens a batch,
+`_prepare_text_shadows` looks every run of the list up by its key
+(`_cache_text_runs`). The ones found keep their slots; the ones not found -
+a key changed a row, a scroll brought one in, a directory or a viewer
+opened - are packed together, tallest first on shelves (`_pack_band`), into
+one band, and drawn (`_draw_band`):
+
+```
+  scratch                         final, the band from y0
+  +--------------------+          +--------------------+
+  | glyphs of the new  |  blur,   | shadow (offset)    |
+  | runs, one shelf    | -------> |   + glyphs over it |
+  | after another      |  tint    |   = run + shadow   |
+  +--------------------+          +--------------------+
+     1. draw glyphs          2. draw the blur at the offset
+                             3. draw scratch over it
+```
+
+One blur pass and two draws for the band, however many runs it holds. The
+padding keeps a run's shadow inside its own slot, so the band needs no clip
+per run. A band taller than `scratch` goes in parts, a shelf never split, a
+blur a part. A list with nothing new draws nothing here, and neither does a
+background tick or a transition: the list is the same.
+
+**The bands are a ring.** Each band goes below the last (the head). Room for
+one is made by dropping the oldest bands; a run of a dropped band that this
+list still draws goes into the new band and is drawn again:
+
+```
+  final                                   final, after the next list
+  +---------------------+  <- 0           +---------------------+
+  | band 3              |                 | band 3              |
+  | band 4              |                 | band 4              |
+  +---------------------+  <- head        | band 5 (new runs +  |
+  |  free               |                 |  the live runs of   |
+  +---------------------+                 |  band 1)            |
+  | band 1 (oldest)     |                 +---------------------+ <- head
+  | band 2              |                 |  free               |
+  +---------------------+                 | band 2 (oldest)     |
+                                          +---------------------+
+```
+
+So the free room is always one stretch, from the head to the oldest band, and
+never fragments. A band that does not fit below the head starts again at the
+top, the bands there dropped in turn. A run shown all along (a status bar) is drawn
+again once a lap. Scrolling, a frame draws a band of a row or two.
+
+**When it does not fit**, in order:
+
+1. Usually: the oldest bands go, as above.
+2. When the list's own runs crowd the ring - a band taller than the buffer,
+   or one over half of it because of runs moved from dropped bands - the
+   buffer is made again, once, twice as tall as the band needs (up to
+   Direct2D's 16384 px and 192 MB), and the list's runs drawn into it. That
+   frame pays for the bitmaps (150-570 ms, above); the height is kept, in
+   window heights, for the buffers made after it.
+3. When even that cannot hold them, the runs kept are forgotten and the list
+   is drawn in pages (`_pack_text_page`): as many runs as fit, one band from
+   the top. At the first run the page does not hold, the frame flushes its
+   batch, which queues its reads of the page so far, and the next page is
+   drawn. A secondary window's list is always drawn this way. So there is no
+   limit past which the shadow changes; a list that does not fit costs a
+   flush and a blur a page.
+
+**Before the frame, then one draw a run.** The bands are drawn before the
+frame opens a batch because Direct2D flushes one context's batch whenever
+another context on the device draws: drawing each run as the frame reached it
+cost a flush of both batches a run, about 7 ms a frame of a file list
+(xefm#901). The buffer's batches end before the frame's begins, and none of
+it waits for the GPU. Where a run stands in the display list, the frame draws
+the run's own background and then its slot of `final` (`_shadow_run`), one
+bitmap draw. Source-over is associative, so drawing the composite is drawing
+the shadow and the glyphs in turn. All of it lands under the clip, transform
+and group opacity in force at the run, so the shadow keeps its place in the
+display list. Blits under a fractional transform (a transition) are
+resampled, which softens the text for those frames.
+
+The bitmaps (4 bytes a pixel, `final` twice the window's height and
+`scratch` its size: about 54 MB at 2568x1747) exist only while a shadow is
+on: `set_post_effect` releases them when the shadow goes, as does device
+loss, and they grow to the largest window drawn.
+
+Measured in the ARM VM (XeFM, Shinagawa): opening the text viewer the first
+time, 40 ms for its 154 runs; changing directory, 7 ms the first time and
+3-4 after; a terminal scrolling under the shadow, key to shown p50 26.5 ms
+(20 without the shadow). A terminal scrolled 600 lines - the ring lapped
+many times - is pixel-identical to the same screen drawn with the buffer
+emptied.
+
+**Earlier versions**, each replaced by the measurements above:
+
+- A recorded silhouette per run, each through its own blur: over half of a
+  scrolling frame (xefm#901). Then an unblurred offset copy, which lost the
+  blur.
+- Every run of a new list drawn into the buffer and the whole buffer blurred
+  again, every list: a key changing one row of a terminal re-blurred all of
+  them (key to shown p50 63-75 ms).
+- Runs kept in a shelf atlas, each new run blurred and composited on its own
+  (up to 32; more blurred the whole atlas), a full atlas emptying its least
+  used shelf: 29-34 ms on the terminal, but blur passes by the run, holes
+  between shelves, and three bitmaps (9 bytes a pixel) grown a doubling at a
+  time - the viewer's first open took a 641 ms frame, ~550 of it making
+  bitmaps twice.
+- Considered and not built: a fresh atlas every frame, sized beforehand,
+  blurred once a layer, with nothing kept between frames. One blur is right,
+  but every frame would draw and composite every run again (~0.2 ms a run:
+  ~25 ms for a screen of 120), and a bitmap cannot be made per frame at
+  these costs.
+
+**Ideas kept, not tried:**
+
+- **Cap the new runs a frame takes**, and carry the rest to the next frames.
+  The frame rate stays steady (the viewer's first frame would become a few
+  frames of about 10 ms), and in exchange some new text shows a few frames
+  late. To decide when it is tried: what a run carried over shows in the
+  meantime - nothing (part of the text arrives late), or its glyphs without
+  the shadow (the text is there at once, and the shadow appears a few frames
+  after).
+- The same for the frame that grows the buffer (2 above): page that frame,
+  and make the bigger bitmaps on a later one. Or make the buffer the right
+  size from the start.
 
 ### The Python side of a draw call
 
