@@ -26,6 +26,7 @@ remain deferred — see the PROFILE override below.
 
 from __future__ import annotations
 
+import logging
 import ctypes
 import functools
 import math
@@ -46,6 +47,7 @@ from . import _win32_native as native
 from ._win32_keys import chord_glyph, chord_vk
 from ._bg_seed import SceneSeed
 from ._d3d_shader import HAVE_D3D_SHADER, D3DShaderBackground
+from ._render_scale import ScaleCalibration
 from ..background import Shader, Wallpaper
 from ..backend import (
     Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute,
@@ -102,7 +104,11 @@ _DEFAULT_BG = (24, 24, 24)
 #: The animated background coasts to a stop when the app is idle or unfocused and
 #: spins back up on the next input — the same park/re-arm shape as the CRT roll.
 #: Seconds of no input before the animation begins slowing.
+_logger = logging.getLogger(__name__)
 _BG_IDLE_TIMEOUT = 15.0
+#: How long the window keeps a size before the background's scale is measured
+#: for it (_render_scale): not on every step of a drag.
+_BG_SCALE_SETTLE = 0.3
 #: Seconds the coast-down and spin-up ramps take (see _approach / _smoothstep).
 #: A scene that declares ``idle="fade"`` dissolves over these same spans on its own
 #: ramp (_bg_fade) but does **not** ride the rate ramp: it keeps full speed until it
@@ -1552,6 +1558,10 @@ class WindowsBackend(Backend):
         # created lazily the first time a shader background is set (see
         # _sync_shader_layer), so an app that never uses one pays nothing.
         self._d3d_shader: Any = None
+        # How finely the shader background renders here, measured (_render_scale).
+        self._bg_scale = ScaleCalibration()
+        self._bg_size_seen: tuple = ()
+        self._bg_size_since = 0.0
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -3375,13 +3385,7 @@ class WindowsBackend(Backend):
         # texture is then wrapped as a D2D bitmap and drawn as the backdrop below.
         shader_tex = None
         if isinstance(self._background, Shader) and self._d3d_shader is not None:
-            cw, ch = self._client_size_px()
-            scale = self._background.render_scale(self._dpi_scale)
-            shader_tex = self._d3d_shader.render_to_texture(
-                max(1, int(cw * scale)), max(1, int(ch * scale)), self._bg_clock,
-                _smoothstep(self._bg_fade), seed=self._bg_seeds.seed,
-                seed_prev=self._bg_seeds.prev, seed_mix=self._bg_seeds.mix,
-                pixel_scale=self._dpi_scale * scale)
+            shader_tex = self._render_shader_texture(now)
         # Both passes below (the UI bitmap and the frame itself) may draw shadows,
         # and neither may retarget the device context once its batch is open.
         self._prepare_shadows(front)
@@ -4259,6 +4263,48 @@ class WindowsBackend(Backend):
         dx, dy, dw, dh = _wallpaper_dest(float(cw), float(ch), float(iw), float(ih), bg.fit)
         dest = native.D2D1_RECT_F(dx, dy, dx + dw, dy + dh)
         native.rt_draw_bitmap(self._render_target, bitmap, dest, bg.opacity, None)
+
+    def _render_shader_texture(self, now: float) -> Any:
+        """Render the shader background for this frame at the scale measured
+        for this machine (_render_scale): when the scene or the settled size
+        is new, a few frames render every level, timed to the GPU's end, and
+        show the finest; then the chosen one stays."""
+        d3d, bg, cal = self._d3d_shader, self._background, self._bg_scale
+        cw, ch = self._client_size_px()
+        base = bg.render_scale(self._dpi_scale)
+        size = (cw, ch, self._dpi_scale)
+        if size != self._bg_size_seen:
+            self._bg_size_seen, self._bg_size_since = size, now
+        if now - self._bg_size_since >= _BG_SCALE_SETTLE and d3d.settled:
+            cal.begin((id(bg), size))
+        args = (self._bg_clock, _smoothstep(self._bg_fade))
+        kwargs = dict(seed=self._bg_seeds.seed, seed_prev=self._bg_seeds.prev,
+                      seed_mix=self._bg_seeds.mix)
+
+        def dims(level: float) -> tuple:
+            scale = base * level
+            return max(1, int(cw * scale)), max(1, int(ch * scale)), self._dpi_scale * scale
+        if not cal.measuring:
+            w, h, px = dims(cal.factor)
+            return d3d.render_to_texture(w, h, *args, pixel_scale=px, **kwargs)
+        d3d.keep_sizes(True)
+        shown = None
+        for level in reversed(cal.levels):           # the finest last: it is shown
+            w, h, px = dims(level)
+            tex, ms = d3d.timed_render(w, h, *args, pixel_scale=px, **kwargs)
+            if ms is not None:
+                cal.record(level, ms)
+            shown = tex
+        rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
+        if cal.frame_done(rate):
+            w, h, px = dims(cal.factor)
+            d3d.keep_sizes(False, current=(w, h))
+            # The finest level's texture went with the rest: show the chosen one.
+            shown = d3d.render_to_texture(w, h, *args, pixel_scale=px, **kwargs)
+            _logger.info("background scale %.2f (%s ms a frame by level, %d a second)",
+                        cal.factor, ", ".join(f"{lv}: {ms:.1f}" for lv, ms in sorted(cal.measured.items(), reverse=True)),
+                        rate)
+        return shown
 
     def _render_shader_backdrop(self, shader_tex: Any) -> None:
         """Composite the shader's rendered texture as the frame's backdrop. The
