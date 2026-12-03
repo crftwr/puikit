@@ -2994,25 +2994,60 @@ def test_shadow_runs_fill_shelves_and_a_full_buffer_takes_none():
     assert buffer.next_y == 40                                                      # nothing taken
 
 
-def test_a_full_shadow_buffer_starts_over_and_keeps_the_runs_it_placed(monkeypatch):
-    """A list whose runs do not fit beside those kept starts the buffer over
-    with its own runs, and those are kept for the next list (they were once
-    put in the dict the buffer had just dropped)."""
+def _shelf_backend(monkeypatch, size):
+    """A backend with a text buffer of ``size`` and no device: new runs are
+    recorded, not drawn."""
     from puikit.backends.windows_backend import _TextBuffer
     be = WindowsBackend.__new__(WindowsBackend)
     be._base_w, be._base_h = 10.0, 20.0
     buffer = _TextBuffer()
-    buffer.size = (100, 60)
-    monkeypatch.setattr(be, "_draw_new_runs", lambda buffer, new: None)
+    buffer.size = size
+    drawn = []
+    monkeypatch.setattr(be, "_draw_new_runs",
+                        lambda buffer, new: drawn.append(sorted({k[4][0][2] for _i, _s, k, _slot in new})))
+    return be, buffer, drawn
+
+
+def _shelf_plan(texts, w=100):
     style = Style(fg=(1, 1, 1))
-    plan = lambda texts: [((("text", 0.0, float(i), t, style),), (0, i * 20, 100, i * 20 + 20))
-                          for i, t in enumerate(texts)]
-    assert be._cache_text_runs(buffer, object(), plan(["a", "b"]))
-    assert len(buffer.cache) == 2
-    assert be._cache_text_runs(buffer, object(), plan(["c", "d"]))     # 4 rows of 20 > 60: over
-    assert set(k[4][0][2] for k in buffer.cache) == {"c", "d"}
-    assert be._cache_text_runs(buffer, object(), plan(["d", "c"]))     # both kept: no new run
-    assert buffer.next_y == 40
+    return [((("text", 0.0, float(i), t, style),), (0, i * 20, w, i * 20 + 20))
+            for i, t in enumerate(texts)]
+
+
+def _slot_of(buffer, text):
+    return next(slot for key, slot in buffer.cache.items() if key[4][0][2] == text)
+
+
+def test_a_full_shadow_buffer_empties_its_oldest_shelf_like_a_ring(monkeypatch):
+    """Scrolling on: the buffer is full, and the shelf this list draws nothing
+    out of and that was drawn from longest ago is emptied for the new run -
+    only that run is drawn, and the rest stay."""
+    be, buffer, drawn = _shelf_backend(monkeypatch, (100, 60))
+    assert be._cache_text_runs(buffer, object(), _shelf_plan(["a", "b"]))
+    assert be._cache_text_runs(buffer, object(), _shelf_plan(["b", "c"]))
+    assert be._cache_text_runs(buffer, object(), _shelf_plan(["c", "d"]))   # full: a's shelf goes
+    assert drawn == [["a", "b"], ["c"], ["d"]]
+    assert _slot_of(buffer, "d")[1] == 0 and buffer.next_y == 60
+    assert {k[4][0][2] for k in buffer.cache} == {"b", "c", "d"}
+    assert buffer.clear_bands == [(0, 20)]           # cleared before the next draw
+
+
+def test_a_shelf_this_list_draws_from_is_emptied_last(monkeypatch):
+    be, buffer, drawn = _shelf_backend(monkeypatch, (100, 40))
+    w50 = lambda texts: _shelf_plan(texts, w=50)
+    assert be._cache_text_runs(buffer, object(), w50(["a", "b"]))           # shelf 0
+    assert be._cache_text_runs(buffer, object(), w50(["c", "d"]))           # shelf 1
+    assert be._cache_text_runs(buffer, object(), w50(["e", "a"]))           # a's shelf stays
+    assert _slot_of(buffer, "e") == (0, 20, 50, 20) and _slot_of(buffer, "a") == (0, 0, 50, 20)
+    assert be._cache_text_runs(buffer, object(), w50(["f", "e", "b"]))      # room beside e
+    assert _slot_of(buffer, "f") == (50, 20, 50, 20)
+    assert drawn == [["a", "b"], ["c", "d"], ["e"], ["f"]]
+
+
+def test_runs_that_do_not_fit_even_after_starting_over_are_paged(monkeypatch):
+    be, buffer, drawn = _shelf_backend(monkeypatch, (100, 40))
+    assert not be._cache_text_runs(buffer, object(), _shelf_plan(["a", "b", "c"]))
+    assert buffer.cache == {} and buffer.next_y == 0
 
 
 def test_a_shadow_buffer_its_runs_crowd_grows_twice_as_tall(monkeypatch):

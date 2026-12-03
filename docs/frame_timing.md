@@ -215,8 +215,13 @@ blurred: 20 ms of a 28 ms frame). These fixes followed:
   scrolling terminal, of ~330). Each slot holds its run's shadow and glyphs
   composed (source-over is associative), so the frame draws a run with one
   bitmap draw. A run is one row's text, cut to its clip and to the window. A
-  full atlas starts over with the list's runs; when those alone fill over
-  half of it, it grows twice as tall (up to Direct2D's 16384 px and 256 MB).
+  full atlas empties one shelf (a band of slots) at a time, the one the list
+  draws least out of and longest unused, clears its band and puts the new
+  runs there: scrolling on through a long text it is a ring of shelves (one
+  shelf emptied a frame, 0.3 ms). It starts over only when that cannot make
+  room, and grows twice as tall when the list's runs alone fill over half of
+  it (up to Direct2D's 16384 px and 256 MB). Starting over every time it
+  filled (every 2.4 s of a scroll) cost a frame 33-46 ms, up to 300.
 
 | terminal with the drop shadow | key to shown p50 / p90 | skipped | UI bitmap p50 |
 |---|---|---|---|

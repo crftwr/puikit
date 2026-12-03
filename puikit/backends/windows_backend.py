@@ -332,12 +332,17 @@ class _TextBuffer:
     were set for.
 
     Runs stay from frame to frame (_cache_text_runs): ``cache`` maps a run's
-    key (_run_key) to its slot, filled in ``shelves`` (``[y, height, x used]``)
-    down to ``next_y``; a slot is never reused, and a full buffer starts over
-    (``clear``: both bitmaps are cleared before the next draw)."""
+    key (_run_key) to its slot, in ``shelves`` - ``[y, height, x used, the
+    frame it was last drawn from, its runs' keys]``, ``shelf_at`` by y - down
+    to ``next_y``. A full buffer empties the shelf least used (_evict_shelves):
+    the one with the fewest runs this frame draws, the longest unused of
+    those, its band cleared before the next draw (``clear_bands``); it starts
+    over only when that does not make room (``clear``: both bitmaps are
+    cleared before the next draw). ``frame`` counts the lists placed."""
 
     __slots__ = ("dc", "bitmap", "size", "shadow", "blur", "tint", "params",
-                 "front", "start", "placed", "cache", "shelves", "next_y", "clear", "final")
+                 "front", "start", "placed", "cache", "shelves", "next_y", "clear", "final",
+                 "shelf_at", "clear_bands", "frame")
 
     def __init__(self) -> None:
         self.dc: Any = None
@@ -355,13 +360,18 @@ class _TextBuffer:
         self.placed: dict = {}
         self.cache: dict = {}
         self.shelves: list = []
+        self.shelf_at: dict = {}
+        self.clear_bands: list = []
         self.next_y = 0
+        self.frame = 0
         self.clear = True
 
     def forget(self, clear: bool = True) -> None:
         """Drop the runs kept (``clear``: what is in the bitmaps goes too)."""
         self.cache = {}
         self.shelves = []
+        self.shelf_at = {}
+        self.clear_bands = []
         self.next_y = 0
         self.clear = clear
 
@@ -3706,7 +3716,10 @@ class WindowsBackend(Backend):
         brings one in, and the rest are where they were. A full buffer starts
         over with this list's runs. False when even they do not fit: the
         caller pages them (_pack_text_page)."""
+        buffer.frame += 1
+        frame = buffer.frame
         placed: dict = {}
+        hits: dict = {}                 # index -> (step, key), for _evict_shelves
         missing: list = []
         cache = buffer.cache
         for index, step in enumerate(plan):
@@ -3717,19 +3730,22 @@ class WindowsBackend(Backend):
                     missing.append((index, step, key))
                 else:
                     placed[index] = slot
+                    hits[index] = (step, key)
         if missing:
-            new = self._allocate_runs(buffer, missing)
+            new = self._allocate_runs(buffer, missing, frame)
+            if new is None:
+                new = self._evict_shelves(buffer, missing, placed, hits, frame)
             if new is None:
                 buffer.forget()
                 placed = {}
                 missing = [(index, step, self._run_key(step)) for index, step in enumerate(plan) if step]
-                new = self._allocate_runs(buffer, missing)
+                new = self._allocate_runs(buffer, missing, frame)
                 # This list's runs alone take over half of it: little room is
-                # left for the runs of the lists after it, and it would start
-                # over again soon - grow it, while there is room to.
+                # left for the runs of the lists after it - grow it, while there
+                # is room to.
                 while (new is None or buffer.next_y > buffer.size[1] // 2) and self._grow_text_buffer():
                     buffer = self._text_buffer
-                    new = self._allocate_runs(buffer, missing)
+                    new = self._allocate_runs(buffer, missing, frame)
                 if new is None:
                     buffer.forget()
                     return False
@@ -3738,8 +3754,46 @@ class WindowsBackend(Backend):
             for index, _step, key, slot in new:
                 placed[index] = slot
                 cache[key] = slot
+        shelves, shelf_at = buffer.shelves, buffer.shelf_at
+        for slot in placed.values():
+            i = shelf_at.get(slot[1])
+            if i is not None:
+                shelves[i][3] = frame
         buffer.front, buffer.start, buffer.placed = front, 0, placed
         return True
+
+    def _evict_shelves(self, buffer: "_TextBuffer", missing: list, placed: dict,
+                       hits: dict, frame: int) -> "list | None":
+        """Make room for ``missing`` by emptying shelves, one at a time, least
+        used first: the fewest runs this list draws out of it, then the longest
+        unused. A run this list draws out of an emptied shelf joins
+        ``missing`` (and leaves ``placed``), to be drawn again. Scrolling on
+        through a long text, the shelf emptied is the oldest, and the buffer is
+        a ring of shelves. None when even every shelf emptied leaves no room
+        (a run taller than any shelf)."""
+        shelves = buffer.shelves
+        used = {key for _step, key in hits.values()}
+        order = sorted(range(len(shelves)), key=lambda i: (len(shelves[i][4] & used), shelves[i][3]))
+        for i in order:
+            shelf = shelves[i]
+            if not shelf[4]:
+                continue
+            gone = shelf[4]
+            for key in gone:
+                buffer.cache.pop(key, None)
+            if gone & used:
+                for index, (step, key) in list(hits.items()):
+                    if key in gone:
+                        del hits[index]
+                        del placed[index]
+                        missing.append((index, step, key))
+                used -= gone
+            shelf[2], shelf[4] = 0, set()
+            buffer.clear_bands.append((shelf[0], shelf[1]))
+            new = self._allocate_runs(buffer, missing, frame)
+            if new is not None:
+                return new
+        return None
 
     def _grow_text_buffer(self) -> bool:
         """Make the text buffer twice as tall, empty, if Direct2D's limit and
@@ -3758,12 +3812,12 @@ class WindowsBackend(Backend):
         self._ensure_text_buffer()
         return True
 
-    def _allocate_runs(self, buffer: "_TextBuffer", missing: list) -> "list | None":
+    def _allocate_runs(self, buffer: "_TextBuffer", missing: list, frame: int = 0) -> "list | None":
         """Slots for ``missing`` (``(index, step, key)``), tallest first, in the
         buffer's shelves after what they hold; None (and nothing taken) when
         they do not all fit. Runs with one key share a slot."""
         width, height = buffer.size
-        shelves = [list(shelf) for shelf in buffer.shelves]
+        shelves = [[*shelf[:4], set(shelf[4])] for shelf in buffer.shelves]
         next_y = buffer.next_y
         out: list = []
         seen: dict = {}
@@ -3776,15 +3830,18 @@ class WindowsBackend(Backend):
                     if h <= shelf[1] and shelf[2] + w <= width:
                         slot = (shelf[2], shelf[0], w, h)
                         shelf[2] += w
+                        shelf[4].add(key)
                         break
                 else:
                     if next_y + h > height:
                         return None
-                    shelves.append([next_y, h, w])
+                    shelves.append([next_y, h, w, frame, {key}])
                     slot = (0, next_y, w, h)
                     next_y += h
                 seen[key] = slot
             out.append((index, step, key, slot))
+        for i in range(len(buffer.shelves), len(shelves)):
+            buffer.shelf_at[shelves[i][0]] = i
         buffer.shelves, buffer.next_y = shelves, next_y
         return out
 
@@ -3798,9 +3855,19 @@ class WindowsBackend(Backend):
         buffer.clear = False
         slots: dict = {}
         native.rt_begin_draw(dc)
+        native.rt_set_transform(dc, identity)
         if clear:
-            native.rt_set_transform(dc, identity)
             native.rt_clear(dc, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
+        else:
+            # Emptied shelves, whole: the blur of a run beside one must not
+            # read what the runs it held left there.
+            width = buffer.size[0]
+            for y, h in buffer.clear_bands:
+                native.rt_push_axis_aligned_clip(dc, native.D2D1_RECT_F(0, y, width, y + h),
+                                                 native.D2D1_ANTIALIAS_MODE_ALIASED)
+                native.rt_clear(dc, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
+                native.rt_pop_axis_aligned_clip(dc)
+        buffer.clear_bands = []
         for _index, (commands, rect), key, slot in new:
             if key not in slots:
                 slots[key] = slot
