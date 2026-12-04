@@ -66,7 +66,7 @@ The same contract on every backend, each in its own means:
 | `input_pending` (a key, button or wheel waits; pointer moves never count) | peeks the app's queue | `PeekMessage` | the rest of the batch being handled, and the queue | VT: reads what the terminal sent, kept in order; curses: one character, pushed back (a mouse report does not count: telling a move takes it off the queue) |
 | `call_later(0)` (after the input waiting) | a zero-delay `NSTimer` | the loop's own list, run when no input waits | queued behind the events | the loop's own list, run before it waits again |
 | `call_later(d)` | `NSTimer` | `WM_TIMER` | a timer thread queues it | the loop's wait cut short (`_loop_timers`) |
-| Animation ticks | 60 Hz timer | 60 Hz, paced by the loop | 30 Hz ticker thread | every 50 ms by the clock |
+| Animation ticks | 60 Hz timer | 60 Hz, paced by the loop | 60 Hz ticker thread, by the clock | every 50 ms by the clock |
 
 **Where they differ, and why** - a difference without a reason is a bug:
 
@@ -108,15 +108,22 @@ The same contract on every backend, each in its own means:
 - **Frames dropped.** The terminal writes each frame before going on, so none
   waits to be dropped; the others hand a frame to a thread or a process that
   may be busy, and keep only the newest.
-- **Tick rates.** 60 Hz where the OS draws locally; 30 Hz on the web, chosen
-  so a perpetual animation would not saturate the socket and starve input
-  (frames may cross a network link to a remote browser; since the sender
-  thread, a frame not sent is replaced instead); 50 ms in a terminal, the
-  cadence the curses backend always had (each tick is terminal output).
-  Android has the web's 30 Hz by inheritance, not by choice: a frame there
-  costs its JSON both ways (a terminal's: ~10 ms to write, ~8 to parse), so
-  60 would double that during an animation. To be weighed again once those
-  costs are down, against a tick paced by the display (Choreographer).
+- **Tick rates.** 60 Hz on every GUI backend; 50 ms in a terminal, the
+  cadence the curses backend always had (each tick is terminal output). The
+  web and Android ticked at 30 until December 2026, chosen so a perpetual
+  animation would not saturate the socket and starve input. That reason went
+  with the sender thread (a frame not yet sent is replaced by the newer one,
+  at most two are in flight) and with pieces (a frame sends only what the page
+  does not hold), so they tick at 60 as the desktop does. The ticker keeps to
+  the clock: a tick that comes late does not bring the missed ones after it.
+  Measured with a spinner that changes on every tick while XeFM takes a key
+  every 30 ms: 60.0 ticks a second arrive on both (gap p50 16.7 ms, p90 21 ms
+  while keys arrive, 17-20 ms without), and a key reaches the screen as soon
+  as it did at 30 (web, key to drawn: p50 10-13 ms, p90 17-18, as without the
+  spinner; Android emulator, key to present: p50 20-22 ms, p90 29, as without).
+  On Android a key's frame finishes drawing later (p50 8-12 ms against 5-6
+  at 30), since it waits behind the tick's frame for the next refresh, but it
+  is presented at the same refresh.
 - **Until December 2026** the web, Android and terminal backends had no
   `call_later` of their own: the base class's ran at the next animation tick,
   so a frame Panel put off behind input waited up to 33 ms (web, Android) or
@@ -577,7 +584,6 @@ are as they will be - reasons above that rest on measurements taken before:
 
 - Whether Windows' render thread still pays, against drawing on the UI
   thread.
-- Android's tick rate (30 Hz by inheritance; above).
 - Android's one buffer a refresh, on a real device: there a frame's GPU work
   is cheap, and posting every frame as it arrives may show the newest one a
   little sooner (the paced one waits for the refresh to start drawing).
@@ -587,7 +593,6 @@ are as they will be - reasons above that rest on measurements taken before:
   posts in the probe above. XeFM Pocket's views share one draw thread, so
   that wait holds up the other windows' frames. Find which windows draw
   while not shown, and whether they should.
-- The web's 30 Hz, now that a frame not sent is replaced.
 - macOS paints the post effect's scanlines, vignette and roll band into the
   UI raster itself (AppKit's layer content filters drop custom CIFilters), so
   every tick of a roll sweep rasterizes the whole UI again. Windows, the web

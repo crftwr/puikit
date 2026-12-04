@@ -1401,11 +1401,14 @@ class WebBackend(Backend):
                 self._tick_callbacks.append(callback)
             self._ensure_ticker()
 
-    # 30 fps: smooth enough for a spinner / caret blink / geometry transition,
-    # but half the full-frame re-render + WebSocket traffic of 60 fps — a
-    # perpetual animation (a busy indicator) must not saturate the socket and
-    # starve input (see the coalescing in _drain).
-    _TICK_INTERVAL = 1 / 30.0
+    # 60 a second, as the desktop backends tick. It was 30, so a perpetual
+    # animation would not saturate the socket and starve input; since frames
+    # go through the sender thread, at most two in flight and a frame not yet
+    # sent replaced by the newer one, the frames sent keep to what the link and
+    # the page take, and they are pieces the page mostly holds already
+    # (xefm#1034). Android ticks the same. Ticks waiting in the queue are
+    # coalesced (_drain).
+    _TICK_INTERVAL = 1 / 60.0
 
     def _ensure_ticker(self) -> None:
         # Under _tick_lock, which _tick_loop holds when it decides to exit and
@@ -1417,17 +1420,23 @@ class WebBackend(Backend):
         self._ticker.start()
 
     def _tick_loop(self) -> None:
-        # Enqueue a tick sentinel at ~60fps while callbacks remain; the loop
-        # thread runs them (they re-render), so ticks never touch the UI state
-        # off-thread. Exits once the list drains, and is restarted on the next
-        # request_animation_ticks.
+        # Enqueue a tick sentinel every _TICK_INTERVAL by the clock while
+        # callbacks remain; the loop thread runs them (they re-render), so ticks
+        # never touch the UI state off-thread. Exits once the list drains, and
+        # is restarted on the next request_animation_ticks. A tick that comes
+        # late does not bring the missed ones after it.
+        due = time.monotonic()
         while not self._quit:
             with self._tick_lock:
                 if not self._tick_callbacks:
                     self._ticker = None
                     return
             self._queue.put(_TICK)
-            time.sleep(self._TICK_INTERVAL)
+            due += self._TICK_INTERVAL
+            now = time.monotonic()
+            if due <= now:
+                due = now + self._TICK_INTERVAL
+            time.sleep(due - now)
 
     def _stop_ticker(self) -> None:
         with self._tick_lock:
@@ -1592,7 +1601,7 @@ class WebBackend(Backend):
         """A call queued with the events, as call_on_main_thread queues one:
         ``0`` now, behind the input already queued (Panel's frame put off
         behind input runs right after it), a delay from a timer thread at its
-        deadline - not at the next 30 Hz animation tick, as the base class's
+        deadline - not at the next animation tick, as the base class's
         fallback would. UI-thread-only."""
         self._assert_ui_thread("call_later")
         state = {"cancelled": False, "timer": None}
