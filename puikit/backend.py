@@ -706,6 +706,16 @@ class Backend(ABC):
         only paint the thin bar itself, ignore it (the row already shows the
         surface around it)."""
 
+    def draw_block(self, block: Any, x: float, y: float) -> None:
+        """Draw a recorded block (``DrawContext.draw_block``) with its top-left
+        at (``x``, ``y``): what its build drew there. This draws it as the
+        plain calls it was recorded from; a backend may do better with one
+        (keep what it makes of it in ``block.backend_data``) as long as what is
+        drawn is the same. ``block.ops`` are ``(name, args, kwargs)`` of
+        ``fill_rect`` and ``draw_text`` calls, x and y from the block's
+        top-left; ``block.size`` is its extent."""
+        block.expand(self, x, y)
+
     @abstractmethod
     def fill_rect(self, x: float, y: float, w: float, h: float, style: Style = DEFAULT_STYLE,
                   *, opacity: float | None = None) -> None:

@@ -162,6 +162,9 @@ _STYLE_MEMO_MAX = 4096
 #: drawn over them (DrawContext._painted_under); a viewer's bars and a page of
 #: code rows fit, and a pathological widget only loses the automatic case.
 _FILL_MEMORY = 256
+#: Blocks a Panel keeps recorded (DrawContext.draw_block), the least recently
+#: drawn dropped first: a few screens of rows.
+_BLOCK_MEMORY = 4096
 
 #: Least opacity a *mark* -- a selection, a search hit -- keeps over a scene
 #: (DrawContext.fill_mark). At the surface opacity the scene shows through a
@@ -189,6 +192,87 @@ def _auto_ink_target(attr: TextAttribute) -> float:
     if attr & TextAttribute.BOLD:
         return LC_LARGE
     return LC_BODY
+
+
+class _Block:
+    """A recorded block (DrawContext.draw_block): the backend calls its build
+    made, as ``(name, args, kwargs)`` with x and y from the block's top-left,
+    its size, and the flat fills it painted (for auto-ink, from its top-left).
+    A backend's ``draw_block`` may keep what it makes of one on it
+    (``backend_data``), keyed as it likes."""
+
+    __slots__ = ("ops", "size", "fills", "backend_data", "replayable")
+
+    def __init__(self, ops: tuple, size: "tuple[float, float]", fills: tuple,
+                 replayable: bool = True) -> None:
+        self.ops = ops
+        self.size = size
+        self.fills = fills
+        self.backend_data: dict = {}
+        #: False when its build drew more than fills and text: those calls
+        #: are kept as made (``raw``), and the block is drawn by its build.
+        self.replayable = replayable
+
+    def expand(self, backend: Any, x: float, y: float) -> None:
+        """Draw it at (x, y) as the plain calls it was recorded from."""
+        for name, args, kwargs in self.ops:
+            if name.startswith("raw:"):
+                getattr(backend, name[4:])(*args, **kwargs)
+            else:
+                getattr(backend, name)(x + args[0], y + args[1], *args[2:], **kwargs)
+
+
+class _BlockCapture:
+    """Stands in for the backend while a block is recorded: the drawing calls
+    a block may make are kept, from its top-left; anything else (measuring,
+    attributes) is the real backend's."""
+
+    def __init__(self, backend: Any, x: float, y: float) -> None:
+        self._real = backend
+        self._x, self._y = x, y
+        self.ops: list = []
+
+    def fill_rect(self, x, y, w, h, style=DEFAULT_STYLE, **kwargs) -> None:
+        self.ops.append(("fill_rect", (x - self._x, y - self._y, w, h, style), kwargs))
+
+    def draw_text(self, x, y, text, style=DEFAULT_STYLE) -> None:
+        self.ops.append(("draw_text", (x - self._x, y - self._y, text, style), {}))
+
+    #: Backend calls that draw, which a block may not replay moved.
+    _DRAWS = ("draw_", "fill_", "push_", "pop_", "begin_", "end_")
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._real, name)
+        if callable(attr) and name.startswith(self._DRAWS):
+            # Drawn by the build, in order, but not something to replay: kept
+            # as made, and the block is not reused.
+            self.replayable = False
+
+            def keep(*args, **kwargs):
+                self.ops.append(("raw:" + name, args, kwargs))
+            return keep
+        return attr
+
+    replayable = True
+
+
+class _BlockPen:
+    """What a block's build draws with: the context's own calls, from the
+    block's top-left."""
+
+    __slots__ = ("_ctx", "_x", "_y")
+
+    def __init__(self, ctx: "DrawContext", x: float, y: float) -> None:
+        self._ctx, self._x, self._y = ctx, x, y
+
+    def fill_rect(self, x, y, w, h, style=DEFAULT_STYLE, **kwargs) -> None:
+        self._ctx.fill_rect(self._x + x, self._y + y, w, h, style, **kwargs)
+
+    def draw_text(self, x, y, text, style=DEFAULT_STYLE, **kwargs) -> None:
+        self._ctx.draw_text(self._x + x, self._y + y, text, style, **kwargs)
+
+    def measure_text(self, text, style=DEFAULT_STYLE) -> float:
+        return self._ctx.measure_text(text, style)
 
 
 class DrawContext:
@@ -1101,6 +1185,82 @@ class DrawContext:
                 opacity=opacity,
             )
 
+    def draw_block(self, key: Any, x: float, y: float, size: "tuple[float, float]",
+                   build: "Callable[[Any], None]") -> None:
+        """Draw a *block*: what ``build`` draws, at (``x``, ``y``), recorded the
+        first time and drawn as recorded after, for something a widget draws
+        the same way again and again - a terminal's row, a list's row.
+
+        ``build(b)`` draws the block through ``b``, which takes ``fill_rect``,
+        ``draw_text`` (keywords and all) and ``measure_text`` as this context
+        does, its coordinates from the block's top-left. ``size`` is the
+        block's extent. ``key`` names its content: two calls with equal keys
+        (from this widget, under the same theme and sizes) must draw the same
+        thing, so everything the drawing depends on belongs in it. Colours,
+        styles, fonts and sizes may mix freely within a block.
+
+        What is drawn is always what ``build`` would draw there; a backend
+        decides how (its own ``draw_block``: replaying the calls, or something
+        it kept of them), and a block it cannot do better with is drawn as
+        plain calls. ``build`` runs every time while the block is not wholly
+        inside this context, or while the arriving-text effect is running on
+        the widget (both change what its runs draw as)."""
+        w, h = size
+        panel = self._panel
+        rect = self._rect
+        inside = 0.0 <= x and x + w <= rect.w + 1e-6 and 0.0 <= y and y + h <= rect.h + 1e-6
+        if panel is None or not inside or not panel._text_unchanged(self._widget, self._text_variant):
+            build(_BlockPen(self, x, y))
+            return
+        stamp = panel._block_stamp(self)
+        if stamp != panel._blocks_stamp:
+            panel._blocks_stamp = stamp
+            panel._blocks.clear()
+        blocks = panel._blocks
+        full = (id(self._widget), self._background, self._translucent, key)
+        block = blocks.pop(full, None)
+        if block is not None and not block.replayable:
+            blocks[full] = block
+            build(_BlockPen(self, x, y))
+            return
+        recorded = block is None
+        if recorded:
+            block = self._record_block(x, y, w, h, build)
+            if len(blocks) >= _BLOCK_MEMORY:
+                del blocks[next(iter(blocks))]
+        blocks[full] = block                   # the most recently drawn last
+        ax, ay = rect.x + x, rect.y + y
+        draw = getattr(self._backend, "draw_block", None)
+        if not block.replayable:
+            block.expand(self._backend, ax, ay)   # its raw calls in their places
+        elif draw is not None:
+            draw(block, ax, ay)
+        else:
+            block.expand(self._backend, ax, ay)
+        if recorded:
+            return                             # its build noted its fills already
+        fills = self._fills
+        for x0, y0, x1, y1, bg in block.fills:
+            if len(fills) >= _FILL_MEMORY:
+                del fills[0]
+            fills.append((x + x0, y + y0, x + x1, y + y1, bg))
+
+    def _record_block(self, x: float, y: float, w: float, h: float,
+                      build: "Callable[[Any], None]") -> "_Block":
+        """Run ``build`` here with the backend's drawing calls captured, from
+        the block's top-left (draw_block)."""
+        real = self._backend
+        capture = _BlockCapture(real, self._rect.x + x, self._rect.y + y)
+        fills_before = len(self._fills)
+        self._backend = capture
+        try:
+            build(_BlockPen(self, x, y))
+        finally:
+            self._backend = real
+        fills = tuple((x0 - x, y0 - y, x1 - x, y1 - y, bg)
+                      for x0, y0, x1, y1, bg in self._fills[fills_before:])
+        return _Block(tuple(capture.ops), (w, h), fills, capture.replayable)
+
     def fill_mark(self, x: float, y: float, w: float, h: float, color: Color) -> None:
         """Fill a *mark* -- a selection, a search hit -- behind text about to be
         drawn over it in ``color`` (which that text then need not paint again, see
@@ -1888,6 +2048,10 @@ class Panel:
         self._text_anims: dict[int, float] = {}
         self._text_drawn_prev: set[int] = set()
         self._text_drawn_now: set[int] = set()
+        # Recorded blocks (DrawContext.draw_block): key -> _Block, oldest first,
+        # and what they were recorded under (_block_stamp).
+        self._blocks: dict[Any, "_Block"] = {}
+        self._blocks_stamp: Any = None
         # Content-level trigger, for a widget whose content ARRIVES while it
         # stays on screen (a log stream). Such a widget passes a monotonically
         # increasing ``anim_key`` per string; the Panel remembers the highest it
@@ -2962,6 +3126,32 @@ class Panel:
         self._text_drawn_now = set()
         self._text_seq.clear()
         self._text_row_ords.clear()
+
+    def _text_unchanged(self, widget: Any, variant: Any = None) -> bool:
+        """Whether every run ``widget`` draws this frame comes out of
+        :meth:`_text_transform` as it went in - no arriving-text effect running
+        on it - so a recorded block of its text may be drawn as recorded. Notes
+        the widget as drawn, as a run through _text_transform would."""
+        effect = self.text_effect
+        if effect is None or widget is None:
+            return True
+        animates = getattr(widget, "animates_text", None)
+        if animates is None:
+            animates = not getattr(widget, "wants_text_input", False)
+        if not animates:
+            return True
+        if variant is not None and textfx.merge(effect, variant) is None:
+            return True
+        wid = id(widget)
+        self._text_drawn_now.add(wid)
+        return wid not in self._text_anims and wid in self._text_drawn_prev
+
+    def _block_stamp(self, ctx: "DrawContext") -> Any:
+        """What a recorded block's resolved drawing depends on beyond its key:
+        the theme, measuring, the unit size, the surfaces' opacity."""
+        backend = self.backend
+        return (id(self.theme), _text._measure_epoch, backend.base_pixel_size,
+                getattr(backend, "surface_opacity", 1.0))
 
     def _text_transform(self, widget: Any, text: str, anim_key: Any = None,
                         variant: Any = None, grid: bool = True,
