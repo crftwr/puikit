@@ -148,6 +148,7 @@ from ._bg_seed import SceneSeed
 from . import _screen_mark
 from ._drop_policy import drop_operation_macos
 from ._metal import HAVE_METAL as _HAS_METAL, MetalBackground, PIXEL_FORMAT as _METAL_PIXEL_FORMAT
+from ._render_scale import ScaleCalibration
 
 try:
     from Quartz import CAMetalLayer, CATransaction
@@ -286,6 +287,9 @@ _DEFAULT_BG = (24, 24, 24)
 #:
 #: Seconds of no input before the animation starts slowing.
 _BG_IDLE_TIMEOUT = 15.0
+#: How long the drawable keeps a size before the background's scale is
+#: measured for it (_render_scale): not on every step of a resize.
+_BG_SCALE_SETTLE = 0.3
 #: Seconds the coast-down and the spin-up take. Long on purpose: at these spans the
 #: rate changes by under 0.2% of full speed per frame, which puts the change below
 #: the threshold where the eye reads it as the animation "doing" something. The
@@ -2125,6 +2129,11 @@ class MacOSBackend(Backend):
         self._container: Any = None
         self._metal: Any = None
         self._metal_layer: Any = None
+        # How finely the shader background renders here, measured (_render_scale).
+        self._bg_scale = ScaleCalibration()
+        self._bg_size_seen: tuple = ()
+        self._bg_size_since = 0.0
+        self._bg_contents_rect: Any = None
         # True for the span of a live window resize (delegate bracket). While set,
         # the GPU layer presents inside the resize's CA transaction — see
         # _on_live_resize — so the shader tracks the dragged edge instead of
@@ -3778,16 +3787,87 @@ class MacOSBackend(Backend):
         if self._metal is None or self._metal_layer is None:
             return True
         mark = time.perf_counter() if _BG_PROFILE else 0.0
-        drawn = self._metal.render_to_layer(self._metal_layer, self._bg_clock,
-                                            _smoothstep(self._bg_fade),
-                                            wait=self._in_live_resize,
-                                            seed=self._bg_seeds.seed,
-                                            seed_prev=self._bg_seeds.prev,
-                                            seed_mix=self._bg_seeds.mix,
-                                            pixel_scale=self._shader_pixel_scale)
+        fraction, changing = self._shader_fraction(bg, now)
+        if fraction is None:
+            return True                    # not measurable yet: the layer is hidden
+        layer = self._metal_layer
+        # While the fraction changes, the frame and the layer's contentsRect
+        # must land together: present inside the transaction that sets it,
+        # as a live resize does.
+        sync = changing or self._in_live_resize
+        if sync != bool(layer.presentsWithTransaction()):
+            layer.setPresentsWithTransaction_(sync)
+        if CATransaction is not None:
+            CATransaction.begin()
+            CATransaction.setDisableActions_(True)
+        try:
+            self._show_shader_part(fraction)
+            drawn = self._metal.render_to_layer(layer, self._bg_clock,
+                                                _smoothstep(self._bg_fade),
+                                                wait=sync,
+                                                seed=self._bg_seeds.seed,
+                                                seed_prev=self._bg_seeds.prev,
+                                                seed_mix=self._bg_seeds.mix,
+                                                pixel_scale=self._shader_pixel_scale * fraction,
+                                                fraction=fraction, force=changing)
+        finally:
+            if CATransaction is not None:
+                CATransaction.commit()
         if _BG_PROFILE:
             self._bg_profile_tick(time.perf_counter() - mark)
         return drawn
+
+    def _shader_fraction(self, bg: Any, now: float) -> "tuple[float | None, bool]":
+        """The fraction of its scale the scene renders at this frame, measured
+        for this machine (_render_scale), and whether it is changing (being
+        measured or eased). ``None``: a new scene not yet measurable, hidden.
+        Sets the layer's opacity as the measurement fades it in."""
+        cal, metal, layer = self._bg_scale, self._metal, self._metal_layer
+        size = layer.drawableSize()
+        key = (round(size.width), round(size.height))
+        if key != self._bg_size_seen:
+            self._bg_size_seen, self._bg_size_since = key, now
+        if now - self._bg_size_since >= _BG_SCALE_SETTLE and metal.settled:
+            cal.begin((id(bg), key), fade_in=cal.pending or cal.key[0] != id(bg), now=now)
+        rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
+        timings = metal.gpu_watch.take_timings()
+        metal.timed = cal.measuring
+        if cal.measuring:
+            decided = False
+            for f, ms in timings:
+                decided = cal.record(ms, rate, now, fraction=f) or decided
+            if not timings:
+                decided = cal.record(None, rate, now)
+            if decided:
+                a, b = cal.model or (0.0, 0.0)
+                logging.getLogger(__name__).info(
+                    "background scale %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
+                             cal.factor, a, b, cal.allowed)
+        opacity = cal.opacity(now)
+        if abs(float(layer.opacity()) - opacity) > 1e-3:
+            if CATransaction is not None:
+                CATransaction.begin()
+                CATransaction.setDisableActions_(True)
+            layer.setOpacity_(opacity)
+            if CATransaction is not None:
+                CATransaction.commit()
+        if cal.pending:
+            return None, False
+        fraction = cal.fraction(now)
+        return fraction, cal.measuring or abs(fraction - cal.factor) > 1e-4
+
+    def _show_shader_part(self, fraction: float) -> None:
+        """The layer shows the drawable's top-left part a frame of ``fraction``
+        draws (contentsRect is in unit coordinates from the bottom left), half
+        a pixel in from its far edges, past which the frame did not draw."""
+        size = self._metal_layer.drawableSize()
+        w, h = max(1.0, size.width), max(1.0, size.height)
+        fx = max(0.5, w * fraction - 0.5) / w
+        fy = max(0.5, h * fraction - 0.5) / h
+        rect = ((0.0, 1.0 - fy), (fx, fy))
+        if rect != self._bg_contents_rect:
+            self._bg_contents_rect = rect
+            self._metal_layer.setContentsRect_(rect)
 
     def _render_wallpaper(self, bg: Any) -> None:
         """Draw the wallpaper image under the display list, scaled into the live
@@ -4826,6 +4906,7 @@ class MacOSBackend(Backend):
             self._bg_rate = 1.0
             self._bg_fade = 1.0
             self._bg_seeds.background_set()
+            self._bg_scale.reset()          # measured again, faded in (_render_scale)
             self._bg_park_retries = 0
             self._bg_running = False
         # A shader draws on the GPU into its own layer beneath the UI, so it needs

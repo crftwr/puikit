@@ -125,19 +125,21 @@ class ScaleCalibration:
             return f0 + (f1 - f0) * t
         return self.factor
 
-    def record(self, ms: "float | None", rate: float, now: float) -> bool:
-        """This frame's render time at :meth:`fraction` (``None``: not known),
-        the scene drawn ``rate`` times a second. True once decided."""
+    def record(self, ms: "float | None", rate: float, now: float,
+               fraction: "float | None" = None) -> bool:
+        """A render's time at ``fraction`` (default :meth:`fraction`, this
+        frame's; a backend whose GPU times come back a frame or two later
+        passes the one they were for), or ``None`` for a frame with no time.
+        The scene is drawn ``rate`` times a second. True once decided."""
         if not self._measuring:
             return False
         self._frames += 1
-        if ms is not None and self._frames > WARM_FRAMES:
-            self._samples.append((self._current, ms))
         self.allowed = BUDGET * 1000.0 / max(1.0, rate)
-        if not self._samples:
-            if self._frames >= GIVE_UP_FRAMES:
+        if ms is None or self._frames <= WARM_FRAMES:
+            if not self._samples and self._frames >= GIVE_UP_FRAMES:
                 return self._decide(self._current, now)
-            return False
+            return False                  # nothing new to go by
+        self._samples.append((self._current if fraction is None else fraction, ms))
         a, b = self.model = fit(self._samples)
         if not self.fade_in:
             if len(self._samples) >= RESIZE_FRAMES:
