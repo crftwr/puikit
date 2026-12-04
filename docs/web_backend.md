@@ -279,7 +279,7 @@ redraws the latest frame, which was drawn without it.
   `render()` resizes the backing store to that and clears+paints in one call, so
   the canvas is never composited blank.
 - **Animation ticks** — `request_animation_ticks` is driven by a timer thread
-  that enqueues a tick sentinel at **30 fps** while callbacks remain; the
+  that enqueues a tick sentinel at **60 fps** (by the clock) while callbacks remain; the
   event-loop thread runs them (they re-render), so caret blink, the busy
   spinner, and geometry/color transitions animate. The ticker stops when the
   last callback unregisters. Because a tick re-renders and sends a whole frame,
@@ -303,7 +303,7 @@ its documented fallback and never calls a primitive this backend does not serve:
 | `background_shader` | on | a WebGL fragment shader behind the UI canvas (§6) |
 | `post_effects` | on | a WebGL CRT/phosphor pass composited over the frame (§6) |
 | `animation` | **off** | composited fade/scale apply immediately; geometry/blink still animate via `animation_ticks` |
-| `animation_ticks` | on | timer-driven re-render, 30 fps, coalesced |
+| `animation_ticks` | on | timer-driven re-render, 60 fps, coalesced |
 | `drag_and_drop` | **off** | no OS file drop-*in* |
 | `icons` | **off** | `draw_icon` falls back to a text/emoji glyph (no icon set bundled) |
 
