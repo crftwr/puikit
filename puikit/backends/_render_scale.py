@@ -111,6 +111,14 @@ class ScaleCalibration:
         self._ease, self._done_at = None, None
         self._current = MIN_FRACTION if fade_in else start
 
+    def restart(self) -> None:
+        """Measure the current key over again (the times so far could not be
+        trusted - a backend changing how it times frames)."""
+        if self._measuring:
+            self._frames, self._samples = 0, []
+            if self.fade_in:
+                self._current = MIN_FRACTION
+
     def fraction(self, now: float) -> float:
         """The fraction to render this frame."""
         if self._measuring:

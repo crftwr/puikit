@@ -4301,11 +4301,29 @@ class WindowsBackend(Backend):
         kwargs = dict(seed=self._bg_seeds.seed, seed_prev=self._bg_seeds.prev,
                       seed_mix=self._bg_seeds.mix, pixel_scale=self._dpi_scale * base * fraction,
                       fraction=fraction)
+        rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
         if not cal.measuring:
             return d3d.render_to_texture(*args, **kwargs)
-        tex, ms = d3d.timed_render(*args, **kwargs)
-        rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
-        if cal.record(ms, rate, now):
+        decided = False
+        if d3d.gpu_times is not False:
+            # GPU times read back frames later: nothing waits for the GPU.
+            tex = d3d.gpu_timed_render(*args, tag=fraction, **kwargs)
+            times = d3d.take_gpu_times()
+            if d3d.gpu_times is False:
+                # This device gives none (a VMware guest): measure again,
+                # timing each frame to the GPU's end instead.
+                cal.restart()
+            else:
+                for f, ms in times:
+                    decided = cal.record(ms, rate, now, fraction=f) or decided
+                if not times:
+                    decided = cal.record(None, rate, now)
+        else:
+            # Timed to the GPU's end, waiting for it - on the render thread
+            # where there is one, else on this one (a build with the GIL).
+            tex, ms = d3d.timed_render(*args, **kwargs)
+            decided = cal.record(ms, rate, now)
+        if decided:
             a, b = cal.model or (0.0, 0.0)
             _logger.info("background scale %.2f of %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
                          cal.factor, base, a, b, cal.allowed)

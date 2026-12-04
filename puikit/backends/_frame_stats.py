@@ -89,6 +89,8 @@ class GpuTimer:
         self._free: list[tuple] = []
         self._pending: collections.deque = collections.deque()
         self._open: tuple | None = None
+        self._tags: collections.deque = collections.deque()   # begin()'s tags, in order
+        self._open_tag: Any = None
         self.inflight = 0
         #: Why frames gave no GPU time: skipped (ring full), notready, disjoint, badts.
         self.misses: collections.Counter = collections.Counter()
@@ -106,13 +108,17 @@ class GpuTimer:
             raise OSError(f"CreateQuery failed: 0x{hr & 0xFFFFFFFF:08x}")
         return self._native.ComPtr(out.value)
 
-    def begin(self) -> None:
+    def begin(self, tag: Any = None) -> bool:
+        """Open a frame (``tag`` comes back with its time, collect_tagged);
+        False when the ring is full of frames still on the GPU."""
         if self._open is not None or not self._free:
             self.misses["skipped"] += 1     # the ring is full of frames still on the GPU
-            return
+            return False
+        self._open_tag = tag
         disjoint, start, _end = self._open = self._free.pop()
         self._ctx.call(_IDX_CTX_BEGIN, None, [ctypes.c_void_p], disjoint.addr)
         self._ctx.call(_IDX_CTX_END, None, [ctypes.c_void_p], start.addr)
+        return True
 
     def end(self) -> None:
         if self._open is None:
@@ -121,6 +127,7 @@ class GpuTimer:
         self._ctx.call(_IDX_CTX_END, None, [ctypes.c_void_p], end.addr)
         self._ctx.call(_IDX_CTX_END, None, [ctypes.c_void_p], disjoint.addr)
         self._pending.append(self._open)
+        self._tags.append(self._open_tag)
         self._open = None
 
     def _get(self, query: Any, data: Any) -> bool:
@@ -135,7 +142,12 @@ class GpuTimer:
         return hr == _S_OK
 
     def collect(self) -> list[float]:
-        done = []
+        return [ms for _tag, ms in self.collect_tagged() if ms is not None]
+
+    def collect_tagged(self) -> "list[tuple[Any, float | None]]":
+        """``(tag, ms)`` of the frames that finished, in order; ``ms`` None
+        for one the GPU gave no time for (disjoint, a bad timestamp)."""
+        done: list = []
         while self._pending:
             disjoint, start, end = self._pending[0]
             dj, t0, t1 = _Disjoint(), ctypes.c_uint64(), ctypes.c_uint64()
@@ -144,15 +156,19 @@ class GpuTimer:
                 break
             ok = self._get(start, t0) and self._get(end, t1)
             self._pending.popleft()
+            tag = self._tags.popleft() if self._tags else None
             self._free.append((disjoint, start, end))
             if not ok:
                 self.misses["notready"] += 1
+                done.append((tag, None))
             elif dj.Disjoint or not dj.Frequency:
                 self.misses["disjoint"] += 1
+                done.append((tag, None))
             elif t1.value < t0.value:
                 self.misses["badts"] += 1
+                done.append((tag, None))
             else:
-                done.append((t1.value - t0.value) * 1000.0 / dj.Frequency)
+                done.append((tag, (t1.value - t0.value) * 1000.0 / dj.Frequency))
         #: Frames submitted and not yet finished on the GPU, as this frame starts.
         self.inflight = len(self._pending)
         return done
@@ -162,6 +178,7 @@ class GpuTimer:
             for query in queries:
                 query.release()
         self._free, self._pending, self._open = [], collections.deque(), None
+        self._tags.clear()
         self._ctx.release()
 
 
