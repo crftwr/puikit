@@ -759,7 +759,7 @@
   const IDLE_S = 15, RAMP_DOWN_S = 40, RAMP_UP_S = 15, SEED_BLEND_S = 6, DEFAULT_FPS = 60;
 
   // Input on the page: the background wakes (or keeps going), and so do the
-  // post effect's roll and flicker.
+  // post effect's roll.
   const activity = {
     last: performance.now(),
     listeners: [],
@@ -1392,7 +1392,7 @@
   //
   // A full-frame effect composited over everything: it samples the shader
   // background canvas and the UI canvas as textures, blends them, and applies
-  // the CRT look (bloom, scanlines, vignette, tint, glow, roll, flicker) to its
+  // the CRT look (bloom, scanlines, vignette, tint, glow, roll) to its
   // own canvas on top. That canvas is pointer-events:none, so input still
   // reaches the UI canvas beneath it.
 
@@ -1406,52 +1406,87 @@
   const FX_VERT =
     "#version 300 es\nin vec2 p; out vec2 vUV;" +
     "void main(){ vUV = p*0.5+0.5; gl_Position = vec4(p,0.0,1.0); }";
+  // The look is macOS's (xefm#1034), whose colour stages are Core Image's
+  // built-in filters, so the others match them: on the UI only, in linear
+  // light - CIColorMonochrome (the luma, Rec. 709, overlaid with the tint),
+  // CIColorControls (contrast about 0.5, then saturation about the luma, then
+  // brightness added) and CIBloom (the brighter of the frame and a Gaussian
+  // blur of it, radius as sigma, times the intensity). Then the UI over the
+  // background, then macOS's layers over both: dark rows 2 pt in 4 from the
+  // top, a vignette on an ellipse fitting the window (clear to 0.55 of the
+  // half-extent, darkest at 1.45), and the roll band (144 pt, brightest 85 %
+  // down it). Flicker is not drawn (macOS draws none).
   const FX_FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D uUI;
 uniform sampler2D uBg;
-uniform vec2 uRes;
-uniform float uTime;
-uniform vec3 uTint;
+uniform vec2 uRes;           // pixels
+uniform float uDpr;          // pixels a point
+uniform vec3 uTint;          // linear
 uniform float uHasTint, uHasBg;
-uniform vec2 uBgPart;      // the canvas's part the scene is in (bg.part)
+uniform vec2 uBgPart;        // the canvas's part the scene is in (bg.part)
 uniform float uBgOpacity;
-uniform float uBloom, uScanline, uVignette, uGlow, uFlicker, uRoll;
+uniform vec3 uControls;      // contrast, saturation, brightness (glow); 1, 1, 0 for none
+uniform float uBloom, uBloomRadius, uScanline, uVignette;
+uniform float uRollTop, uRollAlpha;   // the band's top (points from the top), its peak alpha
+uniform vec3 uRollColor;
 in vec2 vUV;
 out vec4 outColor;
-const vec3 LUMA = vec3(0.299, 0.587, 0.114);
-vec3 frameAt(vec2 uv) {
+const vec3 L709 = vec3(0.2125, 0.7154, 0.0721);
+vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+vec3 toSrgb(vec3 l) { l = clamp(l, 0.0, 1.0);
+  return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l)); }
+// The UI's colour at uv, graded, linear and premultiplied.
+vec4 graded(vec2 uv) {
   vec4 ui = texture(uUI, uv);
-  vec3 bg = uHasBg > 0.5 ? texture(uBg, uv * uBgPart).rgb * uBgOpacity : vec3(0.094);
-  return mix(bg, ui.rgb, ui.a);
+  vec3 c = toLin(ui.rgb);
+  if (uHasTint > 0.5) {
+    float l = dot(c, L709);
+    c = mix(2.0 * l * uTint, 1.0 - 2.0 * (1.0 - l) * (1.0 - uTint), step(0.5, l));
+  }
+  c = (c - 0.5) * uControls.x + 0.5;
+  float l2 = dot(c, L709);
+  c = l2 + uControls.y * (c - l2) + uControls.z;
+  return vec4(c * ui.a, ui.a);
 }
 void main() {
   vec2 uv = vUV;
-  vec3 col = frameAt(uv);
-  if (uBloom > 0.0) {
-    vec3 b = vec3(0.0);
+  vec4 ui = graded(uv);
+  if (uBloom > 0.0 && uBloomRadius > 0.0) {
+    // A Gaussian of sigma = radius, from three rings of eight taps.
+    vec4 sum = ui * 0.2;
+    float wsum = 0.2;
     vec2 px = 1.0 / uRes;
-    for (int i = 0; i < 8; i++) {
-      float a = float(i) / 8.0 * 6.2831853;
-      vec2 o = vec2(cos(a), sin(a));
-      b += max(frameAt(uv + o * px * 3.0) - 0.55, 0.0);
-      b += max(frameAt(uv + o * px * 6.0) - 0.55, 0.0);
+    for (int r = 1; r <= 3; r++) {
+      float d = float(r) * 0.75 * uBloomRadius;
+      float w = exp(-d * d / (2.0 * uBloomRadius * uBloomRadius)) * float(r);
+      for (int i = 0; i < 8; i++) {
+        float a = (float(i) + 0.5 * float(r)) / 8.0 * 6.2831853;
+        sum += graded(uv + vec2(cos(a), sin(a)) * d * px) * w;
+        wsum += w;
+      }
     }
-    col += uBloom * b * 0.35;
+    ui = max(ui, uBloom * sum / wsum);
   }
-  col *= 1.0 + uGlow * 0.35;
-  if (uHasTint > 0.5) { float l = dot(col, LUMA); col = uTint * l * 1.15; }
-  float scan = 0.5 + 0.5 * cos(uv.y * uRes.y * 3.14159 * 0.5);
-  col *= 1.0 - uScanline * scan * 0.65;
-  float d = distance(uv, vec2(0.5));
-  col *= 1.0 - uVignette * smoothstep(0.35, 0.9, d);
-  if (uRoll > 0.0) {
-    float bandY = fract(uTime * 0.09);
-    float band = smoothstep(0.06, 0.0, abs(uv.y - bandY));
-    float noise = 0.5 + 0.5 * sin(uv.x * uRes.x * 0.7 + uTime * 60.0);
-    col += uRoll * band * 0.6 * noise;
+  // The UI over the background (in its own encoding, as the compositor does).
+  vec3 bg = uHasBg > 0.5 ? texture(uBg, uv * uBgPart).rgb * uBgOpacity : vec3(0.094);
+  float a = clamp(ui.a, 0.0, 1.0);
+  vec3 uiS = a > 0.0 ? toSrgb(ui.rgb / a) : vec3(0.0);
+  vec3 col = mix(bg, uiS, a);
+  // macOS's layers over both, in order: scanlines, vignette, the roll band.
+  float yPt = (1.0 - uv.y) * uRes.y / uDpr;
+  if (uScanline > 0.0 && fract(yPt / 4.0) < 0.5) col *= 1.0 - min(uScanline, 0.7);
+  if (uVignette > 0.0) {
+    float d = length((uv - 0.5) / 0.5);
+    col *= 1.0 - min(uVignette, 1.0) * clamp((d - 0.55) / 0.9, 0.0, 1.0);
   }
-  col *= 1.0 - uFlicker * 0.08 * (0.5 + 0.5 * sin(uTime * 47.0));
+  if (uRollAlpha > 0.0) {
+    float pos = (yPt - uRollTop) / 144.0;
+    if (pos > 0.0 && pos < 1.0) {
+      float k = pos <= 0.85 ? pos / 0.85 : (1.0 - pos) / 0.15;
+      col = mix(col, uRollColor, uRollAlpha * k);
+    }
+  }
   outColor = vec4(col, 1.0);
 }`;
 
@@ -1495,8 +1530,9 @@ void main() {
         gl = null; return null;
       }
       prog = p;
-      for (const u of ["uUI", "uBg", "uBgPart", "uBgOpacity", "uRes", "uTime", "uTint", "uHasTint", "uHasBg",
-        "uBloom", "uScanline", "uVignette", "uGlow", "uFlicker", "uRoll"]) {
+      for (const u of ["uUI", "uBg", "uBgPart", "uBgOpacity", "uRes", "uDpr", "uTint", "uHasTint",
+        "uHasBg", "uControls", "uBloom", "uBloomRadius", "uScanline", "uVignette",
+        "uRollTop", "uRollAlpha", "uRollColor"]) {
         loc[u] = gl.getUniformLocation(prog, u);
       }
       loc.p = gl.getAttribLocation(prog, "p");
@@ -1509,7 +1545,7 @@ void main() {
     // Anything to composite (drop_shadow alone is drawn with the text).
     function composites(msg) {
       return !!(msg.tint || msg.bloom > 0 || msg.scanline > 0 || msg.vignette > 0 ||
-        msg.glow > 0 || msg.flicker > 0 || msg.roll > 0);
+        msg.glow > 0 || msg.roll > 0);
     }
 
     function setEffect(msg) {
@@ -1517,14 +1553,24 @@ void main() {
         console.warn("PuiKit: WebGL2 unavailable - no post effect.");
         return;
       }
+      const lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+      const g = msg.glow || 0, bl = msg.bloom || 0;
+      const tint = msg.tint || null;
+      // The roll band's colour, as macOS's: the tint (or a phosphor green)
+      // lifted by 110 a channel.
+      const rc = (tint || [170, 255, 185]).slice(0, 3).map((c) => Math.min(255, c + 110) / 255);
       current = {
-        tint: msg.tint ? [msg.tint[0] / 255, msg.tint[1] / 255, msg.tint[2] / 255] : null,
-        bloom: msg.bloom || 0, scanline: msg.scanline || 0, vignette: msg.vignette || 0,
-        glow: msg.glow || 0, flicker: msg.flicker || 0, roll: msg.roll || 0,
+        tint: tint ? tint.slice(0, 3).map(lin) : null,
+        bloom: bl, scanline: msg.scanline || 0, vignette: msg.vignette || 0,
+        roll: msg.roll || 0,
+        // CIColorControls as macOS sets it for glow.
+        controls: [1 + g * 0.15, 1 + g * 0.4, g * 0.12],
+        // CIBloom's radius, capped below the scanline pitch when lines are drawn.
+        bloomRadius: (msg.scanline > 0 ? Math.min(bl * 18, 2) : bl * 18),
+        rollColor: rc,
       };
-      current.moves = current.flicker > 0 || current.roll > 0;
-      clock = 0;
-      lastTick = performance.now();
+      roll.next = performance.now() + rand(5000, 13000);
+      roll.start = 0;
       fxUiDirty = true;
       drawnW = 0;
       fxCanvas.style.display = "block";
@@ -1536,18 +1582,30 @@ void main() {
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     }
 
-    // The effect's own clock: its roll and flicker stop with the background
-    // when the page goes idle (and Python drops them under reduced motion).
-    let clock = 0, lastTick = 0, drawnW = 0, drawnH = 0;
+    // The roll stops with the background when the page goes idle (and Python
+    // drops it under reduced motion).
+    let drawnW = 0, drawnH = 0, wasRolling = false;
+    // The roll, as macOS schedules it: a band sweeps down over 1.6-3.2 s every
+    // 5-13 s, starting only while the page is used; one under way finishes.
+    const roll = { next: 0, start: 0, dur: 0 };
+    function rand(a, b) { return a + Math.random() * (b - a); }
 
     function frame(now) {
       rafId = 0;
       if (!current || !gl) return;
       rafId = requestAnimationFrame(frame);
-      const dt = Math.max(0, Math.min(0.25, (now - lastTick) / 1000));
-      lastTick = now;
-      const moving = current.moves && activity.used(now);
-      if (moving) clock += dt;
+      const used = activity.used(now);
+      let rollTop = 0, rollOn = false;
+      if (current.roll > 0) {
+        if (!roll.start && used && now >= roll.next) { roll.start = now; roll.dur = rand(1600, 3200); }
+        if (roll.start) {
+          const p = (now - roll.start) / roll.dur;
+          if (p >= 1) { roll.start = 0; roll.next = now + rand(5000, 13000); }
+          else { rollOn = true; rollTop = p * (window.innerHeight + 144) - 144; }
+        }
+      }
+      const moving = rollOn || wasRolling;
+      wasRolling = rollOn;
       const w = Math.max(1, Math.round(window.innerWidth * dpr));
       const h = Math.max(1, Math.round(window.innerHeight * dpr));
       const hasBg = bgCanvas.style.display !== "none";
@@ -1579,18 +1637,20 @@ void main() {
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bgTex); gl.uniform1i(loc.uBg, 1);
       const t = current;
       gl.uniform2f(loc.uRes, w, h);
-      gl.uniform1f(loc.uTime, clock);
+      gl.uniform1f(loc.uDpr, dpr);
       gl.uniform3fv(loc.uTint, t.tint || [0, 0, 0]);
       gl.uniform1f(loc.uHasTint, t.tint ? 1 : 0);
       gl.uniform1f(loc.uHasBg, hasBg ? 1 : 0);
       gl.uniform2f(loc.uBgPart, bg.part[0], bg.part[1]);
       gl.uniform1f(loc.uBgOpacity, bg.opacity);
+      gl.uniform3fv(loc.uControls, t.controls);
       gl.uniform1f(loc.uBloom, t.bloom);
+      gl.uniform1f(loc.uBloomRadius, t.bloomRadius * dpr);
       gl.uniform1f(loc.uScanline, t.scanline);
       gl.uniform1f(loc.uVignette, t.vignette);
-      gl.uniform1f(loc.uGlow, t.glow);
-      gl.uniform1f(loc.uFlicker, t.flicker);
-      gl.uniform1f(loc.uRoll, t.roll);
+      gl.uniform1f(loc.uRollTop, rollTop);
+      gl.uniform1f(loc.uRollAlpha, rollOn ? t.roll * 0.9 : 0);
+      gl.uniform3fv(loc.uRollColor, t.rollColor);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 

@@ -1774,6 +1774,12 @@ CLSID_D2D1GaussianBlur = GUID.from_str("1feb6d69-2fe6-4ac9-8c58-1d7f93e7a6a5")
 # Opacity attenuates the blurred bloom before it's added back.
 CLSID_D2D1ColorMatrix = GUID.from_str("921F03D6-641C-47DF-852D-B4BB6153AE11")
 CLSID_D2D1Opacity = GUID.from_str("811d79a4-de28-4454-8094-c64685f8bd4c")
+# The post effect's colour, as macOS's Core Image filters compute it (xefm#1034:
+# WindowsBackend._build_crt_chain). GUIDs from mingw-w64's d2d1effects.h.
+CLSID_D2D1Blend = GUID.from_str("81c5b77b-13f8-4cdd-ad20-c890547ac65d")
+CLSID_D2D1Flood = GUID.from_str("61c23c20-ae69-4d8e-94cf-50078df638f2")
+CLSID_D2D1AlphaMask = GUID.from_str("c80ecff0-3fd5-4f05-8328-c5d1724b4f0a")
+CLSID_D2D1TableTransfer = GUID.from_str("5bf818c3-5e43-48cb-b631-868396d6a1d4")
 
 D3D_DRIVER_TYPE_HARDWARE = 1
 D3D_DRIVER_TYPE_WARP = 5
@@ -1798,6 +1804,26 @@ D2D1_PROPERTY_TYPE_MATRIX_5X4 = 17
 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION = 0  # verified live: property[0] name == "StandardDeviation"
 D2D1_COLORMATRIX_PROP_COLOR_MATRIX = 0
 D2D1_OPACITY_PROP_OPACITY = 0
+D2D1_PROPERTY_TYPE_BOOL = 2
+D2D1_PROPERTY_TYPE_UINT32 = 3
+D2D1_PROPERTY_TYPE_VECTOR4 = 8
+D2D1_PROPERTY_TYPE_ENUM = 11
+D2D1_COLORMATRIX_PROP_ALPHA_MODE = 1
+D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT = 2
+D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED = 1
+D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT = 2
+D2D1_BLEND_PROP_MODE = 0
+D2D1_BLEND_MODE_LIGHTEN = 3
+D2D1_BLEND_MODE_OVERLAY = 11
+D2D1_FLOOD_PROP_COLOR = 0
+D2D1_PROPERTY_TYPE_BLOB = 9
+D2D1_TABLETRANSFER_PROP_RED_TABLE = 0
+D2D1_TABLETRANSFER_PROP_GREEN_TABLE = 2
+D2D1_TABLETRANSFER_PROP_BLUE_TABLE = 4
+D2D1_TABLETRANSFER_PROP_CLAMP_OUTPUT = 8
+# A system property every effect has: the precision of its intermediate buffers.
+D2D1_PROPERTY_PRECISION = 0x80000007
+D2D1_BUFFER_PRECISION_16BPC_FLOAT = 4
 # CreateGradientStopCollection args (see rt_create_gradient_stop_collection).
 D2D1_GAMMA_2_2 = 0
 D2D1_EXTEND_MODE_CLAMP = 0
@@ -2182,6 +2208,34 @@ def effect_set_value_matrix_5x4(effect: ComPtr, index: int, matrix: D2D1_MATRIX_
     )
     if not hresult_ok(hr):
         raise OSError(f"ID2D1Effect.SetValue(matrix5x4) failed: 0x{hr & 0xFFFFFFFF:08x}")
+
+
+def _effect_set_value_bytes(effect: ComPtr, index: int, kind: int, value: Any, what: str) -> None:
+    hr = effect.call(
+        _IDX_EFFECT_SET_VALUE, ctypes.c_int32,
+        [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32],
+        index, kind, ctypes.cast(ctypes.byref(value), ctypes.POINTER(ctypes.c_uint8)), ctypes.sizeof(value),
+    )
+    if not hresult_ok(hr):
+        raise OSError(f"ID2D1Effect.SetValue({what}) failed: 0x{hr & 0xFFFFFFFF:08x}")
+
+
+def effect_set_value_enum(effect: ComPtr, index: int, value: int) -> None:
+    _effect_set_value_bytes(effect, index, D2D1_PROPERTY_TYPE_ENUM, ctypes.c_uint32(value), "enum")
+
+
+def effect_set_value_bool(effect: ComPtr, index: int, value: bool) -> None:
+    _effect_set_value_bytes(effect, index, D2D1_PROPERTY_TYPE_BOOL, wintypes.BOOL(bool(value)), "bool")
+
+
+def effect_set_value_vector4(effect: ComPtr, index: int, value: tuple) -> None:
+    _effect_set_value_bytes(effect, index, D2D1_PROPERTY_TYPE_VECTOR4, (ctypes.c_float * 4)(*value), "vector4")
+
+
+def effect_set_value_floats(effect: ComPtr, index: int, values: Any) -> None:
+    """A float-array property (a transfer effect's table)."""
+    _effect_set_value_bytes(effect, index, D2D1_PROPERTY_TYPE_BLOB,
+                            (ctypes.c_float * len(values))(*values), "float[]")
 
 
 def effect_get_output(effect: ComPtr) -> ComPtr:
