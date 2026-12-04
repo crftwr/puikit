@@ -45,9 +45,10 @@ from typing import Any
 from . import _screen_mark, _win32_dragdrop, _win32_ime
 from . import _win32_native as native
 from ._win32_keys import chord_glyph, chord_vk
-from ._bg_seed import SceneSeed
 from ._d3d_shader import HAVE_D3D_SHADER, D3DShaderBackground
 from ._render_scale import ScaleCalibration
+from ._scene_motion import SceneMotion, approach as _scene_approach, motion_alias as _motion_alias
+from ._scene_motion import smoothstep as _scene_smoothstep
 from ..background import Shader, Wallpaper
 from ..backend import (_block_commands, _moved_command, 
     Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute,
@@ -132,24 +133,12 @@ def _holds_render_lock(method: Callable) -> Callable:
     return wrapper
 
 
-def _smoothstep(t: float) -> float:
-    """Ease ``t`` (0..1) so it leaves 0 and arrives at 1 with zero slope, so the
-    background's change in speed is itself gradual (see MacOSBackend._smoothstep)."""
-    t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
-    return t * t * (3.0 - 2.0 * t)
+#: Eases 0..1 with zero slope at both ends (shared: _scene_motion).
+_smoothstep = _scene_smoothstep
 
 
-def _approach(current: float, target: float, dt: float, up: float, down: float) -> float:
-    """Move ``current`` toward ``target`` (both 0..1) by one ``dt`` step, using a
-    separate span for rising (``up``) and falling (``down``) so a background can
-    coast to a stop slowly while answering input briskly (see MacOSBackend)."""
-    span = up if target > current else down
-    if span <= 0.0:
-        return target
-    step = dt / span
-    if target > current:
-        return min(target, current + step)
-    return max(target, current - step)
+#: Moves a ramp toward its target (shared with the foreground: _scene_motion).
+_approach = _scene_approach
 
 
 def _wallpaper_dest(bw: float, bh: float, iw: float, ih: float, fit: str
@@ -1530,22 +1519,9 @@ class WindowsBackend(Backend):
         # Wallpaper (static image), or None (solid). A Shader drives a per-frame
         # tick and is composited beneath the UI; a Wallpaper the render pass draws.
         self._background: Any | None = None
-        # The animation's own clock, in seconds of *animated* time — it advances
-        # only by what was actually drawn (dt x rate), so a background that coasted
-        # to a stop resumes where it left off (see MacOSBackend._bg_clock).
-        self._bg_clock: float = 0.0
-        # Current rate, 0..1, eased by _background_tick; and whether the tick is
-        # registered (False once parked, until _dispatch re-arms it).
-        self._bg_rate: float = 1.0
-        # How present the scene is, 0..1, on its own ramp — eased to 0 when the app
-        # goes idle and the scene declares idle="fade", so it dissolves into its
-        # backdrop instead of freezing (see MacOSBackend._bg_fade).
-        self._bg_fade: float = 1.0
-        self._bg_running: bool = False
-        # The ``seed`` uniforms (see puikit.background.SHADER_PRELUDE and
-        # _bg_seed): a fresh composition per background, and one per return.
-        self._bg_seeds = SceneSeed()
-        self._bg_last_tick: float = 0.0
+        # The scene's clock (seconds of *animated* time), rate, fade, seeds and
+        # tick state (SceneMotion; the _bg_* names alias it, as on macOS).
+        self._bg_motion = SceneMotion()
         # Opacity of UI surface fills (1 = opaque UI); lower composites them
         # translucently so a background behind them shows through. Backend-wide and
         # background-agnostic — set from the active theme via set_surface_opacity.
@@ -2757,11 +2733,7 @@ class WindowsBackend(Backend):
             # A new background starts from the beginning of its own clock at full
             # rate and fully present — a theme switch is itself user activity, so it
             # should not arrive mid-coast or half faded out.
-            self._bg_clock = 0.0
-            self._bg_rate = 1.0
-            self._bg_fade = 1.0
-            self._bg_seeds.background_set()
-            self._bg_running = False
+            self._bg_motion.scene_set()
             self._bg_scale.reset()          # measured again, faded in (_render_scale)
             self._ensure_background_ticker()
         self._sync_shader_layer()
@@ -2844,13 +2816,22 @@ class WindowsBackend(Backend):
             return effect
         return effect.without_motion()
 
+    # The background's motion (clock, rate, fade, seeds, tick state) lives in
+    # a SceneMotion (_scene_motion), shared with the macOS backend and with a
+    # foreground; these names stay as they were for the code, tests and tools.
+    _bg_clock = _motion_alias("clock")
+    _bg_rate = _motion_alias("rate")
+    _bg_fade = _motion_alias("fade")
+    _bg_seeds = _motion_alias("seeds")
+    _bg_running = _motion_alias("running")
+    _bg_last_tick = _motion_alias("last_tick")
+
     def _ensure_background_ticker(self) -> None:
         """Re-arm the background tick if it parked while idle. Cheap to call on
         every input: returns immediately once running."""
         if self._bg_running or not isinstance(self._background, Shader):
             return
-        self._bg_running = True
-        self._bg_last_tick = time.monotonic()
+        self._bg_motion.arm(time.monotonic())
         self.request_animation_ticks(self._background_tick)
 
     def _background_tick(self) -> bool:
@@ -2864,32 +2845,17 @@ class WindowsBackend(Backend):
             self._bg_running = False
             return False
         now = time.monotonic()
-        dt = min(max(0.0, now - self._bg_last_tick), 0.25)
-        self._bg_last_tick = now
-        fade_target = self._bg_fade_target(now)
-        self._bg_fade = _approach(self._bg_fade, fade_target, dt,
-                                  _BG_RAMP_UP, _BG_RAMP_DOWN)
-        if self._bg_dissolves:
-            # A dissolving scene keeps full speed until it is gone, then drops
-            # outright — see MacOSBackend._background_tick for why it must not also
-            # decelerate, and why the snap costs nothing at zero opacity.
-            self._bg_rate = 1.0 if self._bg_fade > 0.0 else 0.0
-        else:
-            self._bg_rate = _approach(self._bg_rate, self._bg_target(now), dt,
-                                      _BG_RAMP_UP, _BG_RAMP_DOWN)
-        eased = _smoothstep(self._bg_rate)
-        self._bg_clock += dt * eased
-        # A reseed owed since parking is paid once the app is really in use again
-        # — not on a wake the tick is about to park from (see _bg_seed).
-        self._bg_seeds.tick(dt, self._bg_user_active(now) and not self.reduced_motion)
-        if self._bg_rate <= 0.0 and self._bg_fade == fade_target:
+        # Fade, rate and clock (SceneMotion.step; the reasons are written there).
+        fade_target = self._bg_motion.step(now, self._background, self._bg_user_active(now),
+                                           self.reduced_motion, _BG_RAMP_UP, _BG_RAMP_DOWN,
+                                           fade_target=self._bg_fade_target(now))
+        if self._bg_motion.settled(fade_target):
             # Fully coasted and fully resolved: drop the callback. The frame left on
             # screen is the settled one — the frozen scene, or the bare backdrop for
             # a scene that fades. _on_animation_tick skips its repaint on the tick a
             # callback retires, so ask for that last frame here or a faded-out scene
             # would park one frame short of gone.
-            self._bg_running = False
-            self._bg_seeds.parked()
+            self._bg_motion.park()
             if self._hwnd:
                 native.user32.InvalidateRect(self._hwnd, None, False)
             return False
