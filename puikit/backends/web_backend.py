@@ -43,7 +43,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
-from ..backend import (
+from ..backend import (_block_commands, _moved_command, 
     Backend,
     DEFAULT_STYLE,
     EventHandler,
@@ -617,24 +617,26 @@ class WebBackend(Backend):
         """A recorded block (DrawContext.draw_block) as one command: its row
         taken out like any other, so in the frame it is one piece the page
         keeps, and a block drawn again, or moved, is that piece again
-        (_frame_parts). The fills' opacity is taken now, as fill_rect would."""
-        self._back.append(("block", x, y, block,
-                           1.0 if self._reveal_exempt_depth > 0 else self.surface_opacity))
+        (_frame_parts). Its display-list commands are made once per surface
+        state (a fill's opacity depends on it) with the block at the origin.
+        A block holding an image is put on the list as its commands: present
+        looks images up there."""
+        state = (self._reveal_exempt_depth > 0, self.surface_opacity)
+        cmds = block.backend_data.get(("web", state))
+        if cmds is None:
+            cmds = block.backend_data[("web", state)] = _block_commands(self, block)
+        if any(c[0] == "image" for c in cmds):
+            self._back.extend([_moved_command(c, x, y) for c in cmds])
+            return
+        self._back.append(("block", x, y, block, state))
 
     def _ser_block(self, cmd, ops):
-        """A block's ops: its recorded fills and text, from (x, y)."""
-        _, x, y, block, alpha = cmd
-        for name, args, kwargs in block.ops:
-            if name == "fill_rect":
-                dx, dy, w, h, style = args
-                a = alpha
-                opacity = kwargs.get("opacity")
-                if opacity is not None:
-                    a = max(a, min(1.0, opacity))
-                self._ser_fill(("fill", x + dx, y + dy, w, h, style, a), ops)
-            elif name == "draw_text":
-                dx, dy, text, style = args
-                self._ser_text(("text", x + dx, y + dy, text, style), ops)
+        """A block's ops: its display-list commands moved to (x, y)."""
+        _, x, y, block, state = cmd
+        for c in block.backend_data[("web", state)]:
+            handler = getattr(self, "_ser_" + c[0], None)
+            if handler is not None:
+                handler(_moved_command(c, x, y), ops)
 
     def draw_round_rect(
         self, x: float, y: float, w: float, h: float, radius: float | None,

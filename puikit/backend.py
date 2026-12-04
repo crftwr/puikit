@@ -511,6 +511,28 @@ class MainWindowHandle(WindowHandle):
     def size_units(self) -> tuple[float, float]:
         return self._backend.size_units
 
+def _block_commands(backend: Any, block: Any) -> list:
+    """The display-list commands ``block``'s calls put on ``backend._back``
+    with the block at the origin: for a backend whose draw_block puts them on
+    its list moved (``_moved_command``)."""
+    kept = backend._back
+    backend._back = []
+    try:
+        block.expand(backend, 0.0, 0.0)
+        return backend._back
+    finally:
+        backend._back = kept
+
+
+def _moved_command(cmd: tuple, x: float, y: float) -> tuple:
+    """A display-list command moved by (x, y): one whose second and third
+    fields are its position (a clip's end, which has none, as it is)."""
+    if len(cmd) > 2 and cmd[0] not in ("group_begin", "group_end") \
+            and isinstance(cmd[1], (int, float)) and isinstance(cmd[2], (int, float)):
+        return (cmd[0], cmd[1] + x, cmd[2] + y) + cmd[3:]
+    return cmd
+
+
 class Backend(ABC):
     """Abstract base class for all PuiKit backends."""
 

@@ -231,8 +231,8 @@ class _Block:
     def expand(self, backend: Any, x: float, y: float) -> None:
         """Draw it at (x, y) as the plain calls it was recorded from."""
         for name, args, kwargs in self.ops:
-            if name.startswith("raw:"):
-                getattr(backend, name[4:])(*args, **kwargs)
+            if name.startswith(("raw:", "keep:")):
+                getattr(backend, name.partition(":")[2])(*args, **kwargs)
             else:
                 getattr(backend, name)(x + args[0], y + args[1], *args[2:], **kwargs)
 
@@ -253,22 +253,40 @@ class _BlockCapture:
     def draw_text(self, x, y, text, style=DEFAULT_STYLE) -> None:
         self.ops.append(("draw_text", (x - self._x, y - self._y, text, style), {}))
 
-    #: Backend calls that draw, which a block may not replay moved.
-    _DRAWS = ("draw_", "fill_", "push_", "pop_", "begin_", "end_")
+    #: Backend calls that draw at (x, y), their first two arguments: kept
+    #: from the block's top-left, to be drawn moved.
+    _MOVED = ("draw_", "fill_", "dim_", "push_clip")
+    #: Calls kept as made, drawn where they fall.
+    _AS_IS = ("pop_clip",)
+    #: Calls a block may not replay - a group, an animation, a block in a
+    #: block: drawn by the build, in order, as made, and the block not reused.
+    _NOT_REPLAYED = ("begin_", "end_", "flash_", "draw_block")
 
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._real, name)
-        if callable(attr) and name.startswith(self._DRAWS):
-            # Drawn by the build, in order, but not something to replay: kept
-            # as made, and the block is not reused.
+        if not callable(attr):
+            return attr
+        if name.startswith(self._NOT_REPLAYED):
             self.replayable = False
 
-            def keep(*args, **kwargs):
+            def raw(*args, **kwargs):
                 self.ops.append(("raw:" + name, args, kwargs))
-            return keep
+            return raw
+        if name in self._AS_IS:
+            def as_is(*args, **kwargs):
+                self.clips -= 1
+                self.ops.append(("keep:" + name, args, kwargs))
+            return as_is
+        if name.startswith(self._MOVED):
+            def moved(x, y, *args, **kwargs):
+                if name == "push_clip":
+                    self.clips += 1
+                self.ops.append((name, (x - self._x, y - self._y, *args), kwargs))
+            return moved
         return attr
 
     replayable = True
+    clips = 0                                   # pushed and not yet popped
 
 
 class _BlockPen:
@@ -1277,7 +1295,9 @@ class DrawContext:
             self._backend = real
         fills = tuple((x0 - x, y0 - y, x1 - x, y1 - y, bg)
                       for x0, y0, x1, y1, bg in self._fills[fills_before:])
-        return _Block(tuple(capture.ops), (w, h), fills, capture.replayable)
+        # A clip left pushed (or popping one from outside) would reach past it.
+        replayable = capture.replayable and capture.clips == 0
+        return _Block(tuple(capture.ops), (w, h), fills, replayable)
 
     def fill_mark(self, x: float, y: float, w: float, h: float, color: Color) -> None:
         """Fill a *mark* -- a selection, a search hit -- behind text about to be

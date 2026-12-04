@@ -155,7 +155,7 @@ try:
 except ImportError:  # pragma: no cover - older/partial PyObjC
     CAMetalLayer = None
     CATransaction = None
-from ..backend import Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute, WindowHandle, WindowStyle, _run_tick_callbacks, is_transparent
+from ..backend import Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute, WindowHandle, WindowStyle, _block_commands, _moved_command, _run_tick_callbacks, is_transparent
 from ..capability import PROFILE_GUI_DESKTOP, CapabilityProfile
 from ..image import is_raster, source_key
 from ._image_cache import MISS, ImageCache
@@ -3281,23 +3281,14 @@ class MacOSBackend(Backend):
         self._back.append(("text", x, y, text, style))
 
     def draw_block(self, block: Any, x: float, y: float) -> None:
-        """A recorded block (DrawContext.draw_block): its fills and text put on
-        the display list moved to (x, y) in one pass, as fill_rect and
-        draw_text would put them."""
-        ops = block.backend_data.get("mac")
-        if ops is None:
-            ops = []
-            for name, args, kwargs in block.ops:
-                if name == "fill_rect":
-                    dx, dy, w, h, style = args
-                    opacity = kwargs.get("opacity")
-                    ops.append(("fill", dx, dy, (w, h, style) if opacity is None
-                                else (w, h, style, opacity)))
-                elif name == "draw_text":
-                    dx, dy, text, style = args
-                    ops.append(("text", dx, dy, (text, style)))
-            block.backend_data["mac"] = ops
-        self._back.extend([(kind, x + dx, y + dy, *rest) for kind, dx, dy, rest in ops])
+        """A recorded block (DrawContext.draw_block): the display-list commands
+        its calls make, made once with the block at the origin (so they are
+        exactly what those calls put on the list, flow text joined and all),
+        then put on the list moved to (x, y) in one pass."""
+        cmds = block.backend_data.get("mac")
+        if cmds is None:
+            cmds = block.backend_data["mac"] = _block_commands(self, block)
+        self._back.extend([_moved_command(c, x, y) for c in cmds])
 
     def draw_box(
         self,

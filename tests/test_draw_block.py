@@ -137,34 +137,56 @@ def test_replayed_fills_still_tell_auto_ink_what_is_under_the_text():
     assert seen == [True, True]
 
 
-class Boxed(Widget):
-    """A build that draws more than fills and text."""
+class Built(Widget):
+    """A block drawn by ``body(b)``."""
 
-    def __init__(self):
+    def __init__(self, body):
         super().__init__()
-        self.builds = 0
+        self.body, self.builds = body, 0
 
     def draw(self, ctx):
         def build(b):
             self.builds += 1
-            b.fill_rect(0, 0, 4, 1, Style(bg=BLUE))
-            b._ctx.draw_box(0, 1, 4, 2, Style(fg=RED))
-            b.draw_text(0, 0, "ab", Style(fg=RED))
-        ctx.draw_block("boxed", 0, 0, (4, 3), build)
+            self.body(b)
+        ctx.draw_block("k", 0, 0, (6, 3), build)
 
 
-def test_a_build_drawing_more_than_fills_and_text_is_drawn_in_order_and_built_each_time():
+def _twice(body):
     backend = Recording(width=20, height=8)
     panel = Panel(backend)
-    w = Boxed()
-    panel.add(w, x=0, y=0, w=10, h=5)
+    w = Built(body)
+    panel.add(w, x=1, y=1, w=10, h=5)
     panel.render()
     first = list(backend.calls)
     backend.calls.clear()
     panel.render()
-    assert w.builds == 2
-    assert backend.calls == first
-    assert [c[0] for c in first][:1] == ["fill"] and first[-1][0] == "text"
+    return w, first, list(backend.calls)
+
+
+def test_a_box_and_a_balanced_clip_are_replayed_moved():
+    def body(b):
+        b.fill_rect(0, 0, 4, 1, Style(bg=BLUE))
+        b._ctx._backend.push_clip(1, 1, 3, 1)
+        b._ctx.draw_box(0, 1, 4, 2, Style(fg=RED))
+        b._ctx._backend.pop_clip()
+        b.draw_text(0, 0, "ab", Style(fg=RED))
+    w, first, second = _twice(body)
+    assert w.builds == 1 and second == first
+
+
+def test_an_animation_or_an_open_clip_is_drawn_in_order_and_built_each_time():
+    def flash(b):
+        b.fill_rect(0, 0, 4, 1, Style(bg=BLUE))
+        b._ctx._backend.flash_rect(1, 1, 2, 1, RED)
+        b.draw_text(0, 0, "ab", Style(fg=RED))
+
+    def open_clip(b):
+        b._ctx._backend.push_clip(0, 0, 3, 1)
+        b.draw_text(0, 0, "ab", Style(fg=RED))
+    for body in (flash, open_clip):
+        w, first, second = _twice(body)
+        assert w.builds == 2 and second == first
+        assert first[0][0] == "fill" or body is open_clip
 
 
 def test_the_memory_is_bounded(monkeypatch):
