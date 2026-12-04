@@ -49,8 +49,8 @@ class PostEffect:
       scanline   Horizontal CRT scanline darkening.
       vignette   Corner/edge darkening (the tube's rounded falloff).
       curvature  Barrel distortion — the screen bulges toward the viewer.
-      flicker    Subtle per-frame brightness wobble (needs an animating backend;
-                 a still backend renders it as a constant slight dim).
+      flicker    Subtle per-frame brightness wobble. Carried by the model; no
+                 backend draws it (macOS never did, and the others draw its look).
       glow       Overall exposure lift, making the phosphor feel emissive.
       roll       A "vertical hold" glitch: a bright noisy scanline band that
                  occasionally sweeps top-to-bottom, like an untuned CRT. Animated

@@ -759,7 +759,7 @@
   const IDLE_S = 15, RAMP_DOWN_S = 40, RAMP_UP_S = 15, SEED_BLEND_S = 6, DEFAULT_FPS = 60;
 
   // Input on the page: the background wakes (or keeps going), and so do the
-  // post effect's roll and flicker.
+  // post effect's roll.
   const activity = {
     last: performance.now(),
     listeners: [],
@@ -1392,7 +1392,7 @@
   //
   // A full-frame effect composited over everything: it samples the shader
   // background canvas and the UI canvas as textures, blends them, and applies
-  // the CRT look (bloom, scanlines, vignette, tint, glow, roll, flicker) to its
+  // the CRT look (bloom, scanlines, vignette, tint, glow, roll) to its
   // own canvas on top. That canvas is pointer-events:none, so input still
   // reaches the UI canvas beneath it.
 
@@ -1415,20 +1415,19 @@
   // background, then macOS's layers over both: dark rows 2 pt in 4 from the
   // top, a vignette on an ellipse fitting the window (clear to 0.55 of the
   // half-extent, darkest at 1.45), and the roll band (144 pt, brightest 85 %
-  // down it). Flicker is the web's own (macOS draws none).
+  // down it). Flicker is not drawn (macOS draws none).
   const FX_FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D uUI;
 uniform sampler2D uBg;
 uniform vec2 uRes;           // pixels
 uniform float uDpr;          // pixels a point
-uniform float uTime;
 uniform vec3 uTint;          // linear
 uniform float uHasTint, uHasBg;
 uniform vec2 uBgPart;        // the canvas's part the scene is in (bg.part)
 uniform float uBgOpacity;
 uniform vec3 uControls;      // contrast, saturation, brightness (glow); 1, 1, 0 for none
-uniform float uBloom, uBloomRadius, uScanline, uVignette, uFlicker;
+uniform float uBloom, uBloomRadius, uScanline, uVignette;
 uniform float uRollTop, uRollAlpha;   // the band's top (points from the top), its peak alpha
 uniform vec3 uRollColor;
 in vec2 vUV;
@@ -1488,7 +1487,6 @@ void main() {
       col = mix(col, uRollColor, uRollAlpha * k);
     }
   }
-  col *= 1.0 - uFlicker * 0.08 * (0.5 + 0.5 * sin(uTime * 47.0));
   outColor = vec4(col, 1.0);
 }`;
 
@@ -1532,8 +1530,8 @@ void main() {
         gl = null; return null;
       }
       prog = p;
-      for (const u of ["uUI", "uBg", "uBgPart", "uBgOpacity", "uRes", "uDpr", "uTime", "uTint", "uHasTint",
-        "uHasBg", "uControls", "uBloom", "uBloomRadius", "uScanline", "uVignette", "uFlicker",
+      for (const u of ["uUI", "uBg", "uBgPart", "uBgOpacity", "uRes", "uDpr", "uTint", "uHasTint",
+        "uHasBg", "uControls", "uBloom", "uBloomRadius", "uScanline", "uVignette",
         "uRollTop", "uRollAlpha", "uRollColor"]) {
         loc[u] = gl.getUniformLocation(prog, u);
       }
@@ -1547,7 +1545,7 @@ void main() {
     // Anything to composite (drop_shadow alone is drawn with the text).
     function composites(msg) {
       return !!(msg.tint || msg.bloom > 0 || msg.scanline > 0 || msg.vignette > 0 ||
-        msg.glow > 0 || msg.flicker > 0 || msg.roll > 0);
+        msg.glow > 0 || msg.roll > 0);
     }
 
     function setEffect(msg) {
@@ -1564,7 +1562,7 @@ void main() {
       current = {
         tint: tint ? tint.slice(0, 3).map(lin) : null,
         bloom: bl, scanline: msg.scanline || 0, vignette: msg.vignette || 0,
-        flicker: msg.flicker || 0, roll: msg.roll || 0,
+        roll: msg.roll || 0,
         // CIColorControls as macOS sets it for glow.
         controls: [1 + g * 0.15, 1 + g * 0.4, g * 0.12],
         // CIBloom's radius, capped below the scanline pitch when lines are drawn.
@@ -1573,8 +1571,6 @@ void main() {
       };
       roll.next = performance.now() + rand(5000, 13000);
       roll.start = 0;
-      clock = 0;
-      lastTick = performance.now();
       fxUiDirty = true;
       drawnW = 0;
       fxCanvas.style.display = "block";
@@ -1586,9 +1582,9 @@ void main() {
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     }
 
-    // The effect's own clock: its roll and flicker stop with the background
-    // when the page goes idle (and Python drops them under reduced motion).
-    let clock = 0, lastTick = 0, drawnW = 0, drawnH = 0, wasRolling = false;
+    // The roll stops with the background when the page goes idle (and Python
+    // drops it under reduced motion).
+    let drawnW = 0, drawnH = 0, wasRolling = false;
     // The roll, as macOS schedules it: a band sweeps down over 1.6-3.2 s every
     // 5-13 s, starting only while the page is used; one under way finishes.
     const roll = { next: 0, start: 0, dur: 0 };
@@ -1598,10 +1594,7 @@ void main() {
       rafId = 0;
       if (!current || !gl) return;
       rafId = requestAnimationFrame(frame);
-      const dt = Math.max(0, Math.min(0.25, (now - lastTick) / 1000));
-      lastTick = now;
       const used = activity.used(now);
-      if (current.flicker > 0 && used) clock += dt;
       let rollTop = 0, rollOn = false;
       if (current.roll > 0) {
         if (!roll.start && used && now >= roll.next) { roll.start = now; roll.dur = rand(1600, 3200); }
@@ -1611,7 +1604,7 @@ void main() {
           else { rollOn = true; rollTop = p * (window.innerHeight + 144) - 144; }
         }
       }
-      const moving = rollOn || (current.flicker > 0 && used) || wasRolling;
+      const moving = rollOn || wasRolling;
       wasRolling = rollOn;
       const w = Math.max(1, Math.round(window.innerWidth * dpr));
       const h = Math.max(1, Math.round(window.innerHeight * dpr));
@@ -1645,7 +1638,6 @@ void main() {
       const t = current;
       gl.uniform2f(loc.uRes, w, h);
       gl.uniform1f(loc.uDpr, dpr);
-      gl.uniform1f(loc.uTime, clock);
       gl.uniform3fv(loc.uTint, t.tint || [0, 0, 0]);
       gl.uniform1f(loc.uHasTint, t.tint ? 1 : 0);
       gl.uniform1f(loc.uHasBg, hasBg ? 1 : 0);
@@ -1656,7 +1648,6 @@ void main() {
       gl.uniform1f(loc.uBloomRadius, t.bloomRadius * dpr);
       gl.uniform1f(loc.uScanline, t.scanline);
       gl.uniform1f(loc.uVignette, t.vignette);
-      gl.uniform1f(loc.uFlicker, t.flicker);
       gl.uniform1f(loc.uRollTop, rollTop);
       gl.uniform1f(loc.uRollAlpha, rollOn ? t.roll * 0.9 : 0);
       gl.uniform3fv(loc.uRollColor, t.rollColor);

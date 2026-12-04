@@ -49,7 +49,7 @@ whole composite.
 | `scanline` | Horizontal CRT scanline darkening. |
 | `vignette` | Corner/edge darkening (the tube's falloff). |
 | `curvature` | Barrel distortion. Carried by the model; needs a geometry warp — not yet realized. |
-| `flicker` | Per-frame brightness wobble. Needs an animating backend; a still one renders a constant slight dim. |
+| `flicker` | Per-frame brightness wobble. Carried by the model; not drawn (§4). |
 | `glow` | Overall exposure lift, making the phosphor feel emissive. |
 | `roll` | A "vertical hold" glitch — a bright noisy band sweeping top-to-bottom. Self-animating, so a still backend ignores it. |
 | `drop_shadow` | A soft shadow under the **text** only (see §3). |
@@ -112,7 +112,7 @@ measured, not guessed - is the definition the others follow:
 | `scanline` | Black rows 2 points high every 4 from the top, alpha `min(s, 0.7)`. |
 | `vignette` | Black on an ellipse fitting the window: clear to 0.55 of the half-extents, alpha rising linearly to `min(v, 1)` at 1.45. |
 | `roll` | A band 144 points high sweeping down over 1.6-3.2 s, every 5-13 s, starting only while the app is used; the tint (else (170, 255, 185)) lifted by 110 a channel, at most `0.9 * roll`, brightest 85 % down the band. |
-| `flicker` | Not drawn on macOS. The web and Android dim the frame by up to `0.08 * flicker` at 47 rad/s; no XeFM theme uses it. |
+| `flicker` | Not drawn: macOS never drew it, so no backend does (and no XeFM theme asks for it). |
 
 The colour (tint, glow, bloom) is the **UI's** alone: AppKit applies it as
 content filters to the UI view, so the background is never tinted, and the
@@ -186,9 +186,9 @@ and the shader background's canvas as textures and runs one fragment shader
 linear light on the UI alone, a bloom of three rings of eight taps, then the UI
 over the background and the overlays. `drop_shadow` is drawn with the glyphs (a
 canvas text shadow, the macOS shadow's depth, blur and alpha), so an effect
-that has nothing else composites nothing. Roll and flicker stop when the page
+that has nothing else composites nothing. The roll stops when the page
 parks, and nothing is composited again until the UI, the background or the
-effect's own motion changes.
+effect's roll changes.
 
 ### Android
 
@@ -199,7 +199,7 @@ approximating it before - with the bloom as a blur blended (lighten) over it,
 and draws the overlays in a GL layer of its own over the UI
 (`EffectLayer.kt`), full size so the lines stay crisp. `drop_shadow` is drawn
 with the glyphs (`Paint.setShadowLayer`, the macOS shadow's depth, blur and
-alpha). Roll and flicker stop when the app parks, as on the desktop.
+alpha). The roll stops when the app parks, as on the desktop.
 
 ## 5. Relationship to other systems
 

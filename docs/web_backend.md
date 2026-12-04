@@ -380,8 +380,8 @@ their MSL by `tools/generate_shader_glsl.py` and validated with
 second WebGL pass (`post_effects` capability). A third canvas sits on top
 (`z-index: 2`, `pointer-events: none` so input still reaches the UI), samples
 the **UI canvas and the shader-background canvas as textures**, grades the UI,
-lays it over the background and draws scanlines / vignette / roll / flicker in
-one fragment shader. The UI texture is re-uploaded only when the UI actually
+lays it over the background and draws scanlines / vignette / roll in one
+fragment shader (no flicker: macOS draws none). The UI texture is re-uploaded only when the UI actually
 re-renders (a dirty flag); the pass runs its own clock so the animated fields
 move. `reduced_motion` drops `roll`/`flicker` (the backend sends
 `PostEffect.without_motion()`), matching macOS/Windows. The colour is macOS's
@@ -390,7 +390,7 @@ Core Image arithmetic on the UI alone ([`post_effects.md`](post_effects.md)
 (barrel distortion) is not applied. The
 text-only `drop_shadow` is a canvas shadow on the text ops (the macOS shadow's
 depth, blur and alpha), so an effect with nothing else opens no WebGL canvas.
-Roll and flicker stop while the page is idle, and the pass composites again
+The roll stops while the page is idle, and the pass composites again
 only when the UI, the background or its own motion changed. XeFM's **Phosphor** theme pairs its
 `post_effect: 'crt'` with the rain shader background, so both render together on
 web (`make run-web`, switch to Phosphor).
