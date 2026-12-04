@@ -91,3 +91,19 @@ def test_a_big_fixed_part_does_not_stop_the_rise_early():
     cal = ScaleCalibration()
     _fade_in(cal, cost(5.5, 6.0))       # 6.0 ms at 0.3, 8.3 at about 0.68
     assert cal.factor > 0.6
+
+
+def test_restart_measures_again_from_the_start():
+    cal = ScaleCalibration()
+    cal.begin("k", fade_in=True, now=0.0)
+    t = 0.0
+    for _ in range(6):
+        t += 0.033
+        cal.record(VM_PELAGIC(cal.fraction(t)), 30, t)
+    assert cal.fraction(t) > MIN_FRACTION
+    cal.restart()
+    assert cal.measuring and cal.fraction(t) == MIN_FRACTION and cal.opacity(t) == 0.0
+    while cal.measuring:
+        t += 0.033
+        cal.record(VM_PELAGIC(cal.fraction(t)), 30, t)
+    assert abs(cal.factor - ((8.333 - 1.5) / 24.0) ** 0.5) < 0.01

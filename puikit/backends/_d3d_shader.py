@@ -51,8 +51,8 @@ from . import _bg_graph
 from . import _win32_native as native
 from ._bg_textures import TextureLoad
 from ._frame_gate import FrameGate
-from ._frame_stats import (_IDX_CTX_END, _IDX_CTX_GET_DATA, _IDX_DEV_CREATE_QUERY,
-                           _QueryDesc)
+from ._frame_stats import (_GETDATA_DONOTFLUSH, _IDX_CTX_END, _IDX_CTX_GET_DATA,
+                           _IDX_DEV_CREATE_QUERY, GpuTimer, _QueryDesc)
 from ._win32_native import ComPtr, hresult_ok
 from ..background import shader_cache_dir
 
@@ -476,6 +476,11 @@ class D3DShaderBackground:
         # frame drew, in pixels (render_to_texture's ``fraction``).
         self.drawn: "tuple[float, float]" = (0.0, 0.0)
         self._event: ComPtr | None = None   # a query, to wait for the GPU
+        # GPU times read back later (gpu_timed_render): None until known,
+        # then whether this device gives them (a VMware guest's never does).
+        self._timer: "GpuTimer | None" = None
+        self.gpu_times: "bool | None" = None
+        self._timer_misses = 0
         # A compile running in the background (set_shader(wait=False)): which
         # set_shader it belongs to, and what it produced once done.
         self._generation = 0
@@ -524,6 +529,9 @@ class D3DShaderBackground:
     def close(self) -> None:
         """Release every COM object owned here (safe to call more than once)."""
         self._release_graph()
+        if self._timer is not None:
+            self._timer.release()
+            self._timer = None
         if self._event is not None:
             self._event.release()
             self._event = None
@@ -1200,16 +1208,56 @@ class D3DShaderBackground:
         self._ctx.call(_IDX_CTX_END, None, [ctypes.c_void_p], self._event.addr)
         done = ctypes.c_int32(0)
         deadline = time.perf_counter() + 1.0
+        flags = 0                            # the first ask flushes the work to the GPU
         while time.perf_counter() < deadline:
             hr = self._ctx.call(_IDX_CTX_GET_DATA, ctypes.c_int32,
                                 [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
-                                self._event.addr, ctypes.addressof(done), ctypes.sizeof(done), 0)
+                                self._event.addr, ctypes.addressof(done), ctypes.sizeof(done), flags)
             if hr == 0:
                 return True
             if hr != 1:                      # neither S_OK nor S_FALSE
                 return False
-            time.sleep(0)
+            flags = _GETDATA_DONOTFLUSH
+            # Asked again after a short sleep, not in a spin: the core and the
+            # GIL are the other threads' meanwhile.
+            time.sleep(0.0005)
         return False
+
+    #: Frames given no GPU time before the device is taken not to give any.
+    TIMER_TRIES = 6
+
+    def gpu_timed_render(self, width: int, height: int, *args, tag: Any = None,
+                         **kwargs) -> Any:
+        """:meth:`render_to_texture` between two timestamp queries, read back
+        frames later (:meth:`take_gpu_times`): nothing waits for the GPU.
+        Use while :attr:`gpu_times` is not False."""
+        if self._timer is None:
+            try:
+                self._timer = GpuTimer(native, self._device)
+            except OSError:
+                self.gpu_times = False
+                return self.render_to_texture(width, height, *args, force=True, **kwargs)
+        opened = self._timer.begin(tag)
+        tex = self.render_to_texture(width, height, *args, force=True, **kwargs)
+        if opened:
+            self._timer.end()
+        return tex
+
+    def take_gpu_times(self) -> "list[tuple[Any, float | None]]":
+        """``(tag, ms)`` of the timed frames the GPU has finished; ms None for
+        one it gave no time for. Settles :attr:`gpu_times`: True at the first
+        time, False after TIMER_TRIES frames with none."""
+        if self._timer is None:
+            return []
+        out = self._timer.collect_tagged()
+        for _tag, ms in out:
+            if ms is not None:
+                self.gpu_times = True
+            elif self.gpu_times is None:
+                self._timer_misses += 1
+                if self._timer_misses >= self.TIMER_TRIES:
+                    self.gpu_times = False
+        return out
 
     def timed_render(self, width: int, height: int, *args, **kwargs) -> "tuple[Any, float | None]":
         """:meth:`render_to_texture` from an idle GPU to the GPU's end:
