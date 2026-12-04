@@ -78,11 +78,33 @@ The same contract on every backend, each in its own means:
   GIL, two Python threads take turns, and the hand-over costs more than it
   frees. The web page draws in the browser, another process by nature.
   Android builds the list on a Python thread of its own (the main thread
-  must never wait for the GIL) and draws in `onDraw` on the main thread.
-- **When drawing starts.** At once everywhere but Android, whose view can draw
-  only at the next Choreographer frame (~9 ms after the frame arrives, p90
-  15). No reason beyond the `View` it draws into: a `SurfaceView` drawn as
-  the frame arrives is the next step (xefm#1034, D).
+  must never wait for the GIL) and draws on a draw thread of its own into a
+  `SurfaceView` (XeFM Pocket's `PocketView`).
+- **When drawing starts.** At once everywhere, and a frame drawn before the
+  next composite replaces the one before it: every backend draws
+  speculatively, ahead of the display. The difference is how deep the queue
+  is behind the drawing:
+
+  - Windows (DWM), macOS (the layer's contents) and the web (the canvas):
+    the composite takes whatever was drawn last, so a frame drawn early costs
+    only its drawing, and Windows presents up to every key (97 a second at
+    100 keys), the web page draws every frame it gets (91-97).
+  - Android: a buffer posted to the `SurfaceView` is handed to SurfaceFlinger
+    at once and shown for a refresh whatever comes after; behind it is one
+    slot, which a newer buffer replaces. Measured on the emulator (API 35,
+    BLAST), three posts in a row showed two buffers a refresh apart - the
+    first and the last - 99 times in 100, each post returning in 0.3-2 ms;
+    the GL background surface did the same with `eglSwapInterval(0)` (with
+    the default 1, sometimes all three, in order). A newer frame drawn in the
+    same refresh is therefore shown a refresh after the first whatever the
+    view does, and the frames in between are drawn for nothing - on the
+    emulator about 12 ms of GPU each, taken from the newest frame's. So
+    `PocketView` posts the first frame of a refresh at once and the newest
+    one at the next refresh (Choreographer), which shows the same frames at
+    the same refreshes without those draws. Nothing piles up: the view keeps
+    only the newest frame text, a buffer queue has a fixed number of buffers
+    (a post waits for one when none is free), and its one waiting slot is
+    replaced.
 - **Frames dropped.** The terminal writes each frame before going on, so none
   waits to be dropped; the others hand a frame to a thread or a process that
   may be busy, and keep only the newest.
@@ -556,6 +578,15 @@ are as they will be - reasons above that rest on measurements taken before:
 - Whether Windows' render thread still pays, against drawing on the UI
   thread.
 - Android's tick rate (30 Hz by inheritance; above).
+- Android's one buffer a refresh, on a real device: there a frame's GPU work
+  is cheap, and posting every frame as it arrives may show the newest one a
+  little sooner (the paced one waits for the refresh to start drawing).
+  Measure both on hardware.
+- A view whose buffers are not taken (a window out of sight, the second
+  screen) makes a post wait for a free buffer: 17 ms for the third of three
+  posts in the probe above. XeFM Pocket's views share one draw thread, so
+  that wait holds up the other windows' frames. Find which windows draw
+  while not shown, and whether they should.
 - The web's 30 Hz, now that a frame not sent is replaced.
 - macOS paints the post effect's scanlines, vignette and roll band into the
   UI raster itself (AppKit's layer content filters drop custom CIFilters), so
