@@ -1,87 +1,93 @@
-"""The shader background's scale, measured (_render_scale)."""
-from puikit.backends._render_scale import (FADE_TAIL, LEVELS, TIMED_FRAMES, WARM_FRAMES,
-                                           ScaleCalibration, choose)
-
-PER_LEVEL = WARM_FRAMES + TIMED_FRAMES
-VM_PELAGIC = {0.35: 4.2, 0.5: 7.5, 0.75: 15.0, 1.0: 26.0}   # ms, a VMware guest
-REAL_GPU = {0.35: 0.5, 0.5: 0.7, 0.75: 1.2, 1.0: 2.0}
+"""The shader background's fraction of its scale, measured (_render_scale)."""
+from puikit.backends._render_scale import (EASE, FADE_TAIL, MIN_FRACTION, ScaleCalibration,
+                                           fit, solve)
 
 
-def _run(cal, ms_by_level, rate=30, t=0.0):
-    drawn = []
+def cost(a, b):
+    return lambda f: a + b * f * f
+
+
+VM_PELAGIC = cost(1.5, 24.0)     # ms; 25.5 at its own scale in a VMware guest
+REAL_GPU = cost(0.3, 1.7)
+
+
+def _fade_in(cal, model, rate=30, t=0.0):
+    seen = []
+    cal.begin(("scene", 800, 600), fade_in=True, now=t)
     while cal.measuring:
-        level = cal.level
-        drawn.append(level)
         t += 0.033
-        cal.record(ms_by_level[level] + (40.0 if len(drawn) % PER_LEVEL == 1 else 0.0), rate, t)
-    return drawn, t
+        f = cal.fraction(t)
+        seen.append((f, cal.opacity(t)))
+        cal.record(model(f), rate, t)
+    return seen, t
 
 
-def test_coarsest_first_and_stops_at_the_first_level_over_budget():
+def test_fit_recovers_fixed_and_pixel_parts():
+    a, b = fit([(f, VM_PELAGIC(f)) for f in (0.3, 0.4, 0.5, 0.6)])
+    assert abs(a - 1.5) < 1e-6 and abs(b - 24.0) < 1e-6
+    assert solve(a, b, 8.33) == ((8.33 - 1.5) / 24.0) ** 0.5
+    assert solve(a, b, 1.0) == MIN_FRACTION and solve(0.1, 1.0, 100.0) == 1.0
+
+
+def test_a_new_background_rises_without_steps_and_stops_at_the_budget():
     cal = ScaleCalibration()
-    cal.begin(("scene", 800, 600), fade_in=True)
-    drawn, _ = _run(cal, VM_PELAGIC)
-    # 0.75 is over a quarter of the GPU at 30 a second: 1.0 is never drawn.
-    assert drawn == [0.35] * PER_LEVEL + [0.5] * PER_LEVEL + [0.75] * PER_LEVEL
-    assert cal.factor == 0.5
-    assert set(cal.measured) == {0.35, 0.5, 0.75}
+    seen, t = _fade_in(cal, VM_PELAGIC)
+    fractions = [f for f, _ in seen]
+    assert fractions[0] == MIN_FRACTION and fractions == sorted(fractions)
+    assert max(b - a for a, b in zip(fractions, fractions[1:])) <= 0.05 + 1e-9
+    # A quarter of the GPU at 30 a second: 8.33 ms, so about 0.53 of its scale.
+    assert abs(cal.factor - ((8.333 - 1.5) / 24.0) ** 0.5) < 0.01
+    assert max(fractions) < 0.6                     # nothing much dearer was drawn
+    assert cal.fraction(t + EASE) == cal.factor
 
 
-def test_a_fast_gpu_keeps_the_scene_scale():
+def test_a_fast_gpu_reaches_the_scene_scale():
     cal = ScaleCalibration()
-    cal.begin("k", fade_in=True)
-    drawn, _ = _run(cal, REAL_GPU)
-    assert len(drawn) == len(LEVELS) * PER_LEVEL and cal.factor == 1.0
-
-
-def test_warm_up_frames_do_not_count():
-    cal = ScaleCalibration()
-    cal.begin("k", fade_in=False)
-    _run(cal, REAL_GPU)                    # the first frame of each level is +40 ms
+    _fade_in(cal, REAL_GPU)
     assert cal.factor == 1.0
 
 
-def test_a_new_background_is_hidden_then_fades_in():
+def test_it_fades_in_from_hidden():
     cal = ScaleCalibration()
     cal.reset()
     assert cal.pending and cal.opacity(0.0) == 0.0
-    cal.begin(("scene", 800, 600), fade_in=True)
-    assert cal.opacity(0.0) == 0.0
-    seen = []
-    t = 0.0
+    seen, t = _fade_in(cal, REAL_GPU)
+    ops = [o for _, o in seen]
+    assert ops[0] == 0.0 and ops == sorted(ops) and ops[-1] < 1.0
+    assert cal.opacity(t + FADE_TAIL / 2) < 1.0 and cal.opacity(t + FADE_TAIL) == 1.0
+
+
+def test_a_resize_keeps_showing_and_eases_to_the_new_fraction():
+    cal = ScaleCalibration()
+    _, t = _fade_in(cal, VM_PELAGIC)
+    t += EASE                                       # the fade-in's own ease done
+    before = cal.factor
+    cal.begin(("scene", 800, 600), fade_in=False, now=t)
+    assert not cal.measuring                        # the same key
+    cal.begin(("scene", 400, 300), fade_in=False, now=t)
+    assert cal.measuring and cal.opacity(t) == 1.0 and cal.fraction(t) == before
+    small = cost(0.4, 6.0)                          # a quarter of the pixels
     while cal.measuring:
         t += 0.033
-        cal.record(REAL_GPU[cal.level], 30, t)
-        seen.append(cal.opacity(t))
-    assert seen == sorted(seen) and seen[-1] < 1.0     # rising, not there yet
-    assert cal.opacity(t + FADE_TAIL / 2) < 1.0
-    assert cal.opacity(t + FADE_TAIL) == 1.0
-
-
-def test_a_new_size_keeps_showing_and_the_same_key_is_kept():
-    cal = ScaleCalibration()
-    cal.begin(("scene", 800, 600), fade_in=True)
-    _run(cal, VM_PELAGIC)
-    cal.begin(("scene", 800, 600), fade_in=False)
-    assert not cal.measuring
-    cal.begin(("scene", 1024, 768), fade_in=False)
-    assert cal.measuring and cal.opacity(0.0) == 1.0 and cal.factor == 0.5
-    _run(cal, REAL_GPU)
+        cal.record(small(cal.fraction(t)), 30, t)
     assert cal.factor == 1.0
+    mid = cal.fraction(t + EASE / 2)
+    assert before < mid < 1.0 and cal.fraction(t + EASE) == 1.0
 
 
-def test_untimed_frames_give_up_on_the_scene_scale():
+def test_untimed_frames_give_up_and_keep_the_fraction():
     cal = ScaleCalibration()
-    cal.begin("k", fade_in=True)
+    cal.begin("k", fade_in=True, now=0.0)
     t = 0.0
     while cal.measuring:
         t += 0.033
         cal.record(None, 30, t)
-    assert cal.factor == 1.0
+    assert cal.factor == MIN_FRACTION
 
 
-def test_choose():
-    assert choose(VM_PELAGIC, 30) == 0.5
-    assert choose(REAL_GPU, 30) == 1.0
-    assert choose(VM_PELAGIC, 60) == 0.35
-    assert choose({1.0: 90.0, 0.35: 30.0}, 30) == 0.35
+def test_a_big_fixed_part_does_not_stop_the_rise_early():
+    # Mostly fixed cost: two points through the origin would predict a steep
+    # rise and stop at the first step.
+    cal = ScaleCalibration()
+    _fade_in(cal, cost(5.5, 6.0))       # 6.0 ms at 0.3, 8.3 at about 0.68
+    assert cal.factor > 0.6

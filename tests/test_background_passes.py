@@ -193,8 +193,15 @@ class TestPlan:
         data = _bg_graph.pass_uniforms(step, (10, 20, 3), 2, [(5, 6, 1)])
         assert len(data) == _bg_graph.PASS_UNIFORM_BYTES
         values = struct.unpack(f"{len(data) // 4}f", data)
-        assert values[:12] == (1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 3.0, 2.0, 5.0, 6.0, 1.0, 0.0)
+        # An input's w is the fraction of it in use: all of it unless told.
+        assert values[:12] == (1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 3.0, 2.0, 5.0, 6.0, 1.0, 1.0)
         assert set(values[12:]) == {0.0}
+
+    def test_pass_uniforms_carry_the_fraction_of_an_input_in_use(self):
+        step = _bg_graph.Step("e", 0, (("target", 1),), (0.0, 0.0, 0.0, 0.0), False)
+        data = _bg_graph.pass_uniforms(step, (10, 20, 1), 0, [(5, 6, 1, 0.5)])
+        values = struct.unpack(f"{len(data) // 4}f", data)
+        assert values[8:12] == (5.0, 6.0, 1.0, 0.5)
 
 
 @metal_only

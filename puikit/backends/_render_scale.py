@@ -1,118 +1,176 @@
 """How finely to render a shader background on this machine, decided by
-measuring it (xefm#1034).
+measuring it, and changed without steps (xefm#1034).
 
 A scene names its resolution (``Shader.resolution_scale`` /
 ``pixel_density``), but what that costs depends on the GPU: Pelagic at its
 own scale takes 1-3 ms a frame on a real GPU and 23-30 ms in a VMware guest,
-where 30 of them a second leave the UI no time. So the backend measures the
-scene at a few fractions of its scale and keeps the finest whose frames, at
-the rate the scene is drawn, take at most :data:`BUDGET` of the GPU's time.
-Then it keeps that: no level changes while the app is used, so nothing on
-screen shifts, and the targets are built once (rebuilding them costs 5-36 ms
-in that guest).
+where 30 of them a second leave the UI no time. So the backend renders the
+scene at a *fraction* of its scale - into that part of targets built once at
+the scene's own scale, so the fraction can change every frame with nothing
+rebuilt - and keeps the largest fraction whose frames, at the rate the scene
+is drawn, take at most :data:`BUDGET` of the GPU's time.
 
-It measures when a background is set (the app starting, a theme switch) and
-when the window settles at a new size. One level a frame, coarsest first, a
-frame timed from an idle GPU to its end; a level over the budget ends it, so
-the finer, dearer ones are never drawn. While a new background is measured
-it fades in from the bare backdrop as the levels get finer
-(:meth:`ScaleCalibration.opacity`), so the coarse frames pass for the start
-of a dissolve; after a resize the level in use stays on screen and the one
-being measured is drawn beside it."""
+When a background is set (the app starting, a theme switch) it is hidden
+until it can be measured, then fades in from the bare backdrop while the
+fraction rises from :data:`MIN_FRACTION`, a little every frame, each frame
+timed: the cost is fitted as ``a + b * fraction**2`` (a fixed part and one
+that grows with the pixels) and the rise stops where the next step would
+pass the budget. The scene sharpens as it appears, with no step to see.
+After the window settles at a new size the fraction in use is timed a few
+frames and eased to the new fit over :data:`EASE` seconds. Otherwise the
+fraction stays: nothing shifts while the app is used."""
 
 from __future__ import annotations
 
 import statistics
 
-#: Fractions of the scene's own scale that are tried, coarsest first.
-LEVELS = (0.35, 0.5, 0.75, 1.0)
 #: The share of each second the background may take of the GPU.
 BUDGET = 0.25
-#: Per level: a frame not timed (first use of its targets), then frames timed.
-WARM_FRAMES = 1
-TIMED_FRAMES = 3
-#: Opacity reached by the end of measuring a new background; the rest of the
-#: way to full takes FADE_TAIL seconds after the decision.
+#: The fraction a new background starts from, and the least ever used.
+MIN_FRACTION = 0.3
+#: How much the fraction rises a frame while a new background fades in.
+STEP = 0.05
+#: Frames at the start not timed (first use of the targets, shader warm-up).
+WARM_FRAMES = 2
+#: Timed frames, at three fractions at least, before the fit decides.
+FIT_SAMPLES = 4
+#: Until then a frame over the allowance by more than this ends the rise.
+NOISE = 1.15
+#: Frames timed at the fraction in use after a resize.
+RESIZE_FRAMES = 4
+#: Opacity reached when the rise stops; the rest of the way takes FADE_TAIL s.
 MEASURE_OPACITY = 0.85
 FADE_TAIL = 0.3
-#: Frames given up on when the GPU's end cannot be told: keep the scene's scale.
-GIVE_UP_FRAMES = 30
+#: Seconds to ease from one fraction to another after a resize.
+EASE = 0.5
+#: Frames given up on when the GPU's end cannot be told: keep the fraction.
+GIVE_UP_FRAMES = 40
+
+
+def fit(samples: "list[tuple[float, float]]") -> "tuple[float, float]":
+    """``(a, b)`` of ``ms = a + b * f**2`` by least squares over ``(f, ms)``;
+    with too little spread in ``f``, all of it the pixels' part (``a = 0``)."""
+    xs = [f * f for f, _ in samples]
+    ys = [ms for _, ms in samples]
+    mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    var = sum((x - mx) ** 2 for x in xs)
+    if len(samples) < 3 or var < 1e-4:
+        return 0.0, my / max(mx, 1e-6)
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / var
+    if b <= 0.0:
+        return 0.0, my / max(mx, 1e-6)
+    return my - b * mx, b
+
+
+def solve(a: float, b: float, allowed: float) -> float:
+    """The fraction whose fitted cost is ``allowed`` ms, in [MIN_FRACTION, 1]."""
+    if b <= 0.0 or allowed <= a:
+        return MIN_FRACTION
+    return max(MIN_FRACTION, min(1.0, ((allowed - a) / b) ** 0.5))
 
 
 class ScaleCalibration:
     def __init__(self) -> None:
         self.key: object = None
-        self.factor = 1.0
         self.fade_in = False
-        #: The last decision's medians (ms per level), for diagnostics.
-        self.measured: "dict[float, float]" = {}
-        self._index = -1                  # into LEVELS while measuring, else -1
-        self._frames = 0                  # at the current level
+        #: The fraction chosen (what is rendered once measuring is over).
+        self.factor = 1.0
+        #: The last fit, ``(a, b)``, and the allowance it was solved for (ms).
+        self.model: "tuple[float, float] | None" = None
+        self.allowed = 0.0
+        self._current = 1.0              # rendered while measuring
+        self._measuring = False
+        self._frames = 0
         self._samples: list = []
-        self._total = 0                   # frames since begin
+        self._ease: "tuple[float, float, float] | None" = None   # from, to, t0
         self._done_at: "float | None" = None
         self._done_opacity = 1.0
 
     def reset(self) -> None:
         """A new background: measure it before showing it (:attr:`pending`)."""
         self.key = None
-        self._index = -1
+        self._measuring = False
+        self._ease = None
         self._done_at = None
 
     @property
     def pending(self) -> bool:
-        """Reset and not begun: a new background not yet measurable."""
         return self.key is None
 
     @property
     def measuring(self) -> bool:
-        return self._index >= 0
+        return self._measuring
 
-    @property
-    def level(self) -> float:
-        """The level to render and time this frame."""
-        return LEVELS[self._index]
-
-    def begin(self, key: object, fade_in: bool) -> None:
-        """Measure again when ``key`` (the scene, the size) is new; with
-        ``fade_in`` the scene is shown only as :meth:`opacity` says."""
+    def begin(self, key: object, fade_in: bool, now: float) -> None:
+        """Measure again when ``key`` (the scene, the size) is new."""
         if key == self.key:
             return
+        start = self.fraction(now)
         self.key, self.fade_in = key, fade_in
-        self.measured = {}
-        self._index, self._frames, self._samples, self._total = 0, 0, [], 0
-        self._done_at = None
+        self._measuring, self._frames, self._samples = True, 0, []
+        self._ease, self._done_at = None, None
+        self._current = MIN_FRACTION if fade_in else start
+
+    def fraction(self, now: float) -> float:
+        """The fraction to render this frame."""
+        if self._measuring:
+            return self._current
+        if self._ease is not None:
+            f0, f1, t0 = self._ease
+            t = (now - t0) / EASE
+            if t >= 1.0:
+                self._ease = None
+                return f1
+            t = t * t * (3.0 - 2.0 * t)
+            return f0 + (f1 - f0) * t
+        return self.factor
 
     def record(self, ms: "float | None", rate: float, now: float) -> bool:
-        """The time of this frame's render at :attr:`level` (``None``: not
-        known); ``rate`` is the scene's frames a second. True once decided."""
-        if not self.measuring:
+        """This frame's render time at :meth:`fraction` (``None``: not known),
+        the scene drawn ``rate`` times a second. True once decided."""
+        if not self._measuring:
             return False
         self._frames += 1
-        self._total += 1
         if ms is not None and self._frames > WARM_FRAMES:
-            self._samples.append(ms)
-        if len(self._samples) < TIMED_FRAMES:
-            if self._total >= GIVE_UP_FRAMES and not self.measured and not self._samples:
-                return self._decide(1.0, now)
+            self._samples.append((self._current, ms))
+        self.allowed = BUDGET * 1000.0 / max(1.0, rate)
+        if not self._samples:
+            if self._frames >= GIVE_UP_FRAMES:
+                return self._decide(self._current, now)
             return False
-        level = self.level
-        cost = statistics.median(self._samples)
-        self.measured[level] = cost
-        if cost > BUDGET * 1000.0 / max(1.0, rate):
-            finer_ok = [lv for lv in self.measured if lv < level]
-            return self._decide(max(finer_ok) if finer_ok else level, now)
-        if self._index == len(LEVELS) - 1:
-            return self._decide(level, now)
-        self._index += 1
-        self._frames, self._samples = 0, []
+        a, b = self.model = fit(self._samples)
+        if not self.fade_in:
+            if len(self._samples) >= RESIZE_FRAMES:
+                return self._decide(solve(a, b, self.allowed), now)
+            return False
+        nxt = min(1.0, self._current + STEP)
+        spread = len({round(f, 3) for f, _ in self._samples})
+        if len(self._samples) < FIT_SAMPLES or spread < 3:
+            # Too few points to tell the fixed part from the pixels' part (a
+            # fit through two would call it all pixels and stop at once): go
+            # by what was measured until there are.
+            recent = statistics.median(ms for _, ms in self._samples[-2:])
+            if recent > self.allowed * NOISE:
+                done = [f for f, ms in self._samples if ms <= self.allowed]
+                return self._decide(max(done) if done else MIN_FRACTION, now)
+            if self._current >= 1.0:
+                return self._decide(1.0, now)
+            self._current = nxt
+            return False
+        if a + b * nxt * nxt > self.allowed or self._current >= 1.0:
+            # The fit's answer, at most a step past what was drawn (eased to).
+            return self._decide(min(nxt, solve(a, b, self.allowed)), now)
+        self._current = nxt
         return False
 
     def _decide(self, factor: float, now: float) -> bool:
         self._done_opacity = self.opacity(now)
+        start = self._current
+        self._measuring = False
         self.factor = factor
-        self._index = -1
         self._done_at = now
+        if abs(start - factor) > 1e-3:
+            self._ease = (start, factor, now)
         return True
 
     def opacity(self, now: float) -> float:
@@ -121,20 +179,10 @@ class ScaleCalibration:
             return 0.0
         if not self.fade_in:
             return 1.0
-        if self.measuring:
-            planned = len(LEVELS) * (WARM_FRAMES + TIMED_FRAMES)
-            return MEASURE_OPACITY * min(1.0, self._total / planned)
+        if self._measuring:
+            rise = (self._current - MIN_FRACTION) / (1.0 - MIN_FRACTION)
+            return MEASURE_OPACITY * min(1.0, 0.15 + 0.85 * rise) if self._frames > WARM_FRAMES else 0.0
         if self._done_at is None:
             return 1.0
         t = min(1.0, (now - self._done_at) / FADE_TAIL)
         return self._done_opacity + (1.0 - self._done_opacity) * t
-
-
-def choose(measured: "dict[float, float]", rate: float, budget: float = BUDGET) -> float:
-    """The finest level whose frames at ``rate`` a second fit ``budget``,
-    else the coarsest measured."""
-    allowed = budget * 1000.0 / max(1.0, rate)
-    for level in sorted(measured, reverse=True):
-        if measured[level] <= allowed:
-            return level
-    return min(measured) if measured else 1.0

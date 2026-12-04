@@ -4267,11 +4267,12 @@ class WindowsBackend(Backend):
         native.rt_draw_bitmap(self._render_target, bitmap, dest, bg.opacity, None)
 
     def _render_shader_texture(self, now: float) -> Any:
-        """Render the shader background for this frame at the scale measured
-        for this machine (_render_scale): a new background, or a settled new
-        size, is measured one level a frame, coarsest first, each timed to the
-        GPU's end; then the chosen level stays. Returns the texture to show
-        (None: the bare backdrop); how much of it is self._bg_opacity."""
+        """Render the shader background for this frame at the fraction of its
+        scale measured for this machine (_render_scale): the texture and the
+        targets keep the scene's own scale, and the frame draws into their
+        top-left part, so the fraction changes without steps or rebuilds.
+        Returns the texture (None: the bare backdrop); self._bg_opacity is how
+        much of it to show and the D3D object's ``drawn`` the part to show."""
         d3d, bg, cal = self._d3d_shader, self._background, self._bg_scale
         cw, ch = self._client_size_px()
         base = bg.render_scale(self._dpi_scale)
@@ -4279,38 +4280,26 @@ class WindowsBackend(Backend):
         if size != self._bg_size_seen:
             self._bg_size_seen, self._bg_size_since = size, now
         if now - self._bg_size_since >= _BG_SCALE_SETTLE and d3d.settled:
-            # A new scene fades in as it is measured; a new size keeps the
-            # level in use on screen meanwhile.
-            cal.begin((id(bg), size), fade_in=cal.pending or cal.key[0] != id(bg))
+            # A new scene fades in as it is measured; a new size keeps showing.
+            cal.begin((id(bg), size), fade_in=cal.pending or cal.key[0] != id(bg), now=now)
         self._bg_opacity = cal.opacity(now)
-        args = (self._bg_clock, _smoothstep(self._bg_fade))
-        kwargs = dict(seed=self._bg_seeds.seed, seed_prev=self._bg_seeds.prev,
-                      seed_mix=self._bg_seeds.mix)
-
-        def dims(level: float) -> tuple:
-            scale = base * level
-            return max(1, int(cw * scale)), max(1, int(ch * scale)), self._dpi_scale * scale
         if cal.pending:
             return None                    # not measurable yet: the backdrop alone
+        fraction = cal.fraction(now)
+        w, h = max(1, int(cw * base)), max(1, int(ch * base))
+        args = (w, h, self._bg_clock, _smoothstep(self._bg_fade))
+        kwargs = dict(seed=self._bg_seeds.seed, seed_prev=self._bg_seeds.prev,
+                      seed_mix=self._bg_seeds.mix, pixel_scale=self._dpi_scale * base * fraction,
+                      fraction=fraction)
         if not cal.measuring:
-            w, h, px = dims(cal.factor)
-            return d3d.render_to_texture(w, h, *args, pixel_scale=px, **kwargs)
-        d3d.keep_sizes(True)
-        level, shown_level = cal.level, cal.factor
-        w, h, px = dims(level)
-        shown, ms = d3d.timed_render(w, h, *args, pixel_scale=px, **kwargs)
+            return d3d.render_to_texture(*args, **kwargs)
+        tex, ms = d3d.timed_render(*args, **kwargs)
         rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
         if cal.record(ms, rate, now):
-            w, h, px = dims(cal.factor)
-            d3d.keep_sizes(False, current=(w, h))
-            _logger.info("background scale %.2f (%s ms a frame by level, %d a second)",
-                         cal.factor, ", ".join(f"{lv}: {t:.1f}" for lv, t in sorted(cal.measured.items())),
-                         rate)
-            return d3d.render_to_texture(w, h, *args, pixel_scale=px, **kwargs)
-        if not cal.fade_in and level != shown_level:
-            w, h, px = dims(shown_level)
-            shown = d3d.render_to_texture(w, h, *args, pixel_scale=px, **kwargs)
-        return shown
+            a, b = cal.model or (0.0, 0.0)
+            _logger.info("background scale %.2f of %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
+                         cal.factor, base, a, b, cal.allowed)
+        return tex
 
     def _render_shader_backdrop(self, shader_tex: Any) -> None:
         """Composite the shader's rendered texture as the frame's backdrop. The
@@ -4326,8 +4315,14 @@ class WindowsBackend(Backend):
         try:
             cw, ch = self._client_size_px()
             dest = native.D2D1_RECT_F(0.0, 0.0, float(cw), float(ch))
-            # Below 1 while a new background is measured and fades in (_render_scale).
-            native.rt_draw_bitmap(self._render_target, bitmap, dest, self._bg_opacity, None)
+            # Only the part the frame drew (render_to_texture's fraction),
+            # stretched; below 1 while a new background fades in (_render_scale).
+            dw, dh = self._d3d_shader.drawn
+            # Half a pixel in from the far edges: the linear filter would blend
+            # in the texel past them, which this frame did not draw.
+            source = (native.D2D1_RECT_F(0.0, 0.0, max(0.5, dw - 0.5), max(0.5, dh - 0.5))
+                      if dw > 0 and dh > 0 else None)
+            native.rt_draw_bitmap(self._render_target, bitmap, dest, self._bg_opacity, source)
         finally:
             bitmap.release()
 

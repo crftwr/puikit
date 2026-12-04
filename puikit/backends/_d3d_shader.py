@@ -470,12 +470,11 @@ class D3DShaderBackground:
         self._bake_next = 0
         # What the last complete frame was rendered from (see render_to_texture).
         self._last_frame: tuple | None = None
+        self._fraction = 1.0                # this frame's (render_to_texture)
         self._gate = FrameGate()            # Shader.frame_rate
-        # Sizes rendered while the scale is measured (_render_scale): each
-        # keeps its texture and targets, (tex, rtv, sized, sized_for), so the
-        # levels take turns without rebuilding them.
-        self._keep_sizes = False
-        self._spare: "dict[tuple[int, int], tuple]" = {}
+        # The part of the texture and the drawable-sized targets the last
+        # frame drew, in pixels (render_to_texture's ``fraction``).
+        self.drawn: "tuple[float, float]" = (0.0, 0.0)
         self._event: ComPtr | None = None   # a query, to wait for the GPU
         # A compile running in the background (set_shader(wait=False)): which
         # set_shader it belongs to, and what it produced once done.
@@ -683,7 +682,6 @@ class D3DShaderBackground:
 
     def _release_graph(self) -> None:
         """Drop the pixel shaders and targets of the current graph."""
-        self._drop_spares()
         for ps in self._pixel.values():
             ps.release()
         self._pixel = {}
@@ -808,7 +806,8 @@ class D3DShaderBackground:
                 entry = self._target_entry(i)
                 views.append(entry[2])
                 samplers.append(self._target_sampler)
-                extents.append(entry[3])
+                used = self._in_use(i, entry[3])
+                extents.append((*used, used[0] / entry[3][0] if entry[3][0] else 1.0))
         self._write(self._pass_cb, _bg_graph.pass_uniforms(step, size, slice_, extents))
         self._target(rtv, size[0], size[1])
         self._bind_textures(views, samplers)
@@ -824,7 +823,7 @@ class D3DShaderBackground:
                           fade: float = 1.0, block: bool = False,
                           seed: float = 0.0, seed_prev: float | None = None,
                           seed_mix: float = 1.0, pixel_scale: float = 1.0,
-                          force: bool = False) -> Any:
+                          force: bool = False, fraction: float = 1.0) -> Any:
         """Draw one frame into the (recreated-on-resize) offscreen texture and
         return its ``ComPtr``, or ``None`` when there is nothing to draw. The
         texture is owned by this object and reused across frames — the caller must
@@ -836,21 +835,33 @@ class D3DShaderBackground:
 
         Until the scene's textures are on the GPU (and for good if they failed to
         load) the frame is the bare backdrop; ``block`` waits for the decode
-        instead, for the window-free path."""
+        instead, for the window-free path.
+
+        ``fraction`` (0..1] renders the scene into only that part of the texture
+        and of its drawable-sized targets, from their top-left corner - as if
+        the drawable were that much smaller - so the render scale can change
+        from frame to frame, steplessly, with nothing rebuilt (_render_scale).
+        ``resolution`` and each pass's ``target`` are that part's size; a pass
+        reading a drawable-sized target finds the fraction in its
+        ``inputs[i].w`` (1 for a texture or an absolute target) and scales its
+        coordinates by it. :attr:`drawn` is the part drawn, for the caller to
+        show stretched over the window. ``force`` renders even when the
+        frame-rate gate or the unchanged-frame reuse would not."""
         self._adopt_pending()
         if self._plan is None or not self.available:
             return None
         width, height = max(1, int(width)), max(1, int(height))
-        self._switch_size(width, height)
         if not self._ensure_texture(width, height):
             return None
         # This backend renders the background inside the UI's own frame, so every
         # repaint -- a key press, a scroll -- would pay for a whole scene. When
         # nothing the shader sees has changed since the last complete frame, that
         # frame is still right: reuse it.
+        fraction = min(1.0, max(0.05, float(fraction)))
+        lw, lh = width * fraction, height * fraction
         key = (id(self._shader), width, height, float(elapsed), float(fade), float(seed),
                None if seed_prev is None else float(seed_prev), float(seed_mix),
-               float(pixel_scale))
+               float(pixel_scale), fraction)
         if key == self._last_frame and not force:
             return self._tex
         # Shader.frame_rate: within the interval, the last frame stands.
@@ -866,7 +877,7 @@ class D3DShaderBackground:
         clear_arr = (ctypes.c_float * 4)(*clear)
         ctx.call(_IDX_CTX_CLEAR_RENDER_TARGET_VIEW, None,
                  [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)], self._rtv.addr, clear_arr)
-        self._write_uniforms(width, height, elapsed, fade, seed, seed_prev, seed_mix,
+        self._write_uniforms(lw, lh, elapsed, fade, seed, seed_prev, seed_mix,
                              pixel_scale)
         ctx.call(_IDX_CTX_RS_SET_STATE, None, [ctypes.c_void_p], self._raster.addr)
         ctx.call(_IDX_CTX_IA_SET_INPUT_LAYOUT, None, [ctypes.c_void_p], None)
@@ -874,14 +885,23 @@ class D3DShaderBackground:
         if (not self._textures_ready(block) or not self._bake(block)
                 or not self._ensure_targets(width, height)):
             return self._tex
+        self._fraction = fraction
         for step in self._plan.frame:
             if step.output is None:
-                self._run(step, self._rtv, (width, height, 1), 0)
+                self._run(step, self._rtv, (lw, lh, 1), 0)
             else:
                 entry = self._target_entry(step.output)
-                self._run(step, entry[1], entry[3], 0)
+                self._run(step, entry[1], self._in_use(step.output, entry[3]), 0)
+        self.drawn = (lw, lh)
         self._last_frame = key
         return self._tex
+
+    def _in_use(self, j: int, extent: tuple) -> tuple:
+        """The part of target ``j`` this frame draws: all of an absolute one,
+        ``fraction`` of a drawable-sized one."""
+        if j in self._fixed or self._fraction >= 1.0:
+            return extent
+        return (extent[0] * self._fraction, extent[1] * self._fraction, extent[2])
 
     def render_pixels(self, width: int, height: int, elapsed: float,
                       fade: float = 1.0, seed: float = 0.0, seed_prev: float | None = None,
@@ -1153,16 +1173,6 @@ class D3DShaderBackground:
 
     # --- measuring the scale (_render_scale) ------------------------------
 
-    def keep_sizes(self, keep: bool, current: "tuple[int, int] | None" = None) -> None:
-        """While ``keep``, a size rendered before keeps its texture and
-        targets for when it comes round again; off, all go but ``current``'s
-        (or the size rendered last)."""
-        if not keep and current is not None:
-            self._switch_size(*current)
-        self._keep_sizes = keep
-        if not keep:
-            self._drop_spares()
-
     @property
     def settled(self) -> bool:
         """Compiled, textures on the GPU, once passes baked: a frame now is a
@@ -1174,28 +1184,6 @@ class D3DShaderBackground:
         if self._plan is None or not self.available:
             return False
         return self._textures_ready(False) and self._bake(False)
-
-    def _switch_size(self, width: int, height: int) -> None:
-        if not self._keep_sizes or self._tex is None or self._tex_size == (width, height):
-            return
-        self._spare[self._tex_size] = (self._tex, self._rtv, self._sized, self._sized_for)
-        self._tex = self._rtv = None
-        self._sized, self._sized_for = {}, (0, 0)
-        kept = self._spare.pop((width, height), None)
-        if kept is not None:
-            self._tex, self._rtv, self._sized, self._sized_for = kept
-            self._tex_size = (width, height)
-
-    def _drop_spares(self) -> None:
-        for tex, rtv, sized, _for in self._spare.values():
-            for entry in sized.values():
-                for obj in entry[:3]:
-                    if obj is not None:
-                        obj.release()
-            for obj in (rtv, tex):
-                if obj is not None:
-                    obj.release()
-        self._spare = {}
 
     def wait_gpu(self) -> bool:
         """Block until the GPU has done everything submitted so far (an
