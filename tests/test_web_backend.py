@@ -348,7 +348,8 @@ def test_serialize_fill_and_text_to_pixels():
     b.fill_rect(0, 0, 10, 2, Style(bg=(10, 20, 30)))
     b.draw_text(1, 1, "Hi", Style(fg=(255, 0, 0)))
     ops = b._serialize(b._back)
-    assert ops[0] == ["fill", 0.0, 0.0, 10 * bw, 2 * bh, "rgba(10,20,30,1.000)"]
+    # Pixels go out rounded to 1/100 (a full float repr bloated the frame).
+    assert ops[0] == ["fill", 0.0, 0.0, round(10 * bw, 2), round(2 * bh, 2), "rgba(10,20,30,1.000)"]
     # Default style is grid-aligned -> a gtext op; "Hi" is one primary-font cell.
     text = ops[-1]
     assert text[0] == "gtext"
@@ -357,6 +358,89 @@ def test_serialize_fill_and_text_to_pixels():
     cells = text[-1]
     assert len(cells) == 1 and cells[0][0] == "Hi"
     assert cells[0][1] == pytest.approx(1 * bw)      # cell x at column 1
+    assert all(round(v, 2) == v for v in text[6:8])  # pixels to 1/100
+
+
+def test_frame_json_keeps_each_commands_ops_and_matches_dumping_them():
+    """present() writes a frame from each command's JSON kept between frames
+    (_serialize_json, xefm#1034): the text is what dumping the ops writes,
+    the same again from the memo, and new once the base unit changes."""
+    from puikit import Font
+    b = _backend()
+
+    def draw():
+        b.clear()
+        b.fill_rect(0, 0, 10, 2, Style(bg=(10, 20, 30)))
+        b.draw_text(1, 1, "Hi あ", Style(fg=(255, 0, 0)))
+        b.draw_text(1, 2, "sans", Style(fg=(1, 2, 3), font=Font(monospace=False)))
+        b.draw_box(0, 0, 5, 3, hints={"fill": True}, style=Style(bg=(4, 5, 6)))   # a dict: not kept
+        b.draw_scrollbar(9, 0, 3, 0.2, 0.5, Style())
+        return b._back
+    frame = draw()
+    want = json.dumps(b._serialize(frame), separators=(",", ":"))
+    assert b._serialize_json(frame) == want
+    assert b._serialize_json(draw()) == want                 # from the memo
+    assert len(b._ser_memo) == 4                             # all but the box
+    msg = json.loads(b._frame_json({"type": "frame", "w": 1.0, "h": 2.0}, want))
+    assert msg["type"] == "frame" and msg["ops"] == json.loads(want)
+    b._base_w *= 2                                           # what the ops depend on
+    frame = draw()
+    assert b._serialize_json(frame) == json.dumps(b._serialize(frame), separators=(",", ":"))
+    assert b._serialize_json(frame) != want
+
+
+def test_a_frame_goes_as_pieces_the_page_keeps_and_a_moved_row_is_the_same_piece():
+    """A frame is a list of pieces the page keeps (_frame_parts, xefm#1034):
+    put together it is what serializing the frame gives, a row that moved is
+    the same piece placed lower (nothing defined again), a command that
+    cannot be a key goes as the frame's own piece, and a new base unit
+    starts the pieces over."""
+    b = _backend()
+    server = _FakeServer()
+    b._server = server
+    defs = []
+    real_take = server.pieces.take
+
+    def take(msg):
+        if msg.get("type") == "defs":
+            defs.append(msg)
+        return real_take(msg)
+    server.pieces.take = take
+
+    def frame(rows):
+        b.clear()
+        for y, text in rows:
+            b.fill_rect(0, y, 10, 1, Style(bg=(10, 20, 30)))
+            b.draw_text(1, y, text, Style(fg=(255, 0, 0)))
+        b.draw_box(0, 0, 5, 3, hints={"fill": True}, style=Style(bg=(4, 5, 6)))
+        display = list(b._back)
+        b.present()
+        return display, server.sent[-1]
+
+    def same(display, sent):
+        want = b._serialize(display)
+        got = sent["ops"]
+        assert len(got) == len(want)
+        for g, w in zip(got, want):
+            assert g[0] == w[0]
+            for a, c in zip(g, w):
+                if isinstance(a, float):
+                    assert abs(a - c) <= 0.011
+                else:
+                    assert a == c
+    display, sent = frame([(0, "alpha"), (1, "beta"), (2, "gamma")])
+    same(display, sent)
+    # The three rows' fills are one piece, row-relative; the texts are three.
+    assert defs[-1]["reset"] is True and len(defs[-1]["defs"]) == 4
+    n = len(defs)
+    display, sent = frame([(1, "alpha"), (2, "beta"), (3, "gamma")])  # scrolled down a row
+    same(display, sent)
+    assert len(defs) == n                    # nothing new to define
+    assert sent["tdefs"]                     # the box, a dict of hints: the frame's own
+    b._base_h *= 1.5
+    display, sent = frame([(1, "alpha")])
+    same(display, sent)
+    assert defs[-1]["reset"] is True
 
 
 def test_serialize_reverse_swaps_and_dim_alpha():
@@ -403,20 +487,12 @@ def test_serialize_clip_pair_and_scrollbar():
 def test_panel_render_sends_a_frame():
     b = _backend()
 
-    class FakeServer:
-        def __init__(self):
-            self.sent = []
-
-        def send(self, text):
-            self.sent.append(text)
-            return True
-
-    b._server = FakeServer()
+    b._server = _FakeServer()
     panel = Panel(b)
     panel.add(Label("Hi"), x=0, y=0, w=10, h=1)
     panel.add(Button("OK"), x=0, y=2, w=8, h=1)
     panel.render()
-    frame = json.loads(b._server.sent[-1])
+    frame = b._server.sent[-1]
     assert frame["type"] == "frame"
     assert isinstance(frame["ops"], list) and frame["ops"]
     # The frame carries the CSS size it was laid out for, so the client can size
@@ -564,6 +640,68 @@ def test_transport_handshake_and_roundtrip():
         server.close()
 
 
+def test_a_page_that_has_not_drawn_its_frame_is_sent_only_the_newest_after_it():
+    """The UI thread never waits on the socket: frames go from a sender
+    thread, at most two on their way. Frames made while the page has not said
+    it drew the last one replace each other; other messages all go, in
+    order, without waiting for the page."""
+    connected = []
+    server = WebServer("/nonexistent", "/nonexistent", lambda m: None, lambda: connected.append(True))
+    port = server.start()
+    try:
+        s = _ws_connect(port)
+        for _ in range(50):
+            if connected:
+                break
+            time.sleep(0.02)
+        for n in (1, 2):                                          # two on their way
+            assert server.send_frame('{"type":"frame","n":%d}' % n)
+            assert json.loads(_ws_recv_text(s))["n"] == n
+        for n in (3, 4, 5):
+            server.send_frame('{"type":"frame","n":%d}' % n)
+        server.send('{"type":"cursor","shape":"text"}')
+        assert json.loads(_ws_recv_text(s))["type"] == "cursor"   # not held for the page
+        s.settimeout(0.3)
+        with pytest.raises(socket.timeout):
+            _ws_recv_text(s)                                      # 3-5 wait for "drawn"
+        s.settimeout(5)
+        _ws_send_text(s, '{"type":"drawn"}')
+        assert json.loads(_ws_recv_text(s))["n"] == 5             # only the newest
+        s.close()
+    finally:
+        server.close()
+
+
+def test_a_zero_delay_call_runs_behind_the_input_queued_before_it():
+    """call_later(0) - Panel's frame put off behind input - is queued with the
+    events, not left for the next 30 Hz animation tick (xefm#1034)."""
+    from puikit import Event
+    b = WebBackend()
+    log = []
+
+    def handler(e):
+        log.append(e.key)
+        if e.key == "a":
+            b.call_later(0, lambda: log.append("later"))
+            assert b.input_pending()                # b, later in this batch
+    b._queue.put(Event(EventType.KEY, key="b"))
+    b._drain(Event(EventType.KEY, key="a"), handler)
+    b._drain(b._queue.get_nowait(), handler)
+    assert log == ["a", "b", "later"]
+
+
+def test_a_delayed_call_arrives_from_a_timer_and_can_be_cancelled():
+    b = WebBackend()
+    log = []
+    b.call_later(0.02, lambda: log.append("late"))
+    cancel = b.call_later(0.02, lambda: log.append("never"))
+    cancel()
+    time.sleep(0.1)
+    while not b._queue.empty():
+        b._drain(b._queue.get_nowait(), lambda e: None)
+    assert log == ["late"]
+
+
 def test_gtext_breaks_out_glyphs_that_do_not_advance_one_column():
     # A gtext cell is one fillText, so the browser lays it out at the font's own
     # advances: every glyph batched into a cell must advance exactly one base
@@ -612,11 +750,18 @@ def test_gtext_marks_solo_cells_with_the_cell_to_seat_them_in():
 
 
 class _FakeServer:
+    """Keeps what it is sent, a frame with its pieces put together ("ops")."""
+
     def __init__(self):
         self.sent = []
+        self.pieces = web_backend.FramePieces()
 
     def send(self, text):
-        self.sent.append(json.loads(text))
+        msg = json.loads(text)
+        if msg.get("type") == "defs":
+            self.pieces.take(msg)
+            return True
+        self.sent.append(self.pieces.take(msg) or msg)
         return True
 
 
@@ -780,3 +925,46 @@ def test_the_client_runs_graphs_and_draws_the_text_shadow():
         js = f.read()
     assert 'msg.kind === "graph"' in js and "puikit_s(\\d)_" in js
     assert "msg.drop_shadow" in js and "shadowOffsetY = textShadow.dy" in js
+
+
+# --- frames: only the rows that changed ----------------------------------------
+
+
+def _present(b, commands):
+    b._back = list(commands)
+    b.present()
+    return b._server.sent[-1] if b._server.sent else None
+
+
+def test_an_unchanged_frame_is_not_sent():
+    """A frame equal to the one the page shows is not sent; any change sends
+    the whole frame, and a reloaded page gets one whatever it was sent."""
+    from puikit import Style
+    b = _backend()
+    b._server = _FakeServer()
+    row = lambda y, t: ("text", 0, y, t, Style())
+    first = _present(b, [row(0, "a"), row(1, "b"), row(2, "c")])
+    assert len(first["ops"]) == 3 and "dirty" not in first
+    second = _present(b, [row(0, "a"), row(1, "B"), row(2, "c")])
+    assert len(second["ops"]) == 3 and "dirty" not in second
+    sent = len(b._server.sent)
+    _present(b, [row(0, "a"), row(1, "B"), row(2, "c")])
+    assert len(b._server.sent) == sent                # nothing new: not sent
+    b._on_connect()                                   # a reloaded page starts blank
+    assert _present(b, [row(0, "a"), row(1, "B"), row(2, "c")])["type"] == "frame"
+
+
+def test_input_pending_sees_input_queued_or_left_in_the_batch():
+    from puikit import Event, EventType
+    b = _backend()
+    assert not b.input_pending()
+    b._queue.put(Event(type=EventType.MOUSE_MOVE, x=1, y=1))
+    assert not b.input_pending()                      # a pointer move is not input
+    b._queue.put(Event(type=EventType.KEY, key="a"))
+    assert b.input_pending()
+    b._queue.queue.clear()
+    seen = []
+    first = Event(type=EventType.KEY, key="x")
+    b._queue.put(Event(type=EventType.KEY, key="y"))
+    b._drain(first, lambda e: seen.append(b.input_pending()))
+    assert seen == [True, False]

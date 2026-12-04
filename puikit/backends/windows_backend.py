@@ -26,6 +26,7 @@ remain deferred — see the PROFILE override below.
 
 from __future__ import annotations
 
+import logging
 import ctypes
 import functools
 import math
@@ -46,6 +47,7 @@ from . import _win32_native as native
 from ._win32_keys import chord_glyph, chord_vk
 from ._bg_seed import SceneSeed
 from ._d3d_shader import HAVE_D3D_SHADER, D3DShaderBackground
+from ._render_scale import ScaleCalibration
 from ..background import Shader, Wallpaper
 from ..backend import (
     Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute,
@@ -102,7 +104,11 @@ _DEFAULT_BG = (24, 24, 24)
 #: The animated background coasts to a stop when the app is idle or unfocused and
 #: spins back up on the next input — the same park/re-arm shape as the CRT roll.
 #: Seconds of no input before the animation begins slowing.
+_logger = logging.getLogger(__name__)
 _BG_IDLE_TIMEOUT = 15.0
+#: How long the window keeps a size before the background's scale is measured
+#: for it (_render_scale): not on every step of a drag.
+_BG_SCALE_SETTLE = 0.3
 #: Seconds the coast-down and spin-up ramps take (see _approach / _smoothstep).
 #: A scene that declares ``idle="fade"`` dissolves over these same spans on its own
 #: ramp (_bg_fade) but does **not** ride the rate ramp: it keeps full speed until it
@@ -283,21 +289,26 @@ def _text_shadow_runs(front: list) -> "list[tuple[int, int, tuple | None]]":
     the run's first text command, how many text commands it holds, the clip in
     force)``, where the clip is the intersection of the ``clip_push`` rects
     around it in base units ``(x0, y0, x1, y1)``, or None. A run is
-    consecutive ``text`` commands: it breaks at any other command (a fill, a
-    clip, a group boundary), so its shadow is drawn where the text was, over
-    what came before and under what comes after, and a text with a background
-    of its own starts a new one, so the shadow lands on that background. Pure,
-    for unit tests."""
+    consecutive ``text`` commands on one row: it breaks at any other command
+    (a fill, a clip, a group boundary), so its shadow is drawn where the text
+    was, over what came before and under what comes after; a text with a
+    background of its own starts a new one, so the shadow lands on that
+    background; and so does a text on another row, so a row's run is the same
+    wherever the row is drawn (a scroll finds its shadow kept,
+    _cache_text_runs) and the row below casts its shadow over this one, as
+    macOS's shadow per draw does. Pure, for unit tests."""
     runs: list = []
     current: "list | None" = None
     clips: list = []
     ordinal = 0
+    row = None
     for command in front:
         kind = command[0]
         if kind == "text":
-            if current is None or _text_bg(command[4]) is not None:
+            if current is None or _text_bg(command[4]) is not None or command[2] != row:
                 current = [ordinal, 0, clips[-1] if clips else None]
                 runs.append(current)
+                row = command[2]
             current[1] += 1
             ordinal += 1
             continue
@@ -315,41 +326,99 @@ def _text_shadow_runs(front: list) -> "list[tuple[int, int, tuple | None]]":
     return [(first, count, clip) for first, count, clip in runs]
 
 
-class _TextBuffer:
-    """The text drop shadow's buffer (see _shadow_run): a transparent bitmap
-    runs of text are drawn into, packed in rows, with its own device context,
-    and ``shadow``, an alpha-only bitmap of the same size holding the runs'
-    shadows, blurred once for all of them by ``blur`` / ``tint`` (effects of
-    the buffer's context). What it holds is a page of ``front``, the display
-    list: ``placed`` maps the ordinal of a run's first text command to the
-    run's slot ``(x, y, w, h)``, for the runs from the ``start``-th text
-    command on that fit (_pack_text_page). ``params`` are the shadow and DPI
-    the effects were set for."""
+def _pack_band(items, width: int, limit: "int | None" = None) -> "tuple[dict, int]":
+    """Shelf-pack ``items`` ``(key, w, h)`` in their order (tallest first, as
+    the callers sort them) into a band ``width`` wide: each on the first shelf
+    it fits beside the runs already there, else on a new shelf below. Returns
+    ``({key: (x, y)}, the band's height)``, y from the band's top; a key seen
+    again shares its first slot. With ``limit``, an item that would make the
+    band taller than that is left out (missing from the map). Pure, for unit
+    tests."""
+    shelves: list = []                  # [y, height, x used]
+    height = 0
+    placed: dict = {}
+    for key, w, h in items:
+        if key in placed:
+            continue
+        for shelf in shelves:
+            if h <= shelf[1] and shelf[2] + w <= width:
+                placed[key] = (shelf[2], shelf[0])
+                shelf[2] += w
+                break
+        else:
+            if limit is not None and height + h > limit:
+                continue
+            shelves.append([height, h, w])
+            placed[key] = (0, height)
+            height += h
+    return placed, height
 
-    __slots__ = ("dc", "bitmap", "size", "shadow", "blur", "tint", "params",
-                 "front", "start", "placed")
+
+class _TextBuffer:
+    """The text drop shadow's buffer (see _shadow_run): ``final``, a bitmap
+    holding runs of text each over its shadow, ready to draw, with its own
+    device context. Runs are drawn a band at a time (_draw_band): their glyphs
+    into ``scratch``, a bitmap the window's size, whose blur (``blur``, then
+    ``tint``, which keeps alpha times the shadow's peak) is drawn into the
+    band of ``final`` at the shadow's offset, and the glyphs over it - one blur
+    and two draws for the band, however many runs it holds.
+
+    What it holds for ``front``, the display list: ``placed`` maps the ordinal
+    of a run's first text command to its slot ``(x, y, w, h)`` in ``final``,
+    for the runs from the ``start``-th text command on (_pack_text_page).
+    ``params`` are the shadow and DPI the effects were set for.
+
+    Runs stay from list to list (_cache_text_runs): ``cache`` maps a run's key
+    (_run_key) to its slot, in ``bands``, a ring: ``[y, height, keys]``, oldest
+    first, each the runs one list brought, and ``head``, where the next band
+    goes. Room for a band is made by dropping the oldest bands; a run of one
+    the list still draws goes into the new band, drawn again. So the free room
+    is one stretch, from the head to the oldest band, and never fragments."""
+
+    __slots__ = ("dc", "final", "scratch", "size", "scratch_size", "blur", "tint", "params",
+                 "front", "start", "placed", "cache", "bands", "head")
 
     def __init__(self) -> None:
         self.dc: Any = None
-        self.bitmap: Any = None
+        self.final: Any = None
+        self.scratch: Any = None
         self.size: "tuple[int, int]" = (0, 0)
-        self.shadow: Any = None
+        self.scratch_size: "tuple[int, int]" = (0, 0)
         self.blur: Any = None
         self.tint: Any = None
         self.params: Any = None
         self.front: Any = None
         self.start = 0
         self.placed: dict = {}
+        self.cache: dict = {}
+        self.bands: list = []
+        self.head = 0
+
+    def forget(self) -> None:
+        """Drop the runs kept (what is in ``final`` is drawn over band by band)."""
+        self.cache = {}
+        self.bands = []
+        self.head = 0
 
     def release(self) -> None:
-        for resource in (self.tint, self.blur, self.shadow, self.bitmap, self.dc):
+        for resource in (self.tint, self.blur, self.scratch, self.final, self.dc):
             if resource is not None:
                 resource.release()
-        self.dc = self.bitmap = self.shadow = self.blur = self.tint = None
-        self.size = (0, 0)
+        self.dc = self.final = self.scratch = self.blur = self.tint = None
+        self.size = self.scratch_size = (0, 0)
         self.params = None
         self.front = None
         self.placed = {}
+        self.forget()
+
+
+#: ``PUIKIT_SHADOW_CACHE=0``: the text shadow's runs are drawn and blurred
+#: again for every new display list, as before the cache (_cache_text_runs).
+_SHADOW_CACHE = os.environ.get("PUIKIT_SHADOW_CACHE", "1") != "0"
+#: The text buffer's tallest (Direct2D's bitmap limit), and the most memory
+#: ``final`` takes (BGRA, 4 bytes a pixel) when it grows (_grow_text_buffer).
+_SHADOW_BUFFER_MAX = 16384
+_SHADOW_BUFFER_BYTES = 192 * 1024 * 1024
 
 
 def _color_f(color: tuple, alpha: float = 1.0) -> "native.D2D1_COLOR_F":
@@ -459,6 +528,19 @@ _WIDTH_CACHE_MAX = 8192
 #: measure_text answers kept by (text, style) (see measure_text).
 _MEASURE_MEMO_MAX = 8192
 _TIMER_ID = 1
+#: call_later(0)'s fallback timer (see call_later): fires only while a modal
+#: loop of Windows' own (a menu, a window drag) keeps run_event_loop from
+#: running the calls first.
+_SOON_TIMER_ID = 2
+#: Its period: SetTimer's floor (USER_TIMER_MINIMUM).
+_SOON_TIMER_MS = 10
+#: Not a clear color: set_clear_color's "never set" (None is "no color").
+_NO_CLEAR = object()
+#: The animation timer asks for no frame when one started this recently (a
+#: little under a display refresh): the frame that just started already shows
+#: this tick's state - a shader background, a fade - and a second one now would
+#: be drawn but never seen (Present does not wait for the refresh).
+_TICK_FRAME_GAP_S = 0.012
 #: Target interval between animation ticks (~60fps). The deadline the event
 #: loop's wait is bounded by, and the rate limit both tick sources share.
 _ANIM_FRAME_SECONDS = 1.0 / 60.0
@@ -1296,6 +1378,8 @@ class WindowsBackend(Backend):
         # with a shadow, released when the shadow goes. And the run plans of
         # the last few display lists (_text_shadow_plan).
         self._text_buffer: "_TextBuffer | None" = None
+        # The text buffer's height in window heights (_grow_text_buffer).
+        self._text_buffer_rows = 2.0
         self._shadow_plans: dict[int, tuple] = {}
         # The current frame's render target: the swap-chain bitmap normally, or a
         # command list while the CRT pass captures the frame for compositing.
@@ -1327,6 +1411,10 @@ class WindowsBackend(Backend):
         # _TIMER_ID so the animation timer's id can never collide.
         self._later_timers: dict[int, Callable[[], None]] = {}
         self._later_timer_next_id = 1000
+        # call_later(0) calls, in order: run by the event loop once no input
+        # waits (_run_soon), not by a timer.
+        self._soon: list[tuple[int, Callable[[], None]]] = []
+        self._soon_timer_armed = False
         # Presses of a folded key repeat still to dispatch (see _dispatch_repeats).
         self._repeats_left = 0
         # Display list double buffer: widgets fill `_back`, WM_PAINT reads
@@ -1386,6 +1474,7 @@ class WindowsBackend(Backend):
         self._measure_epoch = 0
         self._animations: dict[int, Animation] = {}
         self._anim_timer_running = False
+        self._last_frame_at = 0.0     # when the main window's last frame started
         # Deadline for the next animation tick, time.monotonic()-based. Both
         # tick sources (the event loop's bounded wait and WM_TIMER) go through
         # _pump_animation_tick, which honors this, so whichever gets there first
@@ -1469,6 +1558,11 @@ class WindowsBackend(Backend):
         # created lazily the first time a shader background is set (see
         # _sync_shader_layer), so an app that never uses one pays nothing.
         self._d3d_shader: Any = None
+        # How finely the shader background renders here, measured (_render_scale).
+        self._bg_scale = ScaleCalibration()
+        self._bg_size_seen: tuple = ()
+        self._bg_size_since = 0.0
+        self._bg_opacity = 1.0
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -2501,6 +2595,23 @@ class WindowsBackend(Backend):
             return super().call_later(delay_seconds, callback)
         timer_id = self._later_timer_next_id
         self._later_timer_next_id += 1
+        if delay_seconds <= 0:
+            # "As soon as the input waiting is handled": the event loop runs it
+            # once none waits. A timer would take 10-16 ms (USER_TIMER_MINIMUM,
+            # and WM_TIMER only when nothing else is queued) - the time a frame
+            # Panel put off behind a key's release waited for it (xefm#1034).
+            # The timer stays as a fallback for a modal loop of Windows' own,
+            # which runs no loop of ours.
+            self._soon.append((timer_id, self._watch_callback(callback)))
+            if not self._soon_timer_armed:
+                self._soon_timer_armed = True
+                native.user32.SetTimer(self._hwnd, _SOON_TIMER_ID, _SOON_TIMER_MS, None)
+
+            def cancel_soon() -> None:
+                self._assert_ui_thread("cancel (from call_later)")
+                self._soon = [(i, c) for i, c in self._soon if i != timer_id]
+
+            return cancel_soon
         self._later_timers[timer_id] = self._watch_callback(callback)
         # USER_TIMER_MINIMUM is 10 ms; SetTimer clamps shorter delays itself.
         native.user32.SetTimer(self._hwnd, timer_id, max(1, int(delay_seconds * 1000)), None)
@@ -2511,6 +2622,16 @@ class WindowsBackend(Backend):
                 native.user32.KillTimer(self._hwnd, timer_id)
 
         return cancel
+
+    def _run_soon(self) -> None:
+        """Run the call_later(0) calls queued so far; those they queue wait for
+        the next turn of the loop."""
+        calls, self._soon = self._soon, []
+        if self._soon_timer_armed and self._hwnd:
+            native.user32.KillTimer(self._hwnd, _SOON_TIMER_ID)
+        self._soon_timer_armed = False
+        for _timer_id, callback in calls:
+            callback()
 
     def _on_animation_tick(self) -> None:
         now = time.monotonic()
@@ -2538,6 +2659,10 @@ class WindowsBackend(Backend):
             or self._roll_active() or self._roll_needs_clear
         )
         self._roll_needs_clear = False
+        if needs_redraw and not finished and now - self._last_frame_at < _TICK_FRAME_GAP_S:
+            # A frame (most often the UI's own) started just now: the next tick
+            # draws, unless a frame starts again before it (_TICK_FRAME_GAP_S).
+            needs_redraw = False
         if needs_redraw and self._hwnd:
             native.user32.InvalidateRect(self._hwnd, None, False)
         if not self._animations and not self._tick_callbacks and self._hwnd:
@@ -2557,7 +2682,7 @@ class WindowsBackend(Backend):
         # be drawing the layer right now; it sees for itself that the layer
         # holds an older list (_acquire_ui_cache).
         if self._active_win is None and self._render_thread is None:
-            self._invalidate_ui_cache()  # a new display list to draw
+            self._invalidate_ui_cache(keep_pixels=True)  # a new display list to draw
         hwnd = self._target_hwnd()
         if hwnd:
             native.user32.InvalidateRect(hwnd, None, False)
@@ -2600,10 +2725,16 @@ class WindowsBackend(Backend):
 
     # --- background behind the UI (set_background) ---------------------------
 
-    @_holds_render_lock
     def set_clear_color(self, color: Any | None) -> None:
         # Set by the Panel on every render; a change repaints with that frame.
-        self._clear_colors[self._active_win] = tuple(color[:3]) if color else None
+        # The render lock only for a change: taken on every render, it made the
+        # UI thread wait out the render thread's frame on each one (xefm#1034:
+        # 4 s of a 20 s scroll).
+        value = tuple(color[:3]) if color else None
+        if self._clear_colors.get(self._active_win, _NO_CLEAR) == value:
+            return
+        with self._exclusive():
+            self._clear_colors[self._active_win] = value
 
     def set_background(self, background: Any | None) -> None:
         """Set the background behind the display list (see ``Backend.set_background``):
@@ -2621,6 +2752,7 @@ class WindowsBackend(Backend):
             self._bg_fade = 1.0
             self._bg_seeds.background_set()
             self._bg_running = False
+            self._bg_scale.reset()          # measured again, faded in (_render_scale)
             self._ensure_background_ticker()
         self._sync_shader_layer()
         if self._hwnd:
@@ -3101,9 +3233,15 @@ class WindowsBackend(Backend):
     _brush_key: Any = None
     #: The display list _ui_cache holds (see _acquire_ui_cache).
     _ui_cache_front: Any = None
+    #: The list whose drawing the UI bitmap's pixels still are, and what they
+    #: were drawn at - while both hold, an equal list draws nothing
+    #: (_ui_unchanged). None once anything else made the pixels stale.
+    _ui_pixels_front: Any = None
+    _ui_pixels_key: Any = None
     #: The UI bitmap's bitmap and the client size it was made at.
     _ui_bitmap: Any = None
     _text_buffer: Any = None
+    _text_buffer_rows = 2.0
     _shadow_plans: Any = None
     _ui_bitmap_size: Any = None
     #: Per-colour brushes, and the brush made with the render target.
@@ -3117,7 +3255,7 @@ class WindowsBackend(Backend):
     _gpu_timer: Any = None
     _gpu_timer_failed = False
 
-    def _invalidate_ui_cache(self, shadows: bool = True) -> None:
+    def _invalidate_ui_cache(self, shadows: bool = True, keep_pixels: bool = False) -> None:
         """Mark the UI bitmap stale, so the next frame draws the display list
         into it again. Called from every place its pixels would otherwise go
         stale (a new display list, a change to how it paints, the device
@@ -3126,14 +3264,21 @@ class WindowsBackend(Backend):
         The text shadow's run plans (their rects follow the fonts) go with
         it, except for ``shadows=False``: _acquire_ui_cache finding a layer of
         another list, none to keep during a transition, or a new size - a plan
-        is kept by its list and needs nothing more."""
+        is kept by its list and needs nothing more.
+
+        ``keep_pixels``: only the list changed (present, or a render thread
+        finding a newer one) - the pixels are still the old list's drawing,
+        and an equal list need not draw them again."""
         self._ui_cache = None
         self._ui_cache_front = None
+        if not keep_pixels:
+            self._ui_pixels_front = None
         if shadows:
             if self._shadow_plans:
                 self._shadow_plans.clear()
             if self._text_buffer is not None:
                 self._text_buffer.front = None
+                self._text_buffer.forget()   # the glyphs may draw otherwise now
 
     def _acquire_ui_cache(self, now: float, front: list | None = None) -> Any:
         """The UI bitmap: an offscreen bitmap holding ``front`` drawn over
@@ -3169,7 +3314,7 @@ class WindowsBackend(Backend):
             # it right then - there the list it was made from says it is stale.
             if self._ui_cache_front is front:
                 return self._ui_cache
-            self._invalidate_ui_cache(shadows=False)
+            self._invalidate_ui_cache(shadows=False, keep_pixels=True)
         rt = self._render_target
         size = self._client_size_px()
         if self._ui_bitmap is None or self._ui_bitmap_size != size:
@@ -3177,12 +3322,21 @@ class WindowsBackend(Backend):
             self._ui_bitmap = native.dc_create_target_bitmap(rt, *size)
             self._ui_bitmap_size = size
         layer = self._ui_bitmap
+        key = (size, self._base_w, self._base_h, self._surface_opacity)
+        if self._ui_unchanged(front, key):
+            # The bitmap shows this list already (an equal one presented again).
+            self._ui_cache = layer
+            self._ui_cache_front = front
+            self._ui_pixels_front = front
+            return layer
+        self._ui_pixels_front = None   # until this draw is done
+        self._prepare_text_shadows(front)
         native.dc_set_target(rt, layer)
         self._frame_target = layer
         native.rt_begin_draw(rt)
         try:
-            native.rt_clear(rt, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
             native.rt_set_antialias_mode(rt, native.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+            native.rt_clear(rt, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
             self._render_display_list(now, front)
         finally:
             hr = native.rt_end_draw(rt)
@@ -3192,7 +3346,14 @@ class WindowsBackend(Backend):
             return None
         self._ui_cache = layer
         self._ui_cache_front = front
+        self._ui_pixels_front, self._ui_pixels_key = front, key
         return layer
+
+    def _ui_unchanged(self, front: list, key: tuple) -> bool:
+        """Whether the UI bitmap shows ``front`` already: it holds the pixels
+        of an equal list, drawn at the same size and scale."""
+        old = self._ui_pixels_front
+        return old is not None and key == self._ui_pixels_key and old == front
 
     def _release_ui_bitmap(self) -> None:
         self._invalidate_ui_cache(shadows=False)
@@ -3207,6 +3368,7 @@ class WindowsBackend(Backend):
             return
         rt = self._render_target
         now = time.monotonic()
+        self._last_frame_at = now
         started = time.perf_counter()
         if self._brushes is not None and len(self._brushes) > _BRUSH_CACHE:
             self._drop_brushes()  # an alpha that animated; between frames only
@@ -3225,17 +3387,16 @@ class WindowsBackend(Backend):
         # texture is then wrapped as a D2D bitmap and drawn as the backdrop below.
         shader_tex = None
         if isinstance(self._background, Shader) and self._d3d_shader is not None:
-            cw, ch = self._client_size_px()
-            scale = self._background.render_scale(self._dpi_scale)
-            shader_tex = self._d3d_shader.render_to_texture(
-                max(1, int(cw * scale)), max(1, int(ch * scale)), self._bg_clock,
-                _smoothstep(self._bg_fade), seed=self._bg_seeds.seed,
-                seed_prev=self._bg_seeds.prev, seed_mix=self._bg_seeds.mix,
-                pixel_scale=self._dpi_scale * scale)
+            shader_tex = self._render_shader_texture(now)
         # Both passes below (the UI bitmap and the frame itself) may draw shadows,
         # and neither may retarget the device context once its batch is open.
         self._prepare_shadows(front)
-        self._prepare_text_shadows(front)
+        if self._animations:
+            # The list is drawn into the frame itself (_acquire_ui_cache is
+            # bypassed); otherwise the UI bitmap fills the text buffer when it
+            # draws, and a frame that only shows the bitmap (a background
+            # tick) draws no text at all.
+            self._prepare_text_shadows(front)
         # Draw (or reuse) the UI bitmap before the frame's own BeginDraw — drawing
         # it retargets the device context, which is illegal inside an open draw
         # batch. None means this frame runs the Python pass inline.
@@ -3487,20 +3648,25 @@ class WindowsBackend(Backend):
         """Per text command of ``front``, in order: ``(commands, rect)`` at the
         first command of a run (_text_shadow_runs), the run's commands and its
         rect in pixels, or 0 (inside a run, or a run clipped away whole). The
-        rect is the run's cells padded by the shadow's reach (its offset and
-        three sigmas) and the glyphs' overhang, cut to the clip in force: a
+        rect is the run's cells padded by the shadow's reach (three sigmas,
+        moved by its offset) and the glyphs' overhang, cut to the clip in force (a
         file name past its pane's edge would otherwise reach into the other
-        pane. Kept for the last few lists drawn."""
+        pane) and to the window. Kept for the last few lists drawn."""
         hit = self._shadow_plans.get(id(front))
         if hit is not None and hit[0] is front:
             return hit[1]
         dx, dy, _peak, sigma = self._drop_shadow
         s = self._dpi_scale
         bw, bh = self._base_w, self._base_h
-        reach_x = math.ceil(abs(dx * s) + 3 * sigma * s) + 2
-        reach_y = math.ceil(abs(dy * s) + 3 * sigma * s) + math.ceil(0.25 * bh)
+        # The shadow reaches three sigmas around the glyphs, moved by its
+        # offset: further on the side it falls to than on the other.
+        blur = 3 * sigma * s
+        over = math.ceil(0.25 * bh)              # the glyphs' overhang
+        left, right = math.ceil(max(0.0, blur - dx * s)) + 2, math.ceil(max(0.0, blur + dx * s)) + 2
+        top, bottom = math.ceil(max(0.0, blur - dy * s)) + over, math.ceil(max(0.0, blur + dy * s)) + over
         texts = [command for command in front if command[0] == "text"]
         plan: list = [0] * len(texts)
+        win_w, win_h = self._client_size_px()
         for first, count, clip in _text_shadow_runs(front):
             commands = tuple(texts[first:first + count])
             x0 = y0 = math.inf
@@ -3510,11 +3676,19 @@ class WindowsBackend(Backend):
                 x0, y0 = min(x0, x * bw), min(y0, y * bh)
                 x1 = max(x1, (x + self._text_width(text, style)) * bw)
                 y1 = max(y1, (y + 1) * bh)
-            rect = (math.floor(x0 - reach_x), math.floor(y0 - reach_y),
-                    math.ceil(x1 + reach_x), math.ceil(y1 + reach_y))
+            # Rounded first: a row at (0.88 + i) * 25 px is 22 px give or take
+            # a float's last bit, and the same row must get the same rect
+            # wherever it is drawn (its key, _run_key).
+            rect = (math.floor(round(x0 - left, 6)), math.floor(round(y0 - top, 6)),
+                    math.ceil(round(x1 + right, 6)), math.ceil(round(y1 + bottom, 6)))
             if clip is not None:
-                rect = (max(rect[0], math.floor(clip[0] * bw)), max(rect[1], math.floor(clip[1] * bh)),
-                        min(rect[2], math.ceil(clip[2] * bw)), min(rect[3], math.ceil(clip[3] * bh)))
+                rect = (max(rect[0], math.floor(round(clip[0] * bw, 6))),
+                        max(rect[1], math.floor(round(clip[1] * bh, 6))),
+                        min(rect[2], math.ceil(round(clip[2] * bw, 6))),
+                        min(rect[3], math.ceil(round(clip[3] * bh, 6))))
+            # And to the window: nothing past it shows, and so no run is wider
+            # or taller than the window, the text buffer's width.
+            rect = (max(rect[0], 0), max(rect[1], 0), min(rect[2], win_w), min(rect[3], win_h))
             if rect[0] < rect[2] and rect[1] < rect[3]:
                 plan[first] = (commands, rect)
         if len(self._shadow_plans) >= 4:
@@ -3545,49 +3719,177 @@ class WindowsBackend(Backend):
         buffer = self._ensure_text_buffer()
         if buffer.front is front and buffer.start == 0:
             return
+        if _SHADOW_CACHE and self._cache_text_runs(buffer, front, plan):
+            return
         self._pack_text_page(buffer, front, plan, 0)
+
+    def _run_key(self, step: tuple) -> tuple:
+        """What a run's slot holds depends on: its slot's size, where its first
+        glyph stands in it (to the fraction of a pixel, which the glyphs are
+        drawn at), and its commands relative to the first - text and style,
+        colour included (the frame draws the text itself out of the buffer).
+        Not where on screen it is: a scrolled row finds its slot again."""
+        commands, rect = step
+        fx, fy = commands[0][1], commands[0][2]
+        return (rect[2] - rect[0], rect[3] - rect[1],
+                round(fx * self._base_w - rect[0], 6), round(fy * self._base_h - rect[1], 6),
+                tuple((round(c[1] - fx, 6), round(c[2] - fy, 6), c[3], c[4]) for c in commands))
+
+    def _cache_text_runs(self, buffer: "_TextBuffer", front: list, plan: list) -> bool:
+        """Place ``front``'s runs in the buffer, drawing only those it does not
+        hold from an earlier list - a key changes a row, a scroll brings one in
+        - all in one new band at the head of the ring (_TextBuffer). The oldest
+        bands in its way are dropped, and a run of theirs this list draws joins
+        the band. Where this list's own runs crowd the ring (a band over half
+        of it with runs it moved), the buffer grows once, to fit. False when
+        even a buffer of only this list's runs cannot hold them: the caller
+        pages them (_pack_text_page)."""
+        cache = buffer.cache
+        order: list = []                # (index, key) of each run
+        steps: dict = {}                # key -> its first step
+        for index, step in enumerate(plan):
+            if step:
+                key = self._run_key(step)
+                order.append((index, key))
+                if key not in steps:
+                    steps[key] = step
+        missing = [key for key in steps if key not in cache]
+        if missing:
+            width, height = buffer.size
+            moved = False
+            while True:
+                layout, band_h = _pack_band(self._band_items(missing, steps), width)
+                if (band_h > height or (moved and band_h > height // 2)) and self._grow_text_buffer(band_h):
+                    return self._cache_text_runs(self._text_buffer, front, plan)
+                if band_h > height:
+                    buffer.forget()
+                    return False
+                wrap = buffer.head + band_h > height
+                y0 = 0 if wrap else buffer.head
+                if not buffer.bands:
+                    break
+                oldest = buffer.bands[0]
+                in_way = ((wrap and oldest[0] >= buffer.head)
+                          or (oldest[0] < y0 + band_h and y0 < oldest[0] + oldest[1]))
+                if not in_way:
+                    break
+                buffer.bands.pop(0)
+                for key in oldest[2]:
+                    cache.pop(key, None)
+                    if key in steps:
+                        moved = True
+                missing = [key for key in steps if key not in cache]
+            self._draw_band(buffer, y0, band_h,
+                            [(steps[key], x, y) for key, (x, y) in layout.items()])
+            for key, (x, y) in layout.items():
+                rect = steps[key][1]
+                cache[key] = (x, y0 + y, min(rect[2] - rect[0], width), min(rect[3] - rect[1], height))
+            buffer.bands.append([y0, band_h, set(layout)])
+            buffer.head = y0 + band_h
+        buffer.front, buffer.start = front, 0
+        buffer.placed = {index: cache[key] for index, key in order}
+        return True
+
+    def _band_items(self, keys, steps: dict) -> list:
+        """``(key, w, h)`` of the runs ``keys``, tallest first, for _pack_band."""
+        items = []
+        for key in keys:
+            rect = steps[key][1]
+            items.append((key, rect[2] - rect[0], rect[3] - rect[1]))
+        items.sort(key=lambda item: -item[2])
+        return items
+
+    def _grow_text_buffer(self, need: int = 0) -> bool:
+        """Make the text buffer taller, empty, in one step: twice as tall, or
+        twice ``need``, if Direct2D's limit and the memory budget allow; the
+        size is kept, as a multiple of the window's height, for the buffers
+        made after it."""
+        buffer = self._text_buffer
+        if buffer is None:
+            return False
+        width, height = self._client_size_px()
+        taller = min(max(2 * buffer.size[1], 2 * need), _SHADOW_BUFFER_MAX,
+                     _SHADOW_BUFFER_BYTES // (4 * max(1, buffer.size[0])))
+        if taller <= buffer.size[1] or height <= 0:
+            return False
+        self._text_buffer_rows = taller / height
+        buffer.release()
+        self._ensure_text_buffer()
+        return True
+
+    def _draw_band(self, buffer: "_TextBuffer", y0: int, band_h: int, runs: list) -> None:
+        """Draw ``runs`` - ``(step, x, y)``, y from the band's top - into the
+        band of ``final`` from ``y0``, ``band_h`` tall: their glyphs into the
+        scratch bitmap, then into the band its blur, tinted and moved by the
+        shadow's offset, and the glyphs over it. A run's rect is padded by the
+        shadow's reach (_text_shadow_plan), so no shadow crosses into another
+        slot. A band taller than the scratch bitmap goes in parts, a shelf
+        never split (one blur a part)."""
+        dc = buffer.dc
+        identity = native.D2D1_MATRIX_3X2_F.identity()
+        clear = native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0)
+        width = buffer.size[0]
+        scratch_h = buffer.scratch_size[1]
+        dx, dy, _peak, _sigma = self._drop_shadow
+        ox, oy = dx * self._dpi_scale, dy * self._dpi_scale
+        parts: list = []
+        for run in sorted(runs, key=lambda r: (r[2], r[1])):
+            bottom = run[2] + run[0][1][3] - run[0][1][1]
+            if not parts or bottom - parts[-1][0] > scratch_h:
+                parts.append([run[2], bottom, []])
+            part = parts[-1]
+            part[1] = max(part[1], bottom)
+            part[2].append(run)
+        for top, bottom, part in parts:
+            bottom = min(bottom, band_h)
+            native.dc_set_target(dc, buffer.scratch)
+            native.rt_begin_draw(dc)
+            native.rt_set_transform(dc, identity)
+            # All of it: the blur reads past the part's edge.
+            native.rt_clear(dc, clear)
+            for (commands, rect), x, y in part:
+                self._draw_run_into_buffer(buffer, commands, rect, x, y - top,
+                                           min(rect[2] - rect[0], width), min(rect[3] - rect[1], scratch_h))
+            native.rt_end_draw(dc)
+            native.dc_set_target(dc, buffer.final)
+            native.rt_begin_draw(dc)
+            native.rt_set_transform(dc, identity)
+            native.rt_push_axis_aligned_clip(dc, native.D2D1_RECT_F(0, y0 + top, width, y0 + bottom),
+                                             native.D2D1_ANTIALIAS_MODE_ALIASED)
+            native.rt_clear(dc, clear)
+            native.rt_set_transform(dc, native.D2D1_MATRIX_3X2_F.translation(ox, y0 + top + oy))
+            shadow = native.effect_get_output(buffer.tint)
+            native.dc_draw_image(dc, shadow)
+            shadow.release()
+            native.rt_set_transform(dc, native.D2D1_MATRIX_3X2_F.translation(0, y0 + top))
+            area = native.D2D1_RECT_F(0, 0, width, bottom - top)
+            native.rt_draw_bitmap(dc, buffer.scratch, area, 1.0, area)
+            native.rt_pop_axis_aligned_clip(dc)
+            native.rt_end_draw(dc)
 
     def _pack_text_page(self, buffer: "_TextBuffer", front: list, plan: list, start: int,
                         first: bool = False) -> None:
         """Fill the buffer with a page of runs: those of ``plan`` from the
-        ``start``-th text command on, as many as fit, packed in rows tallest
-        first (in display order a file list's two panes, as tall as the window
-        and each about half as wide, land in different rows and the second
-        does not fit); with ``first``, the run at ``start`` goes first, so it
-        is on the page whatever else is. Then every placed run's shadow at
-        once: the buffer blurred into the alpha-only bitmap. All in the
-        buffer's own context, whose batches end here, so its draws are queued
-        before any draw of the frame that reads them."""
+        ``start``-th text command on, as many as fit, packed tallest first in
+        one band from the top (_draw_band); with ``first``, the run at
+        ``start`` goes first, so it is on the page whatever else is. The runs
+        kept are forgotten. All in the buffer's own context, whose batches end
+        here, so its draws are queued before any draw of the frame that reads
+        them."""
         buffer.front, buffer.start, buffer.placed = None, start, {}
+        buffer.forget()
         width, height = buffer.size
         runs = sorted(((index, step) for index, step in enumerate(plan) if step and index >= start),
                       key=lambda item: item[1][1][1] - item[1][1][3])
         if first:
             runs.remove((start, plan[start]))
             runs.insert(0, (start, plan[start]))
-        dc = buffer.dc
-        x = y = row = 0
-        native.rt_begin_draw(dc)
-        for index, (commands, rect) in runs:
-            w, h = min(rect[2] - rect[0], width), min(rect[3] - rect[1], height)
-            if x + w > width:
-                x, y, row = 0, y + row, 0
-            if y + h > height:
-                continue                 # on a later page (_shadow_run)
-            self._draw_run_into_buffer(buffer, commands, rect, x, y, w, h)
-            buffer.placed[index] = (x, y, w, h)
-            x += w
-            row = max(row, h)
-        native.rt_end_draw(dc)
-        native.dc_set_target(dc, buffer.shadow)
-        native.rt_begin_draw(dc)
-        native.rt_set_transform(dc, native.D2D1_MATRIX_3X2_F.identity())
-        native.rt_clear(dc, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
-        shadow = native.effect_get_output(buffer.tint)
-        native.dc_draw_image(dc, shadow)
-        shadow.release()
-        native.rt_end_draw(dc)
-        native.dc_set_target(dc, buffer.bitmap)
+        items = [(index, min(step[1][2] - step[1][0], width), min(step[1][3] - step[1][1], height))
+                 for index, step in runs]
+        layout, band_h = _pack_band(items, width, limit=height)
+        self._draw_band(buffer, 0, band_h, [(plan[index], x, y) for index, (x, y) in layout.items()])
+        sizes = {index: (w, h) for index, w, h in items}
+        buffer.placed = {index: (x, y, *sizes[index]) for index, (x, y) in layout.items()}
         buffer.front = front
 
     def _draw_run_into_buffer(self, buffer: "_TextBuffer", commands: tuple, rect: tuple,
@@ -3613,15 +3915,17 @@ class WindowsBackend(Backend):
         (the ``index``-th text command of ``front``) stands in the display list.
 
         macOS draws the shadow with the glyphs (an NSShadow attribute);
-        Direct2D has no per-draw shadow. So the run's glyphs and rules are in
-        the text buffer (_TextBuffer), drawn there before the frame
-        (_prepare_text_shadows). Here the frame draws the run's own
-        background; the buffer through a Gaussian blur and a ColorMatrix that
-        keeps only alpha times the shadow's peak, at the shadow's offset and
-        clipped to the run's rect; and the run itself, out of the buffer, on
-        top. The blur matches the NSShadow one, the text is drawn once, and
-        all of it lands under the clip, transform and group opacity in force
-        at the run, so the shadow keeps its place in the display list.
+        Direct2D has no per-draw shadow. So the run is in the text buffer
+        (_TextBuffer), drawn there before the frame (_prepare_text_shadows)
+        with the runs new in this list, as one band (_draw_band): their glyphs
+        blurred through a Gaussian blur and a ColorMatrix that keeps only alpha
+        times the shadow's peak, drawn at the shadow's offset, and the glyphs
+        over it - once a run, kept for the lists after it while the run stays
+        the same (_cache_text_runs). Here the frame draws the run's
+        own background and then the composite, one bitmap draw. The blur
+        matches the NSShadow one, the text is drawn once, and all of it lands
+        under the clip, transform and group opacity in force at the run, so
+        the shadow keeps its place in the display list.
 
         Every run gets its blur, however many come before it: at a run the
         page does not hold (past a full buffer, or in a secondary window), the
@@ -3649,42 +3953,39 @@ class WindowsBackend(Backend):
             slot = buffer.placed[index]
         bx, by, w, h = slot
         x0, y0 = rect[0], rect[1]
-        dx, dy, _peak, _sigma = self._drop_shadow
-        s = self._dpi_scale
-        here = native.D2D1_RECT_F(x0, y0, x0 + w, y0 + h)
-        slot_rect = native.D2D1_RECT_F(bx, by, bx + w, by + h)
-        native.rt_push_axis_aligned_clip(rt, here)
-        self._set_brush((0, 0, 0))
-        native.rt_set_antialias_mode(rt, native.D2D1_ANTIALIAS_MODE_ALIASED)
-        native.rt_fill_opacity_mask(rt, buffer.shadow, self._brush, native.D2D1_RECT_F(
-            x0 + dx * s, y0 + dy * s, x0 + w + dx * s, y0 + h + dy * s), slot_rect)
-        native.rt_set_antialias_mode(rt, native.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
-        native.rt_pop_axis_aligned_clip(rt)
-        native.rt_draw_bitmap(rt, buffer.bitmap, here, 1.0, slot_rect)
+        # The run's shadow and glyphs, composed in the buffer (_draw_band).
+        native.rt_draw_bitmap(rt, buffer.final, native.D2D1_RECT_F(x0, y0, x0 + w, y0 + h), 1.0,
+                              native.D2D1_RECT_F(bx, by, bx + w, by + h))
 
     def _ensure_text_buffer(self) -> "_TextBuffer":
-        """The text buffer, at least the size of the window being drawn (a
-        run's rect never exceeds it), made or grown on demand, its effects set
-        for the current shadow and DPI."""
+        """The text buffer, at least the width of the window being drawn and
+        ``_text_buffer_rows`` times its height (a run's rect never exceeds the
+        window; the rest keeps runs of earlier lists, _cache_text_runs), made
+        or grown on demand, its effects set for the current shadow and DPI."""
         buffer = self._text_buffer
         if buffer is None:
             buffer = self._text_buffer = _TextBuffer()
         width, height = self._client_size_px()
-        if buffer.bitmap is None or width > buffer.size[0] or height > buffer.size[1]:
+        window_h = height
+        height = min(round(self._text_buffer_rows * height), _SHADOW_BUFFER_MAX)
+        if (buffer.final is None or width > buffer.size[0] or height > buffer.size[1]
+                or window_h > buffer.scratch_size[1]):
             width, height = max(width, buffer.size[0]), max(height, buffer.size[1])
+            scratch_h = max(window_h, buffer.scratch_size[1])
             buffer.release()
             rt = self._render_target
             buffer.dc = native.d2d_device_create_context(self._d2d_device)
             native.rt_set_text_antialias_mode(buffer.dc, native.D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE)
             native.rt_set_antialias_mode(buffer.dc, native.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
-            buffer.bitmap = native.dc_create_target_bitmap(rt, width, height)
-            native.dc_set_target(buffer.dc, buffer.bitmap)
+            buffer.final = native.dc_create_target_bitmap(rt, width, height)
             buffer.size = (width, height)
-            buffer.shadow = native.dc_create_target_bitmap(rt, width, height, alpha_only=True)
+            buffer.scratch = native.dc_create_target_bitmap(rt, width, scratch_h)
+            buffer.scratch_size = (width, scratch_h)
+            native.dc_set_target(buffer.dc, buffer.final)
             # Effects of the buffer's context, which draws the shadows.
             buffer.blur = native.dc_create_effect(buffer.dc, native.CLSID_D2D1GaussianBlur)
             buffer.tint = native.dc_create_effect(buffer.dc, native.CLSID_D2D1ColorMatrix)
-            native.effect_set_input(buffer.blur, 0, buffer.bitmap)
+            native.effect_set_input(buffer.blur, 0, buffer.scratch)
             blurred = native.effect_get_output(buffer.blur)
             native.effect_set_input(buffer.tint, 0, blurred)
             blurred.release()
@@ -3965,6 +4266,41 @@ class WindowsBackend(Backend):
         dest = native.D2D1_RECT_F(dx, dy, dx + dw, dy + dh)
         native.rt_draw_bitmap(self._render_target, bitmap, dest, bg.opacity, None)
 
+    def _render_shader_texture(self, now: float) -> Any:
+        """Render the shader background for this frame at the fraction of its
+        scale measured for this machine (_render_scale): the texture and the
+        targets keep the scene's own scale, and the frame draws into their
+        top-left part, so the fraction changes without steps or rebuilds.
+        Returns the texture (None: the bare backdrop); self._bg_opacity is how
+        much of it to show and the D3D object's ``drawn`` the part to show."""
+        d3d, bg, cal = self._d3d_shader, self._background, self._bg_scale
+        cw, ch = self._client_size_px()
+        base = bg.render_scale(self._dpi_scale)
+        size = (cw, ch, self._dpi_scale)
+        if size != self._bg_size_seen:
+            self._bg_size_seen, self._bg_size_since = size, now
+        if now - self._bg_size_since >= _BG_SCALE_SETTLE and d3d.settled:
+            # A new scene fades in as it is measured; a new size keeps showing.
+            cal.begin((id(bg), size), fade_in=cal.pending or cal.key[0] != id(bg), now=now)
+        self._bg_opacity = cal.opacity(now)
+        if cal.pending:
+            return None                    # not measurable yet: the backdrop alone
+        fraction = cal.fraction(now)
+        w, h = max(1, int(cw * base)), max(1, int(ch * base))
+        args = (w, h, self._bg_clock, _smoothstep(self._bg_fade))
+        kwargs = dict(seed=self._bg_seeds.seed, seed_prev=self._bg_seeds.prev,
+                      seed_mix=self._bg_seeds.mix, pixel_scale=self._dpi_scale * base * fraction,
+                      fraction=fraction)
+        if not cal.measuring:
+            return d3d.render_to_texture(*args, **kwargs)
+        tex, ms = d3d.timed_render(*args, **kwargs)
+        rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
+        if cal.record(ms, rate, now):
+            a, b = cal.model or (0.0, 0.0)
+            _logger.info("background scale %.2f of %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
+                         cal.factor, base, a, b, cal.allowed)
+        return tex
+
     def _render_shader_backdrop(self, shader_tex: Any) -> None:
         """Composite the shader's rendered texture as the frame's backdrop. The
         texture was rendered on the shared D3D device in _render (before the D2D
@@ -3979,7 +4315,14 @@ class WindowsBackend(Backend):
         try:
             cw, ch = self._client_size_px()
             dest = native.D2D1_RECT_F(0.0, 0.0, float(cw), float(ch))
-            native.rt_draw_bitmap(self._render_target, bitmap, dest, 1.0, None)
+            # Only the part the frame drew (render_to_texture's fraction),
+            # stretched; below 1 while a new background fades in (_render_scale).
+            dw, dh = self._d3d_shader.drawn
+            # Half a pixel in from the far edges: the linear filter would blend
+            # in the texel past them, which this frame did not draw.
+            source = (native.D2D1_RECT_F(0.0, 0.0, max(0.5, dw - 0.5), max(0.5, dh - 0.5))
+                      if dw > 0 and dh > 0 else None)
+            native.rt_draw_bitmap(self._render_target, bitmap, dest, self._bg_opacity, source)
         finally:
             bitmap.release()
 
@@ -5578,6 +5921,8 @@ class WindowsBackend(Backend):
         if msg == native.WM_TIMER:
             if wparam == _TIMER_ID:
                 self._pump_animation_tick()
+            elif wparam == _SOON_TIMER_ID:
+                self._run_soon()
             else:
                 # A call_later one-shot: fire exactly once, then kill.
                 callback = self._later_timers.pop(wparam, None)
@@ -5597,8 +5942,13 @@ class WindowsBackend(Backend):
             return 0
         if msg == _WM_CALL_ON_MAIN_THREAD:
             self._drain_main_thread_callbacks()
-            with self._exclusive():   # releases bitmaps a frame may be drawing
-                self._image_cache.drain()
+            if self._image_cache.has_dead():
+                # Releases bitmaps a frame may be drawing. Only when there are
+                # some: every callback posted to the UI thread (a terminal's
+                # output) comes through here, and waiting out the render
+                # thread's frame on each one held the UI thread (xefm#1034).
+                with self._exclusive():
+                    self._image_cache.drain()
             return 0
         if msg == _WM_TRAY_CALLBACK:
             if lparam == native.NIN_BALLOONUSERCLICK:
@@ -5675,6 +6025,14 @@ class WindowsBackend(Backend):
         while not self._quit_requested:
             self._pump_animation_tick()
             if not native.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, native.PM_REMOVE):
+                if self._soon:
+                    self._run_soon()
+                    # What those calls queued in turn waits a moment, so a
+                    # call that queues itself again cannot spin the loop.
+                    wait = 1 if self._soon else 0
+                    native.user32.MsgWaitForMultipleObjectsEx(
+                        0, None, wait, native.QS_ALLINPUT, native.MWMO_INPUTAVAILABLE)
+                    continue
                 native.user32.MsgWaitForMultipleObjectsEx(
                     0, None, self._animation_wait_ms(),
                     native.QS_ALLINPUT, native.MWMO_INPUTAVAILABLE,
@@ -5684,6 +6042,8 @@ class WindowsBackend(Backend):
                 break
             native.user32.TranslateMessage(ctypes.byref(msg))
             native.user32.DispatchMessageW(ctypes.byref(msg))
+            if self._soon and not self.input_pending():
+                self._run_soon()
             self._paint_if_starved()
         self._handler = None
 
@@ -5716,7 +6076,11 @@ class WindowsBackend(Backend):
         if native.user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, native.PM_REMOVE):
             native.user32.TranslateMessage(ctypes.byref(msg))
             native.user32.DispatchMessageW(ctypes.byref(msg))
+            if self._soon and not self.input_pending():
+                self._run_soon()
             self._paint_if_starved()
+        elif self._soon:
+            self._run_soon()
         elif timeout_ms > 0:
             # Never sleep past the next animation frame, or a hand-driven loop
             # would animate at the caller's poll rate instead of 60fps.

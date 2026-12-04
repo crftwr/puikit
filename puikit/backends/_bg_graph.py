@@ -145,6 +145,7 @@ def pass_uniforms(step: Step, output: "tuple[int, int, int]", slice_: int,
     values = [*step.params, float(output[0]), float(output[1]), float(output[2]),
               float(slice_)]
     for i in range(MAX_PASS_INPUTS):
-        w, h, d = inputs[i] if i < len(inputs) else (0, 0, 0)
-        values += [float(w), float(h), float(d), 0.0]
+        # (width, height, depth[, fraction in use]): see PassUniforms.inputs.
+        w, h, d, *used = inputs[i] if i < len(inputs) else (0, 0, 0, 0.0)
+        values += [float(w), float(h), float(d), float(used[0]) if used else 1.0]
     return struct.pack(f"{len(values)}f", *values)

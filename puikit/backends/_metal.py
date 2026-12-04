@@ -26,6 +26,7 @@ from typing import Any
 
 from . import _bg_graph
 from ._bg_textures import TextureLoad
+from ._frame_gate import FrameGate
 
 try:
     import Metal
@@ -142,6 +143,8 @@ class GpuWatch:
 
     def __init__(self, sink: Any = None) -> None:
         self._history: "collections.deque[float]" = collections.deque(maxlen=GPU_HISTORY)
+        #: (fraction, ms) of frames rendered with a fraction, until taken.
+        self.timings: "collections.deque[tuple[float, float]]" = collections.deque(maxlen=64)
         self._lock = threading.Lock()
         self._generation = 0
         self._in_a_row = 0
@@ -160,6 +163,14 @@ class GpuWatch:
             self._in_a_row = 0
             self.stopped = None
             self.scene = scene
+
+    def take_timings(self) -> "list[tuple[float, float]]":
+        """``(fraction, ms)`` of the frames timed since the last call: the GPU
+        time of each frame rendered with a ``fraction`` (_render_scale)."""
+        with self._lock:
+            out = list(self.timings)
+            self.timings.clear()
+        return out
 
     def command_buffer(self, queue: Any, label: str, **context: Any) -> Any:
         """A new command buffer from ``queue`` named ``label``, with per-encoder
@@ -184,6 +195,8 @@ class GpuWatch:
         if command.status() != Metal.MTLCommandBufferStatusError:
             with self._lock:               # list(self._history) below copies it
                 self._history.append(seconds * 1000.0 if timed else 0.0)
+                if timed and "fraction" in context:
+                    self.timings.append((context["fraction"], seconds * 1000.0))
                 if generation is None or generation == self._generation:
                     self._in_a_row = 0
             return
@@ -325,7 +338,12 @@ class MetalBackground:
         # The bake: every (step, slice) of the once passes, and how far it got.
         self._bake_work: list = []
         self._bake_next = 0
-        self._last_render = 0.0             # see _too_soon
+        self._gate = FrameGate()            # see _too_soon
+        self._fraction = 1.0                # this frame's (render_to_layer)
+        #: The part of the drawable the last frame drew, in pixels.
+        self.drawn: "tuple[float, float]" = (0.0, 0.0)
+        #: Tag every frame's GPU time with its fraction, not only partial ones.
+        self.timed = False
 
     @property
     def available(self) -> bool:
@@ -438,6 +456,20 @@ class MetalBackground:
     def _target_texture(self, j: int) -> Any:
         return self._fixed[j] if j in self._fixed else self._sized[j]
 
+    def _in_use(self, j: int, extent: tuple) -> tuple:
+        """The part of target ``j`` this frame draws: all of an absolute one,
+        ``fraction`` of a drawable-sized one."""
+        if j in self._fixed or self._fraction >= 1.0:
+            return extent
+        return (extent[0] * self._fraction, extent[1] * self._fraction, extent[2])
+
+    @property
+    def settled(self) -> bool:
+        """Compiled, textures on the GPU, once passes baked: a frame now is a
+        frame of the scene, worth timing (the bake itself runs in frames)."""
+        return (self._plan is not None and self.available and self._textures_ready(False)
+                and self._bake_next >= len(self._bake_work))
+
     # --- passes ----------------------------------------------------------------
 
     def _bake(self, command: Any, uniforms: bytes, block: bool) -> bool:
@@ -469,8 +501,12 @@ class MetalBackground:
                 tex = self._target_texture(i)
                 textures.append(tex)
                 samplers.append(self._target_sampler)
-                extents.append((int(tex.width()), int(tex.height()), int(tex.depth())))
-        size = (int(output.width()), int(output.height()), int(output.depth()))
+                full = (int(tex.width()), int(tex.height()), int(tex.depth()))
+                part = self._in_use(i, full)
+                extents.append((*part, part[0] / full[0] if full[0] else 1.0))
+        full = (int(output.width()), int(output.height()), int(output.depth()))
+        size = full if step.output is not None and step.output in self._fixed else (
+            full[0] * self._fraction, full[1] * self._fraction, full[2])
         descriptor = Metal.MTLRenderPassDescriptor.renderPassDescriptor()
         attachment = descriptor.colorAttachments().objectAtIndexedSubscript_(0)
         attachment.setTexture_(output)
@@ -487,6 +523,9 @@ class MetalBackground:
         encoder.setLabel_(f"{step.entry} -> {name}" + (f"[{slice_}]" if size[2] > 1 else ""))
         fmt = None if step.output is None else self._plan.targets[step.output].format
         encoder.setRenderPipelineState_(self._pipes[(step.entry, fmt)])
+        if size != full:
+            # Only the top-left part (render_to_layer's fraction).
+            encoder.setViewport_(Metal.MTLViewport(0.0, 0.0, float(size[0]), float(size[1]), 0.0, 1.0))
         pass_uniforms = _bg_graph.pass_uniforms(step, size, slice_, extents)
         for index, data in ((0, uniforms), (1, pass_uniforms)):
             encoder.setFragmentBuffer_offset_atIndex_(
@@ -599,18 +638,25 @@ class MetalBackground:
     def _encode(self, texture: Any, width: float, height: float,
                 elapsed: float, fade: float = 1.0, block: bool = False,
                 seed: float = 0.0, seed_prev: float | None = None,
-                seed_mix: float = 1.0, pixel_scale: float = 1.0) -> Any:
+                seed_mix: float = 1.0, pixel_scale: float = 1.0,
+                fraction: float = 1.0) -> Any:
         """Encode one frame into a command buffer (not committed): every frame
         pass in order, the last into ``texture``. Until the scene's textures are
         on the GPU and its once passes have run — or for good if a texture
         failed — the frame is the bare backdrop."""
         clear = _rgba(getattr(self._shader, "backdrop", None), 0.08)
-        command = self.gpu_watch.command_buffer(
-            self._queue, "frame", time=float(elapsed), size=f"{int(width)}x{int(height)}",
-            fade=float(fade), seed=float(seed))
-        uniforms = self._uniforms(width, height, elapsed, fade, seed, seed_prev, seed_mix,
-                                  pixel_scale)
+        fraction = min(1.0, max(0.05, float(fraction)))
+        self._fraction = fraction
+        context = dict(time=float(elapsed), size=f"{int(width)}x{int(height)}",
+                       fade=float(fade), seed=float(seed))
+        if fraction < 1.0 or self.timed:
+            context["fraction"] = fraction
+        command = self.gpu_watch.command_buffer(self._queue, "frame", **context)
+        # The scene is told the part it draws (see _run).
+        uniforms = self._uniforms(width * fraction, height * fraction, elapsed, fade, seed,
+                                  seed_prev, seed_mix, pixel_scale)
         if not self._textures_ready(block) or not self._bake(command, uniforms, block):
+            self._fraction = 1.0
             descriptor = Metal.MTLRenderPassDescriptor.renderPassDescriptor()
             attachment = descriptor.colorAttachments().objectAtIndexedSubscript_(0)
             attachment.setTexture_(texture)
@@ -622,6 +668,7 @@ class MetalBackground:
             encoder.endEncoding()
             return command
         self._ensure_targets(int(width), int(height))
+        self.drawn = (width * fraction, height * fraction)
         for step in self._plan.frame:
             if step.output is None:
                 self._run(command, step, texture, 0, uniforms, clear)
@@ -632,7 +679,8 @@ class MetalBackground:
     def render_to_layer(self, layer: Any, elapsed: float, fade: float = 1.0,
                         wait: bool = False, seed: float = 0.0,
                         seed_prev: float | None = None, seed_mix: float = 1.0,
-                        pixel_scale: float = 1.0) -> bool:
+                        pixel_scale: float = 1.0, fraction: float = 1.0,
+                        force: bool = False) -> bool:
         """Draw one frame into ``layer``'s next drawable and present it.
 
         Returns False when there is nothing to draw or the layer has no drawable
@@ -645,10 +693,17 @@ class MetalBackground:
         then present the drawable directly, so the new frame joins the Core
         Animation transaction that is resizing the window instead of arriving a
         beat after it. The default is the ordinary asynchronous present.
+
+        ``fraction`` draws only that top-left part of the drawable (and of the
+        drawable-sized targets), as a smaller drawable would be drawn: the
+        caller shows that part (the layer's ``contentsRect``), so the render
+        scale changes with nothing rebuilt (_render_scale). Its GPU time comes
+        back through ``gpu_watch.take_timings``. ``force`` draws even within
+        the frame-rate gate.
         """
         if self._plan is None or not self.available or self.gpu_watch.stopped is not None:
             return False
-        if self._too_soon(fade):
+        if not force and self._too_soon(fade):
             return True                    # the layer still shows the last frame
         drawable = layer.nextDrawable()
         if drawable is None:
@@ -656,7 +711,7 @@ class MetalBackground:
         size = layer.drawableSize()
         command = self._encode(drawable.texture(), size.width, size.height,
                                elapsed, fade, seed=seed, seed_prev=seed_prev,
-                               seed_mix=seed_mix, pixel_scale=pixel_scale)
+                               seed_mix=seed_mix, pixel_scale=pixel_scale, fraction=fraction)
         if wait:
             command.commit()
             command.waitUntilScheduled()
@@ -668,14 +723,10 @@ class MetalBackground:
 
     def _too_soon(self, fade: float) -> bool:
         """True when ``Shader.frame_rate`` says this frame can be skipped: the
-        last one is recent enough, and the scene is not fading. Records the time
-        of every frame it lets through."""
+        last one is recent enough, and the scene is not fading (_frame_gate:
+        the tick nearest the interval draws)."""
         rate = float(getattr(self._shader, "frame_rate", 0.0) or 0.0)
-        now = time.monotonic()
-        if rate > 0.0 and fade >= 1.0 and now - self._last_render < 1.0 / rate:
-            return True
-        self._last_render = now
-        return False
+        return not self._gate.due(time.monotonic(), rate if fade >= 1.0 else 0.0)
 
     def render_to_texture(self, width: int, height: int, elapsed: float,
                           fade: float = 1.0, seed: float = 0.0,

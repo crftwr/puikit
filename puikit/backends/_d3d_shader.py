@@ -50,6 +50,9 @@ from typing import Any, Callable
 from . import _bg_graph
 from . import _win32_native as native
 from ._bg_textures import TextureLoad
+from ._frame_gate import FrameGate
+from ._frame_stats import (_IDX_CTX_END, _IDX_CTX_GET_DATA, _IDX_DEV_CREATE_QUERY,
+                           _QueryDesc)
 from ._win32_native import ComPtr, hresult_ok
 from ..background import shader_cache_dir
 
@@ -467,7 +470,12 @@ class D3DShaderBackground:
         self._bake_next = 0
         # What the last complete frame was rendered from (see render_to_texture).
         self._last_frame: tuple | None = None
-        self._last_render = 0.0
+        self._fraction = 1.0                # this frame's (render_to_texture)
+        self._gate = FrameGate()            # Shader.frame_rate
+        # The part of the texture and the drawable-sized targets the last
+        # frame drew, in pixels (render_to_texture's ``fraction``).
+        self.drawn: "tuple[float, float]" = (0.0, 0.0)
+        self._event: ComPtr | None = None   # a query, to wait for the GPU
         # A compile running in the background (set_shader(wait=False)): which
         # set_shader it belongs to, and what it produced once done.
         self._generation = 0
@@ -516,6 +524,9 @@ class D3DShaderBackground:
     def close(self) -> None:
         """Release every COM object owned here (safe to call more than once)."""
         self._release_graph()
+        if self._event is not None:
+            self._event.release()
+            self._event = None
         self._release_textures()
         for attr in ("_target_sampler", "_pass_cb"):
             obj = getattr(self, attr)
@@ -795,7 +806,8 @@ class D3DShaderBackground:
                 entry = self._target_entry(i)
                 views.append(entry[2])
                 samplers.append(self._target_sampler)
-                extents.append(entry[3])
+                used = self._in_use(i, entry[3])
+                extents.append((*used, used[0] / entry[3][0] if entry[3][0] else 1.0))
         self._write(self._pass_cb, _bg_graph.pass_uniforms(step, size, slice_, extents))
         self._target(rtv, size[0], size[1])
         self._bind_textures(views, samplers)
@@ -810,7 +822,8 @@ class D3DShaderBackground:
     def render_to_texture(self, width: int, height: int, elapsed: float,
                           fade: float = 1.0, block: bool = False,
                           seed: float = 0.0, seed_prev: float | None = None,
-                          seed_mix: float = 1.0, pixel_scale: float = 1.0) -> Any:
+                          seed_mix: float = 1.0, pixel_scale: float = 1.0,
+                          force: bool = False, fraction: float = 1.0) -> Any:
         """Draw one frame into the (recreated-on-resize) offscreen texture and
         return its ``ComPtr``, or ``None`` when there is nothing to draw. The
         texture is owned by this object and reused across frames — the caller must
@@ -822,7 +835,18 @@ class D3DShaderBackground:
 
         Until the scene's textures are on the GPU (and for good if they failed to
         load) the frame is the bare backdrop; ``block`` waits for the decode
-        instead, for the window-free path."""
+        instead, for the window-free path.
+
+        ``fraction`` (0..1] renders the scene into only that part of the texture
+        and of its drawable-sized targets, from their top-left corner - as if
+        the drawable were that much smaller - so the render scale can change
+        from frame to frame, steplessly, with nothing rebuilt (_render_scale).
+        ``resolution`` and each pass's ``target`` are that part's size; a pass
+        reading a drawable-sized target finds the fraction in its
+        ``inputs[i].w`` (1 for a texture or an absolute target) and scales its
+        coordinates by it. :attr:`drawn` is the part drawn, for the caller to
+        show stretched over the window. ``force`` renders even when the
+        frame-rate gate or the unchanged-frame reuse would not."""
         self._adopt_pending()
         if self._plan is None or not self.available:
             return None
@@ -833,26 +857,27 @@ class D3DShaderBackground:
         # repaint -- a key press, a scroll -- would pay for a whole scene. When
         # nothing the shader sees has changed since the last complete frame, that
         # frame is still right: reuse it.
+        fraction = min(1.0, max(0.05, float(fraction)))
+        lw, lh = width * fraction, height * fraction
         key = (id(self._shader), width, height, float(elapsed), float(fade), float(seed),
                None if seed_prev is None else float(seed_prev), float(seed_mix),
-               float(pixel_scale))
-        if key == self._last_frame:
+               float(pixel_scale), fraction)
+        if key == self._last_frame and not force:
             return self._tex
         # Shader.frame_rate: within the interval, the last frame stands.
         rate = float(getattr(self._shader, "frame_rate", 0.0) or 0.0)
-        now = time.monotonic()
-        if (rate > 0.0 and fade >= 1.0 and self._last_frame is not None
-                and self._last_frame[1:3] == (width, height)
-                and now - self._last_render < 1.0 / rate):
+        if (self._last_frame is None or self._last_frame[1:3] != (width, height) or fade < 1.0
+                or force):
+            rate = 0.0
+        if not self._gate.due(time.monotonic(), rate):
             return self._tex
-        self._last_render = now
         self._last_frame = None
         ctx = self._ctx
         clear = _rgba(getattr(self._shader, "backdrop", None), 0.08)
         clear_arr = (ctypes.c_float * 4)(*clear)
         ctx.call(_IDX_CTX_CLEAR_RENDER_TARGET_VIEW, None,
                  [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)], self._rtv.addr, clear_arr)
-        self._write_uniforms(width, height, elapsed, fade, seed, seed_prev, seed_mix,
+        self._write_uniforms(lw, lh, elapsed, fade, seed, seed_prev, seed_mix,
                              pixel_scale)
         ctx.call(_IDX_CTX_RS_SET_STATE, None, [ctypes.c_void_p], self._raster.addr)
         ctx.call(_IDX_CTX_IA_SET_INPUT_LAYOUT, None, [ctypes.c_void_p], None)
@@ -860,14 +885,23 @@ class D3DShaderBackground:
         if (not self._textures_ready(block) or not self._bake(block)
                 or not self._ensure_targets(width, height)):
             return self._tex
+        self._fraction = fraction
         for step in self._plan.frame:
             if step.output is None:
-                self._run(step, self._rtv, (width, height, 1), 0)
+                self._run(step, self._rtv, (lw, lh, 1), 0)
             else:
                 entry = self._target_entry(step.output)
-                self._run(step, entry[1], entry[3], 0)
+                self._run(step, entry[1], self._in_use(step.output, entry[3]), 0)
+        self.drawn = (lw, lh)
         self._last_frame = key
         return self._tex
+
+    def _in_use(self, j: int, extent: tuple) -> tuple:
+        """The part of target ``j`` this frame draws: all of an absolute one,
+        ``fraction`` of a drawable-sized one."""
+        if j in self._fixed or self._fraction >= 1.0:
+            return extent
+        return (extent[0] * self._fraction, extent[1] * self._fraction, extent[2])
 
     def render_pixels(self, width: int, height: int, elapsed: float,
                       fade: float = 1.0, seed: float = 0.0, seed_prev: float | None = None,
@@ -1136,6 +1170,57 @@ class D3DShaderBackground:
                                 ctypes.POINTER(ctypes.c_void_p)],
                                bytecode, len(bytecode), None, ctypes.byref(out))
         return ComPtr(out.value or 0) if hresult_ok(hr) else None
+
+    # --- measuring the scale (_render_scale) ------------------------------
+
+    @property
+    def settled(self) -> bool:
+        """Compiled, textures on the GPU, once passes baked: a frame now is a
+        frame of the scene, worth timing. Asking moves that along as
+        render_to_texture would (a finished compile adopted, a decoded texture
+        uploaded, a few bake slices), drawing nothing: a caller that waits for
+        it before drawing would otherwise wait for good."""
+        self._adopt_pending()
+        if self._plan is None or not self.available:
+            return False
+        return self._textures_ready(False) and self._bake(False)
+
+    def wait_gpu(self) -> bool:
+        """Block until the GPU has done everything submitted so far (an
+        event query, flushed). False when the query cannot be made."""
+        if self._event is None:
+            desc = _QueryDesc(0, 0)          # D3D11_QUERY_EVENT
+            out = ctypes.c_void_p()
+            hr = self._device.call(_IDX_DEV_CREATE_QUERY, ctypes.c_int32,
+                                   [ctypes.POINTER(_QueryDesc), ctypes.POINTER(ctypes.c_void_p)],
+                                   ctypes.byref(desc), ctypes.byref(out))
+            if not hresult_ok(hr) or not out.value:
+                return False
+            self._event = ComPtr(out.value)
+        self._ctx.call(_IDX_CTX_END, None, [ctypes.c_void_p], self._event.addr)
+        done = ctypes.c_int32(0)
+        deadline = time.perf_counter() + 1.0
+        while time.perf_counter() < deadline:
+            hr = self._ctx.call(_IDX_CTX_GET_DATA, ctypes.c_int32,
+                                [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
+                                self._event.addr, ctypes.addressof(done), ctypes.sizeof(done), 0)
+            if hr == 0:
+                return True
+            if hr != 1:                      # neither S_OK nor S_FALSE
+                return False
+            time.sleep(0)
+        return False
+
+    def timed_render(self, width: int, height: int, *args, **kwargs) -> "tuple[Any, float | None]":
+        """:meth:`render_to_texture` from an idle GPU to the GPU's end:
+        ``(texture, milliseconds)``, the time ``None`` when it could not be
+        told."""
+        if not self.wait_gpu():
+            return self.render_to_texture(width, height, *args, **kwargs), None
+        start = time.perf_counter()
+        tex = self.render_to_texture(width, height, *args, force=True, **kwargs)
+        ok = self.wait_gpu()
+        return tex, ((time.perf_counter() - start) * 1000.0 if ok else None)
 
     def _ensure_texture(self, width: int, height: int) -> bool:
         """(Re)create the offscreen render texture + view when the size changes."""

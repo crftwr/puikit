@@ -732,13 +732,14 @@ def rt_draw_text(
     )
 
 
-def rt_push_axis_aligned_clip(rt: ComPtr, rect: D2D1_RECT_F) -> None:
+def rt_push_axis_aligned_clip(rt: ComPtr, rect: D2D1_RECT_F,
+                              mode: int = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) -> None:
     rt.call(
         _IDX_RT_PUSH_AXIS_ALIGNED_CLIP,
         None,
         [ctypes.POINTER(D2D1_RECT_F), ctypes.c_uint32],
         ctypes.byref(rect),
-        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        mode,
     )
 
 

@@ -344,8 +344,10 @@ class TestARastersEntriesGoWithIt:
         # Not yet: a raster can die on any thread, and the entries are the UI
         # thread's to touch.
         assert gone == [] and cache.nbytes == 4
+        assert cache.has_dead()
         cache.drain()
         assert gone == ["native"] and cache.nbytes == 0 and len(cache) == 0
+        assert not cache.has_dead()
 
     def test_a_death_asks_for_a_drain_and_touches_nothing_itself(self):
         woken = []

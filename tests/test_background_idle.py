@@ -513,3 +513,50 @@ class TestFrameTimer:
         clock.advance(_BG_IDLE_TIMEOUT + 1)
         _run(be, clock, _BG_RAMP_DOWN + 2)
         assert not self._wants_fast(be)
+
+
+# --- drawn with the UI (xefm#1034) ---------------------------------------------
+
+class TestDrawnWithTheUI:
+
+    def _counting(self, monkeypatch, be):
+        drawn = []
+        monkeypatch.setattr(be, "_render_shader", lambda bg, now: drawn.append(now) or True)
+        return drawn
+
+    def test_a_ui_frame_draws_the_background(self, monkeypatch):
+        clock = FakeClock()
+        be = _backend(monkeypatch, _SHADER, clock)
+        drawn = self._counting(monkeypatch, be)
+        clock.advance(FRAME)
+        be._background_with_ui()
+        assert len(drawn) == 1
+
+    def test_the_timer_leaves_a_frame_the_ui_just_drew(self, monkeypatch):
+        clock = FakeClock()
+        be = _backend(monkeypatch, _SHADER, clock)
+        drawn = self._counting(monkeypatch, be)
+        clock.advance(FRAME)
+        be._background_with_ui()
+        clock.advance(0.004)
+        assert be._background_tick() is True      # still registered...
+        assert len(drawn) == 1                    # ...but not drawn twice
+
+    def test_the_timer_carries_on_when_the_ui_is_still(self, monkeypatch):
+        clock = FakeClock()
+        be = _backend(monkeypatch, _SHADER, clock)
+        drawn = self._counting(monkeypatch, be)
+        clock.advance(FRAME)
+        be._background_with_ui()
+        for _ in range(3):
+            clock.advance(FRAME)
+            be._background_tick()
+        assert len(drawn) == 4
+
+    def test_a_ui_frame_does_not_wake_a_parked_background(self, monkeypatch):
+        clock = FakeClock()
+        be = _backend(monkeypatch, _SHADER, clock)
+        drawn = self._counting(monkeypatch, be)
+        be._bg_running = False
+        be._background_with_ui()
+        assert drawn == []

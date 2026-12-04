@@ -13,6 +13,7 @@ import pytest
 from puikit import Event, EventType, Panel
 from puikit.backends import create_backend
 from puikit.backends.android_backend import PROFILE_ANDROID, AndroidBackend
+from puikit.backends.web_backend import FramePieces
 from puikit.widgets import Label
 
 
@@ -26,9 +27,14 @@ class FakeBridge:
         self.messages = []
         self.children = {}
         self.specs = []
+        self.pieces = FramePieces()
 
     def onMessage(self, text):
         msg = json.loads(text)
+        if msg["type"] == "defs":
+            self.pieces.take(msg)
+            return
+        msg = self.pieces.take(msg) or msg
         self.messages.append(msg)
         if msg["type"] == "hello":
             self.backend.deliver(
@@ -153,11 +159,31 @@ def test_key_timestamp_rides_on_the_next_frame_only():
     bridge, backend = make()
     with backend:
         panel = Panel(backend)
+        label = Label("one")
+        panel.add(label, x=1, y=1, w=10, h=1)
         backend.deliver(json.dumps({"type": "key", "key": "a", "mods": {}, "t": 42}))
+        backend._queue.queue.clear()    # the key handled (input_pending would defer)
         panel.render()
+        label.text = "two"          # a frame unchanged would not be sent at all
         panel.render()
     assert bridge.frames[-2]["key_t"] == 42
     assert "key_t" not in bridge.frames[-1]
+
+
+def test_an_unchanged_frame_is_not_sent_but_a_timed_key_still_is():
+    bridge, backend = make()
+    with backend:
+        panel = Panel(backend)
+        panel.add(Label("same"), x=1, y=1, w=10, h=1)
+        panel.render()
+        sent = len(bridge.frames)
+        panel.render()
+        assert len(bridge.frames) == sent
+        backend.deliver(json.dumps({"type": "key", "key": "a", "mods": {}, "t": 5}))
+        backend._queue.queue.clear()    # the key handled (input_pending would defer)
+        panel.render()
+        assert len(bridge.frames) == sent + 1
+        assert bridge.frames[-1]["key_t"] == 5 and bridge.frames[-1]["dirty"] == []
 
 
 def test_secondary_window_gets_its_own_frames_and_events():
@@ -550,3 +576,21 @@ def test_a_post_effect_goes_to_the_main_window():
     assert msg["on"] and msg["bloom"] == 0.5 and msg["scanline"] == 0.3
     assert msg["drop_shadow"] == 0.0
     assert not [m for m in bridge.children[window.window_id].messages if m["type"] == "posteffect"]
+
+
+def test_a_notification_click_reaches_the_ui_thread_from_the_input_thread():
+    """The click arrives on the thread input comes in on, where call_later
+    (UI-thread-only) raised; it is handed to the UI thread instead."""
+    bridge, backend = make()
+    backend.open()
+    try:
+        clicked = []
+        backend._notify_click = lambda: clicked.append(threading.get_ident())
+        worker = threading.Thread(target=backend.deliver,
+                                  args=(json.dumps({"type": "notification_clicked"}),))
+        worker.start()
+        worker.join()
+        run_briefly(backend)
+        assert clicked == [threading.get_ident()]
+    finally:
+        backend.close()

@@ -46,7 +46,28 @@ from ..font import Font
 from ..panel import DrawContext
 from ..text import display_width
 from . import _cell_glyphs
+from . import _terminal_trace
 from .base import Widget
+
+
+class _RowRecorder:
+    """Stands in for the DrawContext while a row is drawn once, keeping what
+    it asked for - fills and text, y relative to the row - for TerminalView
+    to replay wherever the row is drawn after. A row's drawing uses nothing
+    else of the context but measuring, which is passed through."""
+
+    def __init__(self, ctx) -> None:
+        self._ctx = ctx
+        self.ops: list = []
+
+    def fill_rect(self, x, y, w, h, style) -> None:
+        self.ops.append((True, x, y, w, h, style))
+
+    def draw_text(self, x, y, text, style) -> None:
+        self.ops.append((False, x, y, text, style))
+
+    def measure_text(self, text, style):
+        return self._ctx.measure_text(text, style)
 
 
 def available() -> str | None:
@@ -138,6 +159,9 @@ class TerminalView(Widget):
         self._lock = threading.Lock()
         self._pending: list[bytes] = []
         self._posted = False
+        self._edge_cache: dict = {}             # _extend_edges: strip per row
+        self._row_ops: dict = {}                # a row's runs -> its drawing (_RowRecorder)
+        self._row_look = None                   # what those drawings were made with
         self._use_ticks = False
         self._ticking = False
         self._exited: int | None | bool = False
@@ -163,6 +187,8 @@ class TerminalView(Widget):
         # Prototype instrumentation, shown by the demo page.
         self.stats = {"frames": 0, "rows_rebuilt": 0, "last_update_ms": 0.0,
                       "last_draw_ms": 0.0, "bytes": 0}
+        #: PUIKIT_TERM_TRACE: each keystroke's timeline (_terminal_trace.py).
+        self._trace = _terminal_trace.KeyTrace() if _terminal_trace.wanted() else None
 
     # --- lifecycle ---------------------------------------------------------------
     def start(self, panel: Any) -> None:
@@ -216,6 +242,8 @@ class TerminalView(Widget):
             self._on_child_exit(gen, 127)
 
     def close(self) -> None:
+        if self._trace is not None:
+            self._trace.close()
         # A child hung up here exits later; that exit is not news to whoever
         # closed it.
         self._gen += 1
@@ -232,6 +260,8 @@ class TerminalView(Widget):
 
     # --- worker-thread side ---------------------------------------------------------
     def _on_output(self, data: bytes) -> None:
+        if self._trace is not None:
+            self._trace.output(data)
         with self._lock:
             self._pending.append(data)
             if self._posted or self._use_ticks:
@@ -267,6 +297,8 @@ class TerminalView(Widget):
         data = b"".join(chunks)
         self.stats["bytes"] += len(data)
         settling = self._settle_until is not None
+        if self._trace is not None:
+            self._trace.drained()
         self._term.write(data)
         if settling and self._settle_until is not None:
             # Output after the hold ended: the redraw it was waiting for.
@@ -274,8 +306,16 @@ class TerminalView(Widget):
         return True
 
     def _drain_and_render(self) -> None:
-        if self._drain() and self._panel is not None:
+        if self._drain() and self._panel is not None and not self._holding():
             self._panel.render()
+
+    def _holding(self) -> bool:
+        """Synchronized output is open: a frame now would show the screen as
+        it was (see _render_hold), so output that leaves it open draws
+        nothing - the frame comes with the output that ends it, or from the
+        HOLD_MAX_SECONDS timer."""
+        return (self._held_since is not None and self._last_frame is not None
+                and time.monotonic() - self._held_since < self.HOLD_MAX_SECONDS)
 
     def _tick(self) -> bool:
         done = self._exit_pending
@@ -299,10 +339,15 @@ class TerminalView(Widget):
         program started its redraw — eosh clears the line and writes it
         again, and a frame in between showed it blank."""
         if held:
-            self._held_since = time.monotonic()
+            since = self._held_since = time.monotonic()
             self._settle_until = None
             if self._panel is not None:
-                self._panel.call_later(self.HOLD_MAX_SECONDS + 0.01, self._panel.render)
+                # Only for a program that never ends the hold: one that did
+                # has had its frame drawn already.
+                def expired() -> None:
+                    if self._held_since == since and self._panel is not None:
+                        self._panel.render()
+                self._panel.call_later(self.HOLD_MAX_SECONDS + 0.01, expired)
             return
         settle = getattr(self._proc, "sync_settle_seconds", 0.0)
         if settle <= 0 or self._held_since is None:
@@ -311,9 +356,12 @@ class TerminalView(Widget):
         # The pty's renderer may still owe the frame (ConPTY: see
         # PtyProcess.sync_settle_seconds) - keep the held one up until its
         # next output, or ``settle`` seconds without any.
-        self._settle_until = time.monotonic() + settle
+        until = self._settle_until = time.monotonic() + settle
         if self._panel is not None:
-            self._panel.call_later(settle + 0.005, self._panel.render)
+            def settled() -> None:
+                if self._settle_until == until and self._panel is not None:
+                    self._panel.render()
+            self._panel.call_later(settle + 0.005, settled)
 
     def _end_hold(self) -> None:
         self._held_since = None
@@ -497,7 +545,7 @@ class TerminalView(Widget):
         if shapes:
             fm = ctx.font_metrics(mono)
             ul_y = fm.ascent + max(px[1] * 1.5, fm.descent * 0.35)
-        def draw_row(runs, ty):
+        def draw_row(ctx, runs, ty):
             for run in runs:
                 style = self._run_style(run, dfg, dbg, page_bg, sel_bg)
                 x = ox + run.col * cw
@@ -544,12 +592,40 @@ class TerminalView(Widget):
         if self._extend and self.extend_edges:
             self._extend_edges(ctx, ox, oy, cw, pitch, w_units, h_units,
                                dfg, dbg, page_bg, sel_bg)
+        # A row is drawn by replaying what drawing its runs asked for last
+        # time, shifted to where it is now: a row that scrolled, or came back,
+        # costs no styling, shaping or glyph tests (_RowRecorder).
+        look = (dfg, dbg, page_bg, sel_bg, shapes, cw, pitch, px, ox,
+                ul_y if shapes else None)
+        if look != self._row_look:
+            self._row_look = look
+            self._row_ops.clear()
+        row_ops = self._row_ops
+        if len(row_ops) > 4 * (rows + 8):
+            row_ops.clear()
+        recorder = _RowRecorder(ctx)
+        fill_rect, draw_text = ctx.fill_rect, ctx.draw_text
+
+        def replay(runs, ty):
+            key = tuple([(r.col, r.text, r.width, r.fg, r.bg, r.flags, r.wide, r.ul, r.sel)
+                         for r in runs])
+            ops = row_ops.get(key)
+            if ops is None:
+                ops = recorder.ops = []
+                draw_row(recorder, runs, 0.0)
+                row_ops[key] = ops
+            for op in ops:
+                if op[0]:
+                    fill_rect(op[1], op[2] + ty, op[3], op[4], op[5])
+                else:
+                    draw_text(op[1], op[2] + ty, op[3], op[4])
+
         for y, runs in enumerate(self._term.row_cache):
-            draw_row(runs, oy + y * pitch)
+            replay(runs, oy + y * pitch)
         # The rows above the viewport, into the top gap (clipped at the edge).
         above = self._term.above_rows
         for i, runs in enumerate(above):
-            draw_row(runs, oy - (len(above) - i) * pitch)
+            replay(runs, oy - (len(above) - i) * pitch)
         self._draw_cursor(ctx, cursor, colors, pitch, cw, dfg, dbg, ox, oy)
         if self._scrollbar_visible():
             total, offset, length = self._term.scrollbar()
@@ -565,6 +641,8 @@ class TerminalView(Widget):
         st["rows_rebuilt"] = rebuilt
         st["last_update_ms"] = (t1 - t0) * 1000
         st["last_draw_ms"] = (t2 - t1) * 1000
+        if self._trace is not None:
+            self._trace.frame(st["last_update_ms"], st["last_draw_ms"], held, rebuilt)
 
     def _run_style(self, run, dfg, dbg, page_bg, sel_bg) -> Style:
         style = self._style(run, dfg, dbg, page_bg)
@@ -619,13 +697,31 @@ class TerminalView(Widget):
                 c = 0 if side == "l" else cols - 1
                 for a, b, color in sides(c, r, side):
                     fill(x, oy + (r + a) * pitch, w, (b - a) * pitch, color)
-        for c in range(cols):
-            for side, y, h in (("t", 0.0, oy), ("b", y1, bottom_h)):
-                if h <= 0:
-                    continue
-                r = 0 if side == "t" else rows - 1
-                for a, b, color in sides(c, r, side):
-                    fill(ox + (c + a) * cw, y, (b - a) * cw, h, color)
+        # The top and bottom strips, merged into one fill per colour run (a
+        # cell each would be some 300 fills a frame) and kept while their row
+        # is: the left and right strips stay a fill per row, so a change in
+        # one row's edge redraws that row alone.
+        for side, y, h, r in (("t", 0.0, oy, 0), ("b", y1, bottom_h, rows - 1)):
+            if h <= 0:
+                continue
+            runs = term.row_cache[r] if r < len(term.row_cache) else None
+            key = (dfg, dbg, page_bg, sel_bg, ox, cw, cols)
+            hit = self._edge_cache.get(side)
+            if hit is not None and hit[0] is runs and hit[1] == key:
+                segments = hit[2]
+            else:
+                segments = []
+                for c in range(cols):
+                    for a, b, color in sides(c, r, side):
+                        x0, x1_ = ox + (c + a) * cw, ox + (c + b) * cw
+                        if (segments and segments[-1][2] == color
+                                and abs(segments[-1][1] - x0) < 1e-9):
+                            segments[-1][1] = x1_
+                        else:
+                            segments.append([x0, x1_, color])
+                self._edge_cache[side] = (runs, key, segments)
+            for x0, x1_, color in segments:
+                fill(x0, y, x1_ - x0, h, color)
         # Corners: the colour at the corner of the corner cell.
         for (c, r, side, pick, x, y, w, h) in (
                 (0, 0, "l", 0, 0.0, 0.0, ox, oy),
@@ -752,7 +848,11 @@ class TerminalView(Widget):
             return False  # Cmd chords stay the app's
         data = self._encode(event)
         if data:
+            if self._trace is not None:
+                self._trace.key(event.char or event.key or "", len(data))
             self.send(data)
+            if self._trace is not None:
+                self._trace.written()
         return True
 
     def _clipboard_key(self, event: Event) -> bool:

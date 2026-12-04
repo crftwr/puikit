@@ -20,14 +20,25 @@ import base64
 import hashlib
 import os
 import shutil
+import socket
 import struct
 import threading
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # RFC 6455 handshake magic: appended to the client key before SHA-1 so both ends
 # prove they speak WebSocket rather than echoing an arbitrary HTTP response.
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+#: The page's word that it has drawn a frame (client.js), answered by sending
+#: the newest frame waiting (WebServer.send_frame).
+_DRAWN = b'{"type":"drawn"}'
+#: How long a frame waits for the page to say it drew the one before.
+_DRAWN_TIMEOUT = 1.0
+#: Frames on their way at once: the next goes while the page's word on the
+#: last is still coming back, and no more pile up in the socket.
+_FRAMES_IN_FLIGHT = 2
 
 _OP_TEXT = 0x1
 _OP_CLOSE = 0x8
@@ -65,10 +76,22 @@ class WebServer:
         self._on_connect = on_connect
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
-        # The single live client socket and a lock guarding writes to it (the UI
-        # thread sends frames while the reader thread may be closing it).
+        # The single live client socket and a lock guarding writes to it (the
+        # sender thread writes while the reader thread may answer a ping).
         self._conn = None
         self._send_lock = threading.Lock()
+        # What waits to go out, written by the sender thread (_send_loop), so
+        # no caller - the UI thread above all - waits on the socket. Messages
+        # go in order; a frame waits in a slot of its own, where a newer frame
+        # replaces it, and goes while few enough frames are on their way that
+        # the page has not said it drew ("drawn") - a slow page or link skips
+        # frames rather than queueing them.
+        self._out_lock = threading.Condition()
+        self._outbox: list = []
+        self._frame: "bytes | None" = None
+        self._in_flight: list = []      # when each frame not drawn yet went
+        self._sender: "threading.Thread | None" = None
+        self._closing = False
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -98,6 +121,14 @@ class WebServer:
         return httpd.server_address[1]
 
     def close(self) -> None:
+        # What was sent before close goes out first (a "shutdown" message).
+        with self._out_lock:
+            self._closing = True
+            self._out_lock.notify_all()
+        sender = self._sender
+        if sender is not None and sender is not threading.current_thread():
+            sender.join(timeout=1.0)
+        self._sender = None
         conn = self._conn
         if conn is not None:
             try:
@@ -207,8 +238,23 @@ class WebServer:
         handler.wfile.flush()
 
         conn = handler.connection
-        with self._send_lock:
-            self._conn = conn
+        # Every message goes at once: Nagle's algorithm held a small one (a
+        # frame of a few pieces, xefm#1034) until the last was acknowledged -
+        # 25 ms with the peer's delayed ACK.
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        with self._out_lock:
+            # A new page: what waited for the old one is not for it.
+            self._outbox.clear()
+            self._frame = None
+            self._in_flight = []
+            with self._send_lock:
+                self._conn = conn
+            if self._sender is None:
+                self._sender = threading.Thread(target=self._send_loop, name="puikit-web-send", daemon=True)
+                self._sender.start()
         self._on_connect()
         # This request's thread becomes the reader loop for the connection's life.
         # All reads go through the handler's buffered rfile so no bytes are lost
@@ -241,6 +287,9 @@ class WebServer:
                 payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
 
             if opcode == _OP_TEXT:
+                if payload == _DRAWN:
+                    self._frame_drawn()
+                    continue
                 try:
                     self._on_message(payload.decode("utf-8"))
                 except Exception:  # noqa: BLE001 - a bad client message must not kill the reader
@@ -253,16 +302,63 @@ class WebServer:
             # small unfragmented text messages only).
 
     def send(self, text: str) -> bool:
-        """Send one text frame to the client. Returns False if not connected."""
-        conn = self._conn
-        if conn is None:
+        """Queue one text message for the client, after those queued before
+        it; returns at once. False if no client is connected."""
+        if self._conn is None:
             return False
-        try:
-            self._send_frame(conn, _OP_TEXT, text.encode("utf-8"))
-            return True
-        except OSError:
-            self._forget(conn)
+        with self._out_lock:
+            self._outbox.append(text.encode("utf-8"))
+            self._out_lock.notify_all()
+        return True
+
+    def send_frame(self, text: str) -> bool:
+        """Queue a frame, replacing one not sent yet; returns at once. It goes
+        while fewer than _FRAMES_IN_FLIGHT frames are on their way undrawn, so
+        a page or a link slower than the frames skips to the newest instead of
+        falling behind. False if no client is connected."""
+        if self._conn is None:
             return False
+        with self._out_lock:
+            self._frame = text.encode("utf-8")
+            self._out_lock.notify_all()
+        return True
+
+    def _frame_drawn(self) -> None:
+        with self._out_lock:
+            if self._in_flight:
+                self._in_flight.pop(0)
+            self._out_lock.notify_all()
+
+    def _send_loop(self) -> None:
+        """The sender thread: messages in order, then the newest frame while
+        fewer than _FRAMES_IN_FLIGHT are undrawn (or the page has not said so
+        for _DRAWN_TIMEOUT)."""
+        while True:
+            with self._out_lock:
+                while True:
+                    if self._outbox:
+                        payload = self._outbox.pop(0)
+                        break
+                    flight = self._in_flight
+                    if flight and time.monotonic() - flight[0] > _DRAWN_TIMEOUT:
+                        flight.clear()          # the page never said: go on
+                    if self._frame is not None and len(flight) < _FRAMES_IN_FLIGHT:
+                        payload, self._frame = self._frame, None
+                        flight.append(time.monotonic())
+                        break
+                    if self._closing:
+                        return
+                    timeout = None
+                    if self._frame is not None:
+                        timeout = max(0.0, _DRAWN_TIMEOUT - (time.monotonic() - flight[0]))
+                    self._out_lock.wait(timeout)
+                conn = self._conn
+            if conn is None:
+                continue
+            try:
+                self._send_frame(conn, _OP_TEXT, payload)
+            except OSError:
+                self._forget(conn)
 
     def _forget(self, conn) -> None:
         """Drop ``conn`` if it is still the live connection. A send that

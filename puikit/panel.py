@@ -1942,6 +1942,7 @@ class Panel:
         self._last_frame_time = 0.0
         self._frame_owed = False
         self._owed_timer_armed = False
+        self._paying_owed = False
         # DrawContext's memo of resolved styles (see DrawContext._resolve).
         self._style_memo: dict[tuple, Style] = {}
         # DrawContext.measure_text's memo of default-style widths, and the
@@ -2507,8 +2508,8 @@ class Panel:
         if self.dispatch_event(event) or event.type is not EventType.MOUSE_MOVE:
             self.render()
 
-    #: The longest a frame is put off while input keeps arriving: a held key
-    #: still shows the cursor moving, at this rate, instead of a frozen pane.
+    #: A guard, not a pace: the longest a frame is put off while input keeps
+    #: arriving faster than it is handled, so even then the pane is not frozen.
     DEFER_MAX_SECONDS = 0.1
 
     def render(self) -> None:
@@ -2526,16 +2527,19 @@ class Panel:
     def _defer_for_input(self) -> bool:
         """Put this frame off when more input is already waiting.
 
-        An app renders after every event, and a frame can cost more than the gap
-        between two key repeats. Rendering each one then lets the queue grow
-        for as long as the key is held, and on release the backlog plays out —
-        the cursor keeps moving after the key is up. Every event is still
-        handled (no key is lost); only the frames between them are skipped. The
-        frame owed is drawn once the queue is empty — a zero-delay timer, which
-        the backends deliver only after pending input — or after
-        DEFER_MAX_SECONDS, whichever comes first, so a long burst still shows
-        progress. The first event after a pause always renders at once."""
-        if self._window is not None or self._rendering:
+        Nothing here waits: the events already queued are handled first (each
+        is cheap), then one frame shows them all, at once. An app renders after
+        every event, and a frame can cost more than the gap between two key
+        repeats; drawing each one let the queue grow for as long as the key was
+        held, and on release the backlog played out - the cursor kept moving
+        after the key was up. Every event is still handled (no key is lost);
+        only the frames between them are skipped. The frame owed is drawn once
+        the queue is empty - a zero-delay timer, which the backends deliver
+        only after pending input. DEFER_MAX_SECONDS only guards against input
+        that arrives faster than it is handled, which would otherwise keep the
+        queue from ever emptying. The first event after a pause always renders
+        at once (xefm#1034)."""
+        if self._window is not None or self._rendering or self._paying_owed:
             return False
         if time.monotonic() - self._last_frame_time >= self.DEFER_MAX_SECONDS:
             return False
@@ -2548,9 +2552,20 @@ class Panel:
         return True
 
     def _pay_owed_frame(self) -> None:
+        """Draw the frame put off. Not put off again: this timer runs after
+        the input that was waiting, and input still waiting now is input the
+        backend has not handed over yet (macOS can hold a posted event back
+        for a display refresh) - deferring again would only re-arm this timer
+        in a busy loop until it does."""
         self._owed_timer_armed = False
         if self._frame_owed:
-            self.render()
+            # Through render(), which an app may wrap (XeFM's control panel
+            # follows the main window's frames that way).
+            self._paying_owed = True
+            try:
+                self.render()
+            finally:
+                self._paying_owed = False
 
     def _render_impl(self) -> None:
         # What shows where nothing is drawn is the theme's page, not the

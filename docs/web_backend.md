@@ -37,8 +37,9 @@ _web_server (HTTP + WebSocket)                    client.css (@font-face)
   `webbrowser` module — the module the backend is named after. It blocks until
   the tab connects and reports its canvas size (or a 15 s timeout), so the app's
   first `render()` sizes to the real window.
-- **`present()`** serializes the frame's display list and sends it as one JSON
-  text frame. The client clears the canvas and replays each op.
+- **`present()`** serializes the frame's display list and queues it as one
+  JSON text frame (a newer one replaces it while it waits; see Transport). The
+  client clears the canvas, replays each op and says it drew.
 - **Input** (`keydown` / mouse / `wheel`) is streamed back as small JSON
   messages; a reader thread turns each into a PuiKit `Event` on a queue that the
   event loop drains.
@@ -66,6 +67,45 @@ same machine: it may reach the port through SSH forwarding. There
 is exactly one client (the launched tab), and a later connection replaces an
 earlier one. `tests/test_web_backend.py` exercises the framing both ways with a
 tiny hand-rolled client over a real socket.
+
+**A frame is a list of pieces the page keeps.** Each display-list command's
+ops are serialized once and kept as a numbered *piece*, under the command
+with its row taken out (the ops are made at y = 0), so a row that only moved
+is the same piece. The page keeps every piece it is sent; a frame names
+them:
+
+```
+{"type":"defs","reset":false,"defs":[[12,[["gtext",...]]], ...]}   ahead, in order
+{"type":"frame","w":800,"h":600,"list":[3,[12,25.42],[12,50.85]],"tdefs":[]}
+```
+
+`defs` go in order with the other messages, never replaced, ahead of the
+frame that first names them, so a frame replaced before it was sent loses
+no piece. A list entry is `id` or `[id, dy]`: the piece drawn moved down
+`dy` px (client.js translates the canvas, a clip moved by its rect, since a
+clip saves the canvas state). A command that cannot be a key (it holds a
+dict of hints) goes as the frame's own piece in `tdefs`, negative ids. A new
+base unit, other fonts or a full memo (20000) start over: `"reset":true`.
+A page that meets a piece it lacks sends `{"type":"defs_missing"}` and is
+sent them all with the next frame; a reloaded page is sent them all too.
+`FramePieces` is the page's part in Python, the reference client.js and
+XeFM Pocket's `PocketView` follow and what the tests read frames through. A
+terminal's frame went from 75 to 10 KB (that is what crosses an SSH link),
+and from 16 to 10 ms key to drawn.
+
+**Nothing waits on the socket.** `send()` and `send_frame()` queue and return;
+a sender thread writes. Messages (assets, cursor, shutdown, ...) go in order.
+A frame waits in a slot of its own, where a newer frame replaces it, and goes
+while fewer than two frames are on their way undrawn: the page answers each
+frame it draws with `{"type":"drawn"}` (no word for a second, and the next
+goes anyway). So a page or a link slower than the frames skips to the newest
+frame instead of queueing every one, and the UI thread never blocks on a full
+socket. Before, `present()` wrote the frame itself: with a page that drew a
+frame in 140 ms (a software-rendered shader background in a container), a
+write blocked the UI thread for up to 4.4 s and the frames shown fell over a
+minute behind the keys. Two on their way rather than one: waiting for each
+answer before the next frame took a terminal's update-to-drawn p90 from 31 to
+59 ms; with two it is 25-26 (p50 16 either way).
 
 ---
 

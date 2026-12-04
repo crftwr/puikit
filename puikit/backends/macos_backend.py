@@ -17,6 +17,7 @@ unavailable.
 from __future__ import annotations
 
 import math
+import logging
 import os
 import random
 import sys
@@ -52,6 +53,15 @@ from AppKit import (
     NSDraggingItem,
     NSEvent,
     NSEventMaskAny,
+    NSEventMaskKeyDown,
+    NSEventMaskKeyUp,
+    NSEventMaskLeftMouseDown,
+    NSEventMaskLeftMouseUp,
+    NSEventMaskOtherMouseDown,
+    NSEventMaskOtherMouseUp,
+    NSEventMaskRightMouseDown,
+    NSEventMaskRightMouseUp,
+    NSEventMaskScrollWheel,
     NSEventModifierFlagCommand,
     NSEventModifierFlagControl,
     NSEventModifierFlagOption,
@@ -138,6 +148,7 @@ from ._bg_seed import SceneSeed
 from . import _screen_mark
 from ._drop_policy import drop_operation_macos
 from ._metal import HAVE_METAL as _HAS_METAL, MetalBackground, PIXEL_FORMAT as _METAL_PIXEL_FORMAT
+from ._render_scale import ScaleCalibration
 
 try:
     from Quartz import CAMetalLayer, CATransaction
@@ -149,6 +160,7 @@ from ..capability import PROFILE_GUI_DESKTOP, CapabilityProfile
 from ..image import is_raster, source_key
 from ._image_cache import MISS, ImageCache
 from . import _image_loader as _loader
+from ..widgets import _terminal_trace
 from ._macos_image_loader import decode as _decode_image
 from ._macos_image_loader import pixel_size as _imageio_pixel_size
 from ..easing import resolve as _resolve_easing
@@ -275,6 +287,9 @@ _DEFAULT_BG = (24, 24, 24)
 #:
 #: Seconds of no input before the animation starts slowing.
 _BG_IDLE_TIMEOUT = 15.0
+#: How long the drawable keeps a size before the background's scale is
+#: measured for it (_render_scale): not on every step of a resize.
+_BG_SCALE_SETTLE = 0.3
 #: Seconds the coast-down and the spin-up take. Long on purpose: at these spans the
 #: rate changes by under 0.2% of full speed per frame, which puts the change below
 #: the threshold where the eye reads it as the animation "doing" something. The
@@ -537,6 +552,25 @@ def _with_cjk_faux_bold(ns_text: Any, text: str) -> Any:
 # above the run count of any single frame so steady-state UIs never evict, yet
 # small enough that a flood of unique text stays a bounded blip.
 _ATTR_CACHE_MAX = 8192
+
+# MacOSBackend.input_pending: the events that count as waiting input, and the
+# run-loop mode it looks in - one nothing is scheduled in, so the look runs no
+# timer or callback.
+_INPUT_EVENT_MASK = (
+    NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskLeftMouseDown
+    | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp
+    | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp | NSEventMaskScrollWheel)
+_INPUT_PEEK_MODE = "PuiKitInputPeek"
+
+
+#: TextAttribute bits as ints, for the per-run text path (_render_text).
+_BOLD = int(TextAttribute.BOLD)
+_DIM = int(TextAttribute.DIM)
+_ITALIC = int(TextAttribute.ITALIC)
+_REVERSE = int(TextAttribute.REVERSE)
+_STRIKETHROUGH = int(TextAttribute.STRIKETHROUGH)
+_UNDERLINE = int(TextAttribute.UNDERLINE)
+_UNDERLINE_THICK = int(TextAttribute.UNDERLINE_THICK)
 #: measure_text answers kept by (text, style) (see measure_text).
 _MEASURE_MEMO_MAX = 8192
 
@@ -892,6 +926,12 @@ class Animation:
 #: "the pointer is not inside any window we own". A distinct object because
 #: None is a real key in _pointer_cursors: the main window.
 _NO_CURSOR_WINDOW = object()
+
+
+#: A shader background is drawn first thing in every UI frame (present()), and
+#: by the animation timer only when no UI frame has drawn it for this long (a
+#: little under a display refresh): see MacOSBackend._background_with_ui.
+_BG_WITH_UI_GAP_S = 0.012
 
 
 class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
@@ -2089,6 +2129,11 @@ class MacOSBackend(Backend):
         self._container: Any = None
         self._metal: Any = None
         self._metal_layer: Any = None
+        # How finely the shader background renders here, measured (_render_scale).
+        self._bg_scale = ScaleCalibration()
+        self._bg_size_seen: tuple = ()
+        self._bg_size_since = 0.0
+        self._bg_contents_rect: Any = None
         # True for the span of a live window resize (delegate bracket). While set,
         # the GPU layer presents inside the resize's CA transaction — see
         # _on_live_resize — so the shader tracks the dragged edge instead of
@@ -2123,6 +2168,8 @@ class MacOSBackend(Backend):
         # stream of unique text (a busy log) can never grow them without bound.
         self._attr_cache: dict[tuple, Any] = {}
         self._width_cache: dict[tuple, float] = {}
+        # How a grid run lays out, by (face, text): see _grid_plan.
+        self._grid_plan_cache: dict[tuple, tuple] = {}
         # measure_text's answers by (text, style), in front of the font lookup
         # it would otherwise repeat per call; dropped whenever fonts change.
         self._measure_memo: dict[tuple, float] = {}
@@ -2456,6 +2503,7 @@ class MacOSBackend(Backend):
         self._attr_cache.clear()
         self._width_cache.clear()
         self._glyph_metric_cache.clear()
+        self._grid_plan_cache.clear()
         self._init_fonts()
 
     def set_appearance(self, appearance: str | None) -> None:
@@ -2822,6 +2870,7 @@ class MacOSBackend(Backend):
         # unit from its glyph box (base font -> base unit). The base font is
         # monospaced, so its advance and line height are canonical.
         self._measure_memo.clear()   # widths are in the base unit derived below
+        self._grid_plan_cache.clear()  # planned against the grid advance below
         self._measure_epoch += 1  # and the Panels' default-style memos (DrawContext.measure_text)
         regular = self.resolve_font(self._base_font)
         bold = self.resolve_font(self._base_font, bold=True)
@@ -2896,14 +2945,52 @@ class MacOSBackend(Backend):
         Attribute bold/italic compose with the font's own weight/slant (the
         stronger wins; either italic source makes it italic — see §5)."""
         font = style.font
-        bold = bool(style.attr & TextAttribute.BOLD)
-        italic = bool(style.attr & TextAttribute.ITALIC)
+        attr = int(style.attr)
+        bold = bool(attr & _BOLD)
+        italic = bool(attr & _ITALIC)
         key = (font, bold, italic)
         ns = self._style_fonts.get(key)
         if ns is None:
             ns = self.resolve_font(font, bold=bold, italic=italic)
             self._style_fonts[key] = ns
         return ns
+
+    def _grid_plan(self, ns_font: Any, text: str) -> "tuple[int, list[tuple[bool, str, int, int]]]":
+        """How ``text`` lays out on the grid in ``ns_font``: its width in
+        columns, and its pieces in order as ``(batched, text, column, width)``
+        - a batched segment drawn as one kerned string, or a glyph placed alone
+        (see _grid_batchable). Splitting a run into glyphs and testing each one
+        is pure Python per character, and the same rows are drawn frame after
+        frame (a terminal's screen, a file list), so the plan is kept per
+        (face, text) until the fonts change; cleared wholesale past
+        _ATTR_CACHE_MAX, as the attributed strings are."""
+        key = (id(ns_font), text)
+        cached = self._grid_plan_cache.get(key)
+        if cached is not None:
+            return cached
+        runs = _glyph_runs(text)
+        widths = [max(1, display_width(glyph)) for glyph in runs]
+        on_grid = self._grid_batchable(ns_font, runs, widths)
+        plan: list[tuple[bool, str, int, int]] = []
+        col = i = 0
+        n = len(runs)
+        while i < n:
+            if on_grid[i]:
+                j = i
+                while j < n and on_grid[j]:
+                    j += 1
+                plan.append((True, "".join(runs[i:j]), col, j - i))
+                col += j - i
+                i = j
+            else:
+                plan.append((False, runs[i], col, widths[i]))
+                col += widths[i]
+                i += 1
+        result = (col, plan)
+        if len(self._grid_plan_cache) >= _ATTR_CACHE_MAX:
+            self._grid_plan_cache.clear()
+        self._grid_plan_cache[key] = result
+        return result
 
     def _grid_batchable(self, ns_font: Any, runs: list[str], widths: list[int]) -> list[bool]:
         """Per glyph run, whether the grid path may fold it into a **batched**
@@ -3295,6 +3382,22 @@ class MacOSBackend(Backend):
             self._tick_callbacks.append(callback)
         self._ensure_animation_timer()
 
+    def input_pending(self) -> bool:
+        """A key, mouse button or wheel event waits in the application's
+        queue, not yet dispatched - Panel.render skips a frame the next event
+        would replace. Looked at without removing it, in a run-loop mode of
+        its own: in the default mode the look could run a timer or a
+        callAfter callback in the middle of the frame. Pointer moves are left
+        out, so a moving mouse does not starve the frame."""
+        if NSApp is None or self._view is None:
+            return False
+        try:
+            event = NSApp.nextEventMatchingMask_untilDate_inMode_dequeue_(
+                _INPUT_EVENT_MASK, None, _INPUT_PEEK_MODE, False)
+        except Exception:   # noqa: BLE001 - never let a peek break a frame
+            return False
+        return event is not None
+
     def call_on_main_thread(self, callback) -> None:
         # callAfter posts via performSelectorOnMainThread, which signals a run-loop
         # source and wakes a loop blocked in nextEventMatchingMask; the callback
@@ -3425,31 +3528,66 @@ class MacOSBackend(Backend):
         self._back.append(("image", x, y, source, hints or {}))
 
     def present(self) -> None:
-        self._front = self._back
+        old, self._front = self._front, self._back
         self._back = []
         view = self._target_view()
+        if view is not None and self._active_win is None:
+            # The background's frame goes to the GPU before the UI is rasterized,
+            # so the two overlap (_background_with_ui).
+            self._background_with_ui()
         if view is not None:
-            # Mark the view dirty and let AppKit coalesce the actual redraw to
-            # one drawRect_ per display refresh. Do NOT force a synchronous draw
-            # here (displayIfNeeded): a trackpad emits a flood of precise scroll
-            # events, and rasterizing the whole window in CoreText on every one
-            # cannot keep pace, so scrolling stutters. Because each present()
-            # overwrites _front, a burst of events collapses to a single
-            # rasterization of the latest frame — the intermediate frames'
-            # expensive draw work is skipped. The display list itself is rebuilt
-            # per event, but that is cheap; the cost was always the rasterization.
-            view.setNeedsDisplay_(True)
+            # A list the view shows already is not drawn again.
+            if not self._frame_unchanged(old, self._front):
+                view.setNeedsDisplay_(True)
+            # Rasterize now rather than at AppKit's next display cycle, which
+            # comes with a display refresh: a frame that starts at once is
+            # likelier to be done for the next one (xefm#1034: update to raster
+            # ~15 ms instead of ~21 ms at the median, see docs/frame_timing.md).
+            # A flood of events (a trackpad's precise scrolling) no longer
+            # rasterizes once per event, as it did before Panel.render put a
+            # frame off while input waits: the events queued are handled
+            # first, and one frame shows them all.
+            view.displayIfNeeded()
+
+    def _frame_unchanged(self, old: list, new: list) -> bool:
+        """Whether the view shows ``new`` already: the same display list as
+        the last, painted with the same things besides it (_paint_state).
+        Never while something drawn is not in the list moves: an animation
+        (its transform follows the clock), a post effect (its roll and
+        scanlines). Not the first frame."""
+        state = self._paint_state()
+        states = self.__dict__.setdefault("_painted_states", {})
+        same_state = states.get(self._active_win) == state
+        states[self._active_win] = state
+        if (not old or not same_state or self._animations
+                or (self._active_win is None and self._post_effect is not None)):
+            return False
+        return old == new
+
+    def _paint_state(self) -> tuple:
+        """What _render_frame paints with besides the display list, for
+        _frame_unchanged: a change here repaints the view. Add to it
+        whatever a render path starts to read from the backend."""
+        view = self._target_view()
+        size = (view.bounds().size.width, view.bounds().size.height) if view is not None else None
+        return (size, self._clear_colors.get(self._active_win), id(self._background),
+                self._surface_opacity, self._base_w, self._base_h, self._grid_kern,
+                id(self._fonts.get(TextAttribute.NORMAL)), self._metal_layer is not None)
 
     # --- pixel rendering (called from the view's drawRect) --------------------
 
     def _render_into_view(self) -> None:
-        self._image_wait_deadline = time.perf_counter() + _loader.FRAME_WAIT
+        start = time.perf_counter()
+        self._image_wait_deadline = start + _loader.FRAME_WAIT
         try:
             self._render_frame()
         finally:
             self._image_wait_deadline = None
+        # PUIKIT_TERM_TRACE (xefm#1034): when this frame reached the screen.
+        _terminal_trace.rasterized(start, time.perf_counter())
 
     def _render_frame(self) -> None:
+        """Draw the display list."""
         frame_start = time.perf_counter() if _BG_PROFILE else 0.0
         # Clear the frame, to the theme's page as the Panel set it for this window
         # (set_clear_color), else the neutral dark default - what shows where no
@@ -3486,10 +3624,11 @@ class MacOSBackend(Backend):
         # bare (or paints a translucent fill). Dispatch on the kind.
         if isinstance(bg, Wallpaper):
             self._render_wallpaper(bg)
-        # A Shader is deliberately absent here: it paints its own layer from the
-        # frame tick (see _background_tick), not from the UI's render pass, so a
-        # UI repaint neither needs nor triggers one. The transparent clear above is
-        # all this pass owes it.
+        # A Shader is deliberately absent here: it paints its own layer, kicked
+        # off by present() before this raster (_background_with_ui) and by the
+        # frame tick between UI frames; a repaint of the UI alone (a resize, an
+        # exposed area) never redraws it. The transparent clear above is all this
+        # pass owes it.
         group_stack: list[tuple] = []  # (group_state, reveal_exempt)
         # An overlay layer (modal viewer, dialog, menu) marks its group opaque so
         # its surface fills occlude rather than dissolve under an active reveal —
@@ -3628,9 +3767,8 @@ class MacOSBackend(Backend):
         """Draw one frame of the shader background onto its GPU layer. Returns
         whether the frame actually reached the layer.
 
-        Called from the render pass so the GPU frame is produced in step with the
-        UI frame that composites over it, rather than on a timer of its own (which
-        would let the two drift and tear). The whole cost here is packing 64 bytes
+        Called at the start of each UI frame (_background_with_ui) and, between
+        UI frames, from the animation timer (_background_tick). The whole cost here is packing 64 bytes
         of uniforms and encoding a three-vertex draw — it does not scale with what
         the shader actually paints, which is the entire reason this kind exists.
 
@@ -3649,16 +3787,87 @@ class MacOSBackend(Backend):
         if self._metal is None or self._metal_layer is None:
             return True
         mark = time.perf_counter() if _BG_PROFILE else 0.0
-        drawn = self._metal.render_to_layer(self._metal_layer, self._bg_clock,
-                                            _smoothstep(self._bg_fade),
-                                            wait=self._in_live_resize,
-                                            seed=self._bg_seeds.seed,
-                                            seed_prev=self._bg_seeds.prev,
-                                            seed_mix=self._bg_seeds.mix,
-                                            pixel_scale=self._shader_pixel_scale)
+        fraction, changing = self._shader_fraction(bg, now)
+        if fraction is None:
+            return True                    # not measurable yet: the layer is hidden
+        layer = self._metal_layer
+        # While the fraction changes, the frame and the layer's contentsRect
+        # must land together: present inside the transaction that sets it,
+        # as a live resize does.
+        sync = changing or self._in_live_resize
+        if sync != bool(layer.presentsWithTransaction()):
+            layer.setPresentsWithTransaction_(sync)
+        if CATransaction is not None:
+            CATransaction.begin()
+            CATransaction.setDisableActions_(True)
+        try:
+            self._show_shader_part(fraction)
+            drawn = self._metal.render_to_layer(layer, self._bg_clock,
+                                                _smoothstep(self._bg_fade),
+                                                wait=sync,
+                                                seed=self._bg_seeds.seed,
+                                                seed_prev=self._bg_seeds.prev,
+                                                seed_mix=self._bg_seeds.mix,
+                                                pixel_scale=self._shader_pixel_scale * fraction,
+                                                fraction=fraction, force=changing)
+        finally:
+            if CATransaction is not None:
+                CATransaction.commit()
         if _BG_PROFILE:
             self._bg_profile_tick(time.perf_counter() - mark)
         return drawn
+
+    def _shader_fraction(self, bg: Any, now: float) -> "tuple[float | None, bool]":
+        """The fraction of its scale the scene renders at this frame, measured
+        for this machine (_render_scale), and whether it is changing (being
+        measured or eased). ``None``: a new scene not yet measurable, hidden.
+        Sets the layer's opacity as the measurement fades it in."""
+        cal, metal, layer = self._bg_scale, self._metal, self._metal_layer
+        size = layer.drawableSize()
+        key = (round(size.width), round(size.height))
+        if key != self._bg_size_seen:
+            self._bg_size_seen, self._bg_size_since = key, now
+        if now - self._bg_size_since >= _BG_SCALE_SETTLE and metal.settled:
+            cal.begin((id(bg), key), fade_in=cal.pending or cal.key[0] != id(bg), now=now)
+        rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
+        timings = metal.gpu_watch.take_timings()
+        metal.timed = cal.measuring
+        if cal.measuring:
+            decided = False
+            for f, ms in timings:
+                decided = cal.record(ms, rate, now, fraction=f) or decided
+            if not timings:
+                decided = cal.record(None, rate, now)
+            if decided:
+                a, b = cal.model or (0.0, 0.0)
+                logging.getLogger(__name__).info(
+                    "background scale %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
+                             cal.factor, a, b, cal.allowed)
+        opacity = cal.opacity(now)
+        if abs(float(layer.opacity()) - opacity) > 1e-3:
+            if CATransaction is not None:
+                CATransaction.begin()
+                CATransaction.setDisableActions_(True)
+            layer.setOpacity_(opacity)
+            if CATransaction is not None:
+                CATransaction.commit()
+        if cal.pending:
+            return None, False
+        fraction = cal.fraction(now)
+        return fraction, cal.measuring or abs(fraction - cal.factor) > 1e-4
+
+    def _show_shader_part(self, fraction: float) -> None:
+        """The layer shows the drawable's top-left part a frame of ``fraction``
+        draws (contentsRect is in unit coordinates from the bottom left), half
+        a pixel in from its far edges, past which the frame did not draw."""
+        size = self._metal_layer.drawableSize()
+        w, h = max(1.0, size.width), max(1.0, size.height)
+        fx = max(0.5, w * fraction - 0.5) / w
+        fy = max(0.5, h * fraction - 0.5) / h
+        rect = ((0.0, 1.0 - fy), (fx, fy))
+        if rect != self._bg_contents_rect:
+            self._bg_contents_rect = rect
+            self._metal_layer.setContentsRect_(rect)
 
     def _render_wallpaper(self, bg: Any) -> None:
         """Draw the wallpaper image under the display list, scaled into the live
@@ -3877,9 +4086,12 @@ class MacOSBackend(Backend):
     def _render_text(self, x: int, y: int, text: str, style: Style) -> None:
         fg = style.fg or _DEFAULT_FG
         bg = style.bg
-        if style.attr & TextAttribute.REVERSE:
+        # The attribute bits as a plain int: IntFlag's & builds an enum member
+        # per test, which this per-run path paid several times a run.
+        attr = int(style.attr)
+        if attr & _REVERSE:
             fg, bg = (bg or _DEFAULT_BG), (style.fg or _DEFAULT_FG)
-        alpha = 0.55 if style.attr & TextAttribute.DIM else 1.0
+        alpha = 0.55 if attr & _DIM else 1.0
 
         # A per-Style font that names a family, size, or is non-monospace flows
         # by its natural advances; the base grid font (font=None) AND an unsized,
@@ -3892,19 +4104,19 @@ class MacOSBackend(Backend):
             self._render_flow_text(x, y, text, style, fg, bg, alpha)
             return
 
-        underline = bool(style.attr & TextAttribute.UNDERLINE)
-        thick = bool(style.attr & TextAttribute.UNDERLINE_THICK)
-        strike = bool(style.attr & TextAttribute.STRIKETHROUGH)
+        underline = bool(attr & _UNDERLINE)
+        thick = bool(attr & _UNDERLINE_THICK)
+        strike = bool(attr & _STRIKETHROUGH)
         # font=None uses the prebuilt NORMAL/BOLD base faces; a grid-aligned
         # per-Style monospace font resolves to the same face honoring its own
         # weight/slant (a monospaced bold/italic keeps the base advance, so the
         # column grid and the kern below stay exact).
         if style.font is None:
-            bold = bool(style.attr & TextAttribute.BOLD)
+            bold = bool(attr & _BOLD)
             weight = TextAttribute.BOLD if bold else TextAttribute.NORMAL
             ns_font = self._fonts[weight]
         else:
-            bold = bool(style.attr & TextAttribute.BOLD) or style.font.bold
+            bold = bool(attr & _BOLD) or style.font.bold
             ns_font = self._resolve_style_font(style)
         cjk_bold = self._wants_cjk_faux_bold(bold)
         attrs = {
@@ -3936,10 +4148,7 @@ class MacOSBackend(Backend):
         # (East Asian) glyph takes its 2-cell slot alone so the next glyph does
         # not overlap it, and so does any single-column glyph the face advances
         # by something other than the kern-corrected grid column.
-        runs = _glyph_runs(text)
-        widths = [max(1, display_width(glyph)) for glyph in runs]
-        total = sum(widths)
-        on_grid = self._grid_batchable(ns_font, runs, widths)
+        total, plan = self._grid_plan(ns_font, text)
         if bg is not None and not is_transparent(bg):
             self._fill_text_bg(self._unit_rect(x, y, total, 1), bg)
         kerned = dict(attrs)
@@ -3954,31 +4163,22 @@ class MacOSBackend(Backend):
         # _with_cjk_faux_bold declines on its own.
         sig = (id(ns_font), fg, alpha, underline, thick, strike, shadow is not None, cjk_bold,
                style.underline_color if underline else None)
-        col = 0
-        i = 0
-        n = len(runs)
-        while i < n:
-            if on_grid[i]:
-                j = i
-                while j < n and on_grid[j]:
-                    j += 1
-                seg = "".join(runs[i:j])
+        for batched, seg, col, width in plan:
+            if batched:
                 self._cached_attr_string(
                     ("gseg", seg, *sig), seg, kerned, cjk_bold
                 ).drawAtPoint_(self._unit_rect(x + col, y, 1, 1).origin)
-                col += j - i
-                i = j
             else:
                 # Tagged apart from a batched segment: the two carry different
                 # attributes (no kern here), so one glyph can appear as both.
                 solo = self._cached_attr_string(
-                    ("gsolo", runs[i], *sig), runs[i], attrs, cjk_bold
+                    ("gsolo", seg, *sig), seg, attrs, cjk_bold
                 )
-                origin = self._unit_rect(x + col, y, widths[i], 1).origin
+                origin = self._unit_rect(x + col, y, width, 1).origin
                 # A glyph drawn for a wider box than its cell would spill its ink
                 # over the neighbour; _solo_fit returns the horizontal transform
                 # that seats it (None for the common case that it already fits).
-                fit = self._solo_fit(ns_font, runs[i], widths[i] * self._base_w)
+                fit = self._solo_fit(ns_font, seg, width * self._base_w)
                 if fit is None:
                     solo.drawAtPoint_(origin)
                 else:
@@ -3994,8 +4194,6 @@ class MacOSBackend(Backend):
                     seat.concat()
                     solo.drawAtPoint_(origin)
                     gctx.restoreGraphicsState()
-                col += widths[i]
-                i += 1
 
     def _render_flow_text(
         self, x: int, y: int, text: str, style: Style, fg, bg, alpha: float
@@ -4708,6 +4906,7 @@ class MacOSBackend(Backend):
             self._bg_rate = 1.0
             self._bg_fade = 1.0
             self._bg_seeds.background_set()
+            self._bg_scale.reset()          # measured again, faded in (_render_scale)
             self._bg_park_retries = 0
             self._bg_running = False
         # A shader draws on the GPU into its own layer beneath the UI, so it needs
@@ -4871,6 +5070,8 @@ class MacOSBackend(Backend):
             self._bg_running = False
             return False
         now = time.monotonic()
+        if not self._bg_from_ui and now - self._bg_ui_drawn_at < _BG_WITH_UI_GAP_S:
+            return True     # a UI frame drew it just now (_background_with_ui)
         # Clamp dt so a stalled main thread (a modal drag, a slow directory read)
         # resumes by continuing the motion rather than lurching forward by the
         # whole stall.
@@ -5010,6 +5211,33 @@ class MacOSBackend(Backend):
         if effect is None or not self.reduced_motion:
             return effect
         return effect.without_motion()
+
+    _bg_from_ui = False
+    _bg_ui_drawn_at = 0.0
+
+    def _background_with_ui(self) -> None:
+        """Draw the background's frame first thing in a UI frame.
+
+        The scene is the GPU's work and the UI's raster the CPU's, so a frame
+        kicked off here is rendered while present() rasterizes the UI, and the
+        two reach the screen together. The animation timer draws it only
+        between UI frames (_BG_WITH_UI_GAP_S). Before this the timer alone drew
+        it, and a scrolling UI held the main thread so much of each refresh
+        that the timer, which never catches up on a missed fire, drew 20-26
+        frames a second at uneven gaps; drawn with the UI it keeps 48-57 at
+        an even 16.7 ms, with no cost to the UI (xefm#1034,
+        docs/frame_timing.md). A parked scene stays parked: a UI frame does
+        not wake it."""
+        if not self._bg_running:
+            return
+        self._bg_from_ui = True
+        try:
+            if self._background_tick():
+                self._bg_ui_drawn_at = time.monotonic()
+        except Exception as e:   # noqa: BLE001 - a background must not break a frame
+            logging.getLogger(__name__).error(f"background frame failed: {e}")
+        finally:
+            self._bg_from_ui = False
 
     def _ensure_background_ticker(self) -> None:
         """Re-arm the background tick if it parked itself while idle. Cheap to call

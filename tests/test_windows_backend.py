@@ -1338,11 +1338,12 @@ def _settled(backend):
         assert backend._render_thread.wait_idle()
 
 
-def test_text_shadow_runs_break_at_other_commands_and_own_backgrounds():
+def test_text_shadow_runs_break_at_other_commands_own_backgrounds_and_rows():
     plain, filled = Style(fg=(1, 2, 3)), Style(fg=(1, 2, 3), bg=(9, 9, 9))
     front = [
         ("clip_push", 0, 0, 10, 5),
-        ("text", 0, 0, "a", plain), ("text", 0, 1, "b", plain),
+        ("text", 0, 0, "a", plain), ("text", 1, 0, "b", plain),   # one row: one run
+        ("text", 0, 1, "x", plain),                     # another row: a new run
         ("text", 0, 2, "c", filled),                    # its own bg: a new run
         ("fill", 0, 3, 10, 1, plain),
         ("clip_push", 2, 0, 20, 2),
@@ -1351,21 +1352,32 @@ def test_text_shadow_runs_break_at_other_commands_and_own_backgrounds():
         ("text", 0, 4, "e", plain),                     # no clip in force
     ]
     assert _text_shadow_runs(front) == [
-        (0, 2, (0, 0, 10, 5)), (2, 1, (0, 0, 10, 5)), (3, 1, (2, 0, 10, 2)), (4, 1, None)]
+        (0, 2, (0, 0, 10, 5)), (2, 1, (0, 0, 10, 5)), (3, 1, (0, 0, 10, 5)), (4, 1, (2, 0, 10, 2)),
+        (5, 1, None)]
 
 
 def _text_and_blits(monkeypatch):
-    """Count text draws (into the text buffer or the frame) and bitmap draws
-    (a run out of the buffer), and the frame's flushes."""
+    """Count text draws (into the text buffer or the frame) and the frame's
+    bitmap draws (a run out of the buffer; not the buffer's own, which
+    composes each run once), and the frame's flushes."""
     calls = {"text": [], "blit": 0, "flush": 0}
     real_layout, real_bitmap, real_flush = native.rt_draw_text_layout, native.rt_draw_bitmap, native.rt_flush
     monkeypatch.setattr(native, "rt_draw_text_layout",
                         lambda rt, x, y, layout, brush, *o: (calls["text"].append((x, y)),
                                                              real_layout(rt, x, y, layout, brush, *o))[1])
+    buffer_dcs = set()
+    real_context = native.d2d_device_create_context
 
-    def bitmap(*a, **k):
-        calls["blit"] += 1
-        return real_bitmap(*a, **k)
+    def context(*a, **k):
+        dc = real_context(*a, **k)
+        buffer_dcs.add(dc.addr)
+        return dc
+    monkeypatch.setattr(native, "d2d_device_create_context", context)
+
+    def bitmap(rt, *a, **k):
+        if rt.addr not in buffer_dcs:
+            calls["blit"] += 1
+        return real_bitmap(rt, *a, **k)
 
     def flush(rt):
         calls["flush"] += 1
@@ -1406,7 +1418,8 @@ def test_drop_shadow_draws_the_text_once_through_the_buffer(monkeypatch):
         assert len(calls["text"]) == 2              # each row once, into the buffer
         assert calls["blit"] == 2                   # a run per row (the box breaks it)
         assert calls["flush"] == 0                  # both fit: no wait for the frame
-        assert backend._text_buffer.size == backend._client_size_px()
+        w, h = backend._client_size_px()
+        assert backend._text_buffer.size == (w, 2 * h)   # room for runs of lists before
         _reset(calls)
         backend._render()
         assert calls["text"] == [] and calls["blit"] == 0   # the UI bitmap, drawn again
@@ -1438,10 +1451,13 @@ def test_a_full_text_buffer_costs_a_flush_not_the_blur(monkeypatch):
         # A run a row, each as wide as the window and padded taller than a row:
         # one per row of the buffer, so sixteen do not fit.
         rows = [f"{i:02d} " + "x" * 36 for i in range(16)]
+        monkeypatch.setattr(windows_backend, "_SHADOW_BUFFER_MAX", backend._client_size_px()[1])
         _shadowed_rows(backend, rows)
         _reset(calls)
         backend._render()
-        assert len(calls["text"]) == len(rows)
+        # Each at least once: a page packs the tallest runs first, and a page
+        # started at a run the first one left out may take some again.
+        assert len(calls["text"]) >= len(rows)
         assert calls["blit"] == len(rows)
         assert calls["flush"] >= 1
     finally:
@@ -1496,6 +1512,8 @@ def _paged_and_roomy(monkeypatch, draw):
         _settled(backend)
         calls = _text_and_blits(monkeypatch)
         try:
+            monkeypatch.setattr(windows_backend, "_SHADOW_BUFFER_MAX",
+                                16384 if roomy else backend._client_size_px()[1])   # the window's
             backend.set_post_effect(PostEffect(drop_shadow=0.6))
             if roomy:
                 with backend._exclusive():
@@ -1574,8 +1592,8 @@ def test_no_text_buffer_without_a_drop_shadow(monkeypatch):
 
 def test_the_ui_bitmap_is_kept_until_the_list_changes(monkeypatch):
     """xefm#901: the display list is drawn into an offscreen bitmap once, and a
-    frame that does not change it (a background tick) draws that bitmap; a new
-    list, or a resize, draws the layer again."""
+    frame that does not change it (a background tick, an equal list presented
+    again) draws that bitmap; a new list, or a resize, draws the layer again."""
     backend = WindowsBackend(width=40, height=16, title="puikit-ui-bitmap-test")
     backend.open()
     _settled(backend)
@@ -1592,6 +1610,11 @@ def test_the_ui_bitmap_is_kept_until_the_list_changes(monkeypatch):
         assert len(passes) == 1
         layer = backend._ui_bitmap
         assert layer is not None and backend._ui_cache is layer
+        backend.clear()
+        backend.draw_text(1, 1, "hello")
+        backend.present()
+        backend._render()
+        assert len(passes) == 1               # an equal list: the pixels stand
         backend.clear()
         backend.draw_text(1, 1, "world")
         backend.present()
@@ -2869,5 +2892,175 @@ def test_a_direct_render_waits_for_the_render_thread(monkeypatch):
         backend._handle_message(backend._hwnd, native.WM_PAINT, 0, 0)
         backend._render()   # holds the same lock, so never inside its frame
         assert backend._render_thread.wait_idle()
+    finally:
+        backend.close()
+
+
+# --- the timer asks for no frame right after one (xefm#1034) ------------------
+
+
+class _StillClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+
+def _ticking(monkeypatch):
+    """A headless backend with one live tick callback (a shader background's,
+    say), counting the repaints the animation tick asks for."""
+    clock = _StillClock()
+    monkeypatch.setattr(windows_backend.time, "monotonic", clock.monotonic)
+    be = WindowsBackend()
+    be._hwnd = 1
+    asked = []
+    monkeypatch.setattr(windows_backend.native.user32, "InvalidateRect",
+                        lambda *a: asked.append(1), raising=False)
+    be._tick_callbacks = [lambda: True]
+    return be, clock, asked
+
+
+def test_the_timer_skips_the_frame_right_after_one(monkeypatch):
+    be, clock, asked = _ticking(monkeypatch)
+    be._last_frame_at = clock.now - 0.004
+    be._on_animation_tick()
+    assert asked == []
+
+
+def test_the_timer_draws_when_no_frame_came_lately(monkeypatch):
+    be, clock, asked = _ticking(monkeypatch)
+    be._last_frame_at = clock.now - 0.020
+    be._on_animation_tick()
+    assert asked == [1]
+
+
+def test_call_later_zero_runs_from_the_loop_not_a_timer(monkeypatch):
+    """call_later(0) is "once the input waiting is handled": the event loop
+    runs it, in order, instead of a WM_TIMER, which takes 10-16 ms - the wait
+    a frame Panel put off behind a key's release had (xefm#1034). A fallback
+    timer is armed once, for a modal loop of Windows' own, and killed when the
+    calls run; a cancelled call does not run."""
+    be = WindowsBackend.__new__(WindowsBackend)
+    be._hwnd = 1234
+    be._soon = []
+    be._soon_timer_armed = False
+    be._later_timers = {}
+    be._later_timer_next_id = 1000
+    be._assert_ui_thread = lambda name: None
+    be._watch_callback = lambda cb: cb
+    timers = []
+    monkeypatch.setattr(native.user32, "SetTimer", lambda hwnd, i, ms, cb: timers.append(("set", i, ms)))
+    monkeypatch.setattr(native.user32, "KillTimer", lambda hwnd, i: timers.append(("kill", i)))
+    ran = []
+    be.call_later(0, lambda: ran.append("a"))
+    cancel = be.call_later(0, lambda: ran.append("b"))
+    be.call_later(0, lambda: ran.append("c"))
+    cancel()
+    assert ran == [] and timers == [("set", windows_backend._SOON_TIMER_ID, windows_backend._SOON_TIMER_MS)]
+    be._run_soon()
+    assert ran == ["a", "c"]
+    assert timers[-1] == ("kill", windows_backend._SOON_TIMER_ID) and not be._soon_timer_armed
+    be.call_later(0.05, lambda: None)            # a real delay still takes a timer
+    assert timers[-1] == ("set", 1003, 50)
+
+
+def test_a_shadow_run_keeps_its_slot_wherever_it_is_drawn():
+    """The text shadow's runs stay in the buffer from list to list
+    (_cache_text_runs): a run's key leaves out where on screen it is, so a
+    scrolled row finds its slot again, but keeps what its pixels depend on -
+    text, style and where its glyphs fall within a pixel."""
+    be = WindowsBackend.__new__(WindowsBackend)
+    be._base_w, be._base_h = 9.0, 19.0
+    style = Style(fg=(200, 200, 200))
+    run = lambda y, text="name.txt", s=style: (((("text", 2.0, y, text, s),), (10, int(y * 19) - 6, 120, int(y * 19) + 25)))
+    assert be._run_key(run(3)) == be._run_key(run(7))
+    assert be._run_key(run(3)) != be._run_key(run(3, "other.txt"))
+    assert be._run_key(run(3)) != be._run_key(run(3, s=Style(fg=(1, 2, 3))))
+
+
+def test_a_band_packs_runs_on_shelves_and_a_limit_leaves_out_what_does_not_fit():
+    from puikit.backends.windows_backend import _pack_band
+    items = [("a", 60, 20), ("b", 30, 20), ("c", 60, 20), ("a", 60, 20), ("d", 10, 5)]
+    assert _pack_band(items, 100) == ({"a": (0, 0), "b": (60, 0), "c": (0, 20), "d": (90, 0)}, 40)
+    assert _pack_band([("a", 60, 20), ("c", 60, 20), ("d", 60, 20)], 100, limit=40) == \
+        ({"a": (0, 0), "c": (0, 20)}, 40)
+
+
+def _ring_backend(monkeypatch, size):
+    """A backend with a text buffer of ``size`` and no device: each band is
+    recorded (its top, its height, its runs' texts), not drawn, and the
+    buffer never grows."""
+    from puikit.backends.windows_backend import _TextBuffer
+    be = WindowsBackend.__new__(WindowsBackend)
+    be._base_w, be._base_h = 10.0, 20.0
+    buffer = _TextBuffer()
+    buffer.size = size
+    drawn = []
+    monkeypatch.setattr(be, "_draw_band", lambda buffer, y0, h, runs: drawn.append(
+        (y0, h, sorted(step[0][0][3] for step, _x, _y in runs))))
+    monkeypatch.setattr(be, "_grow_text_buffer", lambda need=0: False)
+    return be, buffer, drawn
+
+
+def _ring_plan(texts, w=100):
+    style = Style(fg=(1, 1, 1))
+    return [((("text", 0.0, float(i), t, style),), (0, i * 20, w, i * 20 + 20))
+            for i, t in enumerate(texts)]
+
+
+def _bands_of(buffer):
+    return [(y, h, sorted(k[4][0][2] for k in keys)) for y, h, keys in buffer.bands]
+
+
+def test_a_list_draws_its_new_runs_as_one_band_at_the_head_of_the_ring(monkeypatch):
+    """The runs a list brings are drawn together, one band below the last;
+    the runs it shares with the list before are not drawn again."""
+    be, buffer, drawn = _ring_backend(monkeypatch, (100, 100))
+    assert be._cache_text_runs(buffer, object(), _ring_plan(["a", "b"]))
+    assert be._cache_text_runs(buffer, object(), _ring_plan(["b", "c", "d"]))
+    assert be._cache_text_runs(buffer, object(), _ring_plan(["b", "c", "d"]))   # nothing new
+    assert drawn == [(0, 40, ["a", "b"]), (40, 40, ["c", "d"])]
+    assert buffer.head == 80
+    assert buffer.placed[0] == (0, 20, 100, 20)       # b, where the first band put it
+
+
+def test_a_full_ring_drops_its_oldest_band_and_draws_again_what_the_list_still_shows(monkeypatch):
+    """Scrolling on: the band that does not fit below the head goes to the
+    top, over the oldest bands; a run of theirs the list still draws joins
+    the new band, so the free room stays one stretch."""
+    be, buffer, drawn = _ring_backend(monkeypatch, (100, 100))
+    assert be._cache_text_runs(buffer, object(), _ring_plan(["s", "a", "b"]))      # 0..60
+    assert be._cache_text_runs(buffer, object(), _ring_plan(["s", "c", "d"]))      # 60..100
+    assert be._cache_text_runs(buffer, object(), _ring_plan(["s", "e"]))           # wraps
+    assert drawn[2] == (0, 40, ["e", "s"])            # s was in the band it went over
+    assert _bands_of(buffer) == [(60, 40, ["c", "d"]), (0, 40, ["e", "s"])]
+    assert buffer.head == 40
+    assert be._cache_text_runs(buffer, object(), _ring_plan(["s", "e", "f"]))      # 40..60
+    assert drawn[3] == (40, 20, ["f"])
+
+
+def test_runs_a_buffer_cannot_hold_are_paged(monkeypatch):
+    be, buffer, drawn = _ring_backend(monkeypatch, (100, 50))
+    assert not be._cache_text_runs(buffer, object(), _ring_plan(["a", "b", "c"]))
+    assert buffer.cache == {} and buffer.bands == [] and drawn == []
+
+
+def test_a_shadow_buffer_its_runs_crowd_grows_twice_as_tall(monkeypatch):
+    """When a list's runs do not fit the text buffer, it grows once, to twice
+    what they need, so runs keep being found from list to list; the height is
+    kept, in window heights, for the buffers made after it."""
+    backend = WindowsBackend(width=40, height=16, title="puikit-text-shadow-grow-test")
+    backend.open()
+    _settled(backend)
+    try:
+        backend.set_post_effect(PostEffect(drop_shadow=0.6))
+        backend._text_buffer_rows = 1.0                      # the window's height
+        rows = [f"{i:02d} " + "x" * 36 for i in range(16)]   # a run a row, a window's worth
+        _shadowed_rows(backend, rows)
+        backend._render()
+        w, h = backend._client_size_px()
+        assert backend._text_buffer.size[1] >= 2 * h
+        assert backend._text_buffer_rows >= 2.0
     finally:
         backend.close()

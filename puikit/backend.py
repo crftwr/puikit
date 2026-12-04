@@ -99,6 +99,27 @@ class Style:
     # `MacOSBackend` and `WindowsBackend`; ignored by the curses and web backends.
     underline_color: Color | None = None
 
+    # A Style is a key everywhere a frame is drawn - every text run's resolve
+    # is memoized by it, a display list is compared by it - and a frozen
+    # dataclass hashes and compares by walking its fields in Python on every
+    # call. It never changes, so its hash is worked out once, and an object
+    # is equal to itself without a look at its fields.
+    def __hash__(self) -> int:
+        h = self.__dict__.get("_hash")
+        if h is None:
+            h = hash((self.fg, self.bg, self.attr, self.font, self.underline_color))
+            object.__setattr__(self, "_hash", h)
+        return h
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if other.__class__ is not Style:
+            return NotImplemented
+        return (hash(self) == hash(other) and self.fg == other.fg and self.bg == other.bg
+                and self.attr == other.attr and self.font == other.font
+                and self.underline_color == other.underline_color)
+
 
 DEFAULT_STYLE = Style()
 

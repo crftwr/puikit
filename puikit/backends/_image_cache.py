@@ -105,6 +105,10 @@ class ImageCache:
         while self._bytes > self._budget and len(self._entries) > 1:
             self._drop(next(iter(self._entries)))
 
+    def has_dead(self) -> bool:
+        """Whether drain() has anything to drop: a raster has died since."""
+        return bool(self._dead)
+
     def drain(self) -> None:
         """Drop the entries of the rasters that have died. UI thread only."""
         while self._dead:

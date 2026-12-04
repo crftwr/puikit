@@ -615,3 +615,32 @@ def test_set_mouse_tracking_writes_decset_on_ncurses(monkeypatch):
     be._raw_out = out
     be._set_mouse_tracking(True)
     assert out.getvalue() == "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+
+
+def test_input_pending_looks_at_the_terminal_and_keeps_what_it_read():
+    """Panel puts a frame off while a key waits (xefm#1034): the key is read
+    without waiting and handed back in turn, and a mouse report does not
+    count (it may be a mere move)."""
+    be = CursesBackend()
+    be._stdscr = _FakeStdscr(["a"])
+    assert be.input_pending()
+    events = []
+    be.run_event_loop_iteration(events.append, timeout_ms=0)
+    assert [e.key for e in events] == ["a"]
+    assert not be.input_pending()
+    be._stdscr = _FakeStdscr([curses.KEY_MOUSE])
+    assert not be.input_pending()
+
+
+def test_a_zero_delay_call_runs_after_the_keys_waiting():
+    be = CursesBackend()
+    be._stdscr = _FakeStdscr(["a", "b"])
+    log = []
+
+    def handler(e):
+        log.append(e.key)
+        if e.key == "a":
+            be.call_later(0, lambda: log.append("later"))
+    for _ in range(4):
+        be.run_event_loop_iteration(handler, timeout_ms=0)
+    assert log == ["a", "b", "later"]

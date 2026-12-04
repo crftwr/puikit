@@ -457,3 +457,53 @@ def test_the_override_wins_both_ways():
                                       "TERM_PROGRAM": "Apple_Terminal"})
     assert not _supports_underline_color({"PUIKIT_UNDERLINE_COLOR": "0",
                                           "TERM": "xterm-kitty"})
+
+
+# --- the loop's timers and input_pending (xefm#1034) --------------------------
+
+
+def test_a_zero_delay_call_runs_once_the_keys_already_sent_are_handled(backend):
+    """call_later(0) is when Panel draws a frame it put off behind input: after
+    every key the terminal has sent, before the loop waits again - not at the
+    next idle wake. input_pending reads what was sent without losing it."""
+    be, con = backend
+    con.queue.append([wkey("a"), wkey("b")])
+    log = []
+
+    def handler(e):
+        log.append(e.key)
+        if e.key == "a":
+            be.call_later(0, lambda: log.append("later"))
+            assert be.input_pending()               # b
+    for _ in range(4):
+        be.run_event_loop_iteration(handler, 0)
+    assert log == ["a", "b", "later"]
+
+
+def test_input_pending_keeps_what_it_reads(backend):
+    be, con = backend
+    con.queue.append([wkey("x")])
+    assert be.input_pending()
+    assert [e.key for e in collect(be, con)] == ["x"]
+    assert not be.input_pending()
+
+
+def test_a_timer_cuts_the_wait_for_input_short(backend):
+    be, _con = backend
+    be.call_later(0.03, lambda: None)
+    assert be._timers.timeout_ms(1000, False) <= 30
+
+
+def test_ticks_run_by_the_clock_while_keys_keep_coming(backend):
+    """A held key used to stop every animation: the ticks ran only on an idle
+    wake. They run every 50 ms, as the GUI backends' tick timers do."""
+    import time
+    be, con = backend
+    ticks = []
+    be.request_animation_ticks(lambda: ticks.append(1) or True)
+    end = time.monotonic() + 0.25
+    while time.monotonic() < end:
+        con.queue.append([wkey("k")])
+        be.run_event_loop_iteration(lambda e: None, 0)
+        time.sleep(0.01)
+    assert len(ticks) >= 3

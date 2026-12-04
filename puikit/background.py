@@ -145,7 +145,14 @@ class Wallpaper:
 #: struct's alignment already reserved, so the buffer did not grow.
 #:
 #: **``PassUniforms``** is what each :class:`Pass` is told about its own output
-#: and inputs, at ``buffer(1)``; the single-pass form never needs it.
+#: and inputs, at ``buffer(1)``; the single-pass form never needs it. A backend
+#: may render a frame into only part of the drawable-sized targets (its top-left
+#: corner, the render scale changing without rebuilding them): ``target`` and
+#: ``resolution`` are then that part's size, and so is ``inputs[i].xy`` for such
+#: a target, whose ``inputs[i].w`` is the fraction in use - a pass reading it
+#: multiplies its 0..1 coordinates by that, and keeps them half a texel inside
+#: the part, past which lie pixels of other frames. 1 means the whole texture
+#: (and 0, from a backend that never renders a part).
 SHADER_PRELUDE = """\
 #include <metal_stdlib>
 using namespace metal;
@@ -166,7 +173,8 @@ struct BackgroundUniforms {
 struct PassUniforms {
     float4 params;       // Pass.params
     float4 target;       // the output's width, height, depth (1 if 2D), slice written
-    float4 inputs[8];    // each input's width, height, depth (1 if 2D), 0
+    float4 inputs[8];    // each input's width, height, depth (1 if 2D), and the
+                         // fraction of it in use (see below; 1 when all of it)
 };
 
 vertex float4 puikit_bg_vertex(uint vid [[vertex_id]]) {
@@ -245,7 +253,7 @@ uniform float seed_mix;
 uniform float pixel_scale;
 uniform vec4 pass_params;      // Pass.params
 uniform vec4 pass_target;      // the output's width, height, depth (1 if 2D), slice written
-uniform vec4 pass_inputs[8];   // each input's width, height, depth (1 if 2D), 0
+uniform vec4 pass_inputs[8];   // each input's width, height, depth (1 if 2D), fraction in use
 out vec4 fragColor;
 """
 

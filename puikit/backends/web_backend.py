@@ -40,6 +40,7 @@ import time
 import weakref
 import webbrowser
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
 
 from ..backend import (
@@ -89,6 +90,10 @@ PROFILE_WEB = CapabilityProfile(
         # A CRT/phosphor post effect is composited over the whole frame by a
         # WebGL pass in the client (see set_post_effect / client.js fx).
         "post_effects": True,
+        # call_on_main_thread queues the callback with the events: a worker
+        # (a terminal's pty reader) hands its output over at once instead of
+        # waiting for the next animation tick (xefm#1034).
+        "main_thread_dispatch": True,
     }
 )
 
@@ -376,6 +381,12 @@ class WebBackend(Backend):
         self._group_opaque: list[bool] = []
         # Active full-screen post effect (a PostEffect, or None).
         self._post_effect: Any = None
+        # Per page: the (display list, size) it shows (_frame_unchanged).
+        self._last_frames: dict[int, Any] = {}
+        # The items _drain took off the queue and is handling, and how far it
+        # got: input_pending looks at what is left of them.
+        self._batch: list = []
+        self._batch_at = 0
 
         # Animation ticks: callbacks driven by a repeating enqueue of _TICK.
         self._tick_callbacks: list[Any] = []
@@ -665,7 +676,172 @@ class WebBackend(Backend):
     # --- frame serialization ----------------------------------------------
 
     def _px_rect(self, x, y, w, h):
-        return [x * self._base_w, y * self._base_h, w * self._base_w, h * self._base_h]
+        return [self._px_w(x), self._px_h(y), self._px_w(w), self._px_h(h)]
+
+    # Pixels go out rounded to 1/100: a float's full repr (0.40000000000006813)
+    # made a terminal frame a third larger to build, send and parse
+    # (xefm#1034). The values are mostly whole columns and rows, so the
+    # rounded pixel is looked up rather than rounded again (round() is ~5x a
+    # dict hit); a cache is per base size and dropped when it grows large.
+    def _px_w(self, units):
+        cache = self._px_cache_w
+        if cache[0] != self._base_w or len(cache[1]) > 4096:
+            cache = self._px_cache_w = (self._base_w, {})
+        px = cache[1].get(units)
+        if px is None:
+            px = cache[1][units] = round(units * self._base_w, 2)
+        return px
+
+    def _px_h(self, units):
+        cache = self._px_cache_h
+        if cache[0] != self._base_h or len(cache[1]) > 4096:
+            cache = self._px_cache_h = (self._base_h, {})
+        px = cache[1].get(units)
+        if px is None:
+            px = cache[1][units] = round(units * self._base_h, 2)
+        return px
+
+    _px_cache_w: tuple = (None, {})
+    _px_cache_h: tuple = (None, {})
+
+    #: Commands whose JSON is kept (_serialize_json); past it the memo restarts.
+    _SER_MEMO_MAX = 20000
+    _ser_memo: dict = {}
+    _ser_epoch: tuple = ()
+
+    def _serialize_json(self, display_list: list[tuple]) -> str:
+        """The frame's ops as JSON text, as ``json.dumps(self._serialize(...))``
+        writes them. Each command's ops are kept as text from frame to frame,
+        under the command itself: a list from an unchanged widget, a terminal
+        row that only moved, repeats most of its commands, and those cost a
+        lookup instead of the pixel math and the dumping (xefm#1034). What the
+        ops depend on besides the command - the base unit, the fonts, the
+        scrollbar's width - is the memo's epoch; a command that cannot be a
+        key (one holding a dict of hints) is serialized every time."""
+        epoch = (self._base_w, self._base_h, self._base_pt, id(self._face_cache), self.scrollbar_units)
+        if epoch != self._ser_epoch:
+            self._ser_memo, self._ser_epoch = {}, epoch
+        memo = self._ser_memo
+        parts: list = []
+        for cmd in display_list:
+            try:
+                frag = memo.get(cmd)
+                keyed = True
+            except TypeError:           # unhashable: a hints dict
+                frag, keyed = None, False
+            if frag is None:
+                handler = getattr(self, "_ser_" + cmd[0], None)
+                if handler is None:
+                    frag = ""
+                else:
+                    ops: list = []
+                    handler(cmd, ops)
+                    frag = ",".join(json.dumps(op, separators=(",", ":")) for op in ops)
+                if keyed:
+                    if len(memo) >= self._SER_MEMO_MAX:
+                        memo.clear()
+                    memo[cmd] = frag
+            if frag:
+                parts.append(frag)
+        return "[" + ",".join(parts) + "]"
+
+    #: Command kinds whose ops are kept at y = 0 and placed by the page with
+    #: a vertical offset (_frame_parts): their second field is the row.
+    _ROW_RELATIVE = frozenset({"fill", "box", "rrect", "check", "chevron", "dim", "flash",
+                               "shadow", "sbar", "text", "clip", "image"})
+    _piece_ids = 0
+    _piece_gen = 0
+
+    def _frame_parts(self, display_list: list[tuple], transport: Any) -> "tuple[str, str, str]":
+        """The frame as pieces the page keeps (xefm#1034): ``(defs, list,
+        tdefs)`` as JSON text. Each command's ops are kept as a numbered piece
+        under the command - its row taken out, so a row that moved is the
+        same piece - and the page keeps every piece it was sent (``defs``,
+        sent ahead of the frame in order, never dropped); the frame is the
+        list of pieces, ``id`` or ``[id, dy]`` (drawn moved down ``dy``
+        px). ``tdefs`` are this frame's own pieces, for a command that cannot
+        be a key. ``defs`` is empty when the page holds them all. A new
+        epoch (another base unit, other fonts) or a full memo starts the
+        pieces over (``reset``)."""
+        epoch = (self._base_w, self._base_h, self._base_pt, id(self._face_cache), self.scrollbar_units)
+        if epoch != self._ser_epoch:
+            self._ser_memo, self._ser_epoch = {}, epoch
+            self._piece_gen += 1
+        memo = self._ser_memo
+        known_by = self.__dict__.setdefault("_piece_known", {})
+        known = known_by.get(id(transport))
+        if known is None or known[0] != self._piece_gen:
+            known = known_by[id(transport)] = (self._piece_gen, set())
+            reset = True
+        else:
+            reset = False
+        sent = known[1]
+        defs: list = []
+        tdefs: list = []
+        order: list = []
+        rel = self._ROW_RELATIVE
+        temp = 0
+        for cmd in display_list:
+            kind = cmd[0]
+            y = 0
+            if kind in rel:
+                y = cmd[2]
+                key = (kind, cmd[1]) + cmd[3:]
+            else:
+                key = cmd
+            try:
+                entry = memo.get(key)
+                keyed = True
+            except TypeError:           # unhashable: a hints dict
+                entry, keyed = None, False
+            if entry is None:
+                handler = getattr(self, "_ser_" + kind, None)
+                ops: list = []
+                if handler is not None:
+                    handler((kind, cmd[1], 0) + cmd[3:] if kind in rel else cmd, ops)
+                frag = ",".join(json.dumps(op, separators=(",", ":")) for op in ops)
+                if keyed and frag:
+                    if len(memo) >= self._SER_MEMO_MAX:
+                        # Full: start the pieces over, the page's too.
+                        memo.clear()
+                        self._piece_gen += 1
+                        return self._frame_parts(display_list, transport)
+                    self._piece_ids += 1
+                    entry = (self._piece_ids, frag)
+                    memo[key] = entry
+                elif keyed:
+                    entry = (0, "")
+                    memo[key] = entry
+                elif frag:
+                    temp -= 1
+                    entry = (temp, frag)
+                    tdefs.append(f"[{temp},[{frag}]]")
+                else:
+                    continue
+            pid, frag = entry
+            if not frag:
+                continue
+            if pid > 0 and pid not in sent:
+                sent.add(pid)
+                defs.append(f"[{pid},[{frag}]]")
+            dy = self._px_h(y) if y else 0
+            order.append(f"[{pid},{json.dumps(dy)}]" if dy else str(pid))
+        defs_json = ""
+        if defs or reset:
+            defs_json = ('{"type":"defs","reset":' + ("true" if reset else "false")
+                         + ',"defs":[' + ",".join(defs) + "]}")
+        return defs_json, "[" + ",".join(order) + "]", "[" + ",".join(tdefs) + "]"
+
+    def _forget_pieces(self, transport: Any) -> None:
+        """The page behind ``transport`` holds no pieces (a reload, or it says
+        one is missing): the next frame sends every piece it draws."""
+        self.__dict__.get("_piece_known", {}).pop(id(transport), None)
+
+    @staticmethod
+    def _frame_json(msg: dict, ops_json: str) -> str:
+        """``msg`` as JSON with ``"ops"`` (already JSON text) last."""
+        head = json.dumps(msg, separators=(",", ":"))
+        return head[:-1] + ',"ops":' + ops_json + "}"
 
     def _serialize(self, display_list: list[tuple]) -> list:
         ops: list = []
@@ -749,9 +925,9 @@ class WebBackend(Backend):
         if style.attr & TextAttribute.REVERSE:
             fg, bg = (bg or _DEFAULT_BG), (style.fg or _DEFAULT_FG)
         alpha = 0.55 if style.attr & TextAttribute.DIM else 1.0
-        x_px = x * self._base_w
-        top_px = y * self._base_h
-        baseline = top_px + face.ascent_px
+        x_px = self._px_w(x)
+        top_px = self._px_h(y)
+        baseline = round(top_px + face.ascent_px, 2)
         fg_css = _css_color(fg, alpha)
         underline = bool(style.attr & TextAttribute.UNDERLINE)
         strike = bool(style.attr & TextAttribute.STRIKETHROUGH)
@@ -760,7 +936,7 @@ class WebBackend(Backend):
             self._ser_grid_text(ops, face, x, top_px, baseline, text, bg, fg_css, underline, strike)
             return
 
-        width_px = self._measure_units(text, face) * self._base_w
+        width_px = round(self._measure_units(text, face) * self._base_w, 2)
         # Background band behind the run (skip a transparent request, which asks
         # to paint glyphs only over whatever is beneath).
         if bg is not None and not is_transparent(bg):
@@ -818,15 +994,15 @@ class WebBackend(Backend):
                 seg.append(glyph)
             else:
                 if seg:
-                    cells.append(["".join(seg), (x + seg_col) * self._base_w])
+                    cells.append(["".join(seg), self._px_w(x + seg_col)])
                     seg = []
-                cells.append([glyph, (x + col) * self._base_w, width * self._base_w])
+                cells.append([glyph, self._px_w(x + col), self._px_w(width)])
             col += width
         if seg:
-            cells.append(["".join(seg), (x + seg_col) * self._base_w])
+            cells.append(["".join(seg), self._px_w(x + seg_col)])
 
-        x_px = x * self._base_w
-        total_px = col * self._base_w
+        x_px = self._px_w(x)
+        total_px = self._px_w(col)
         if bg is not None and not is_transparent(bg):
             ops.append(["fill", x_px, top_px, total_px, face.line_px, _css_color(bg)])
         ops.append(["gtext", face.css, fg_css, baseline, underline, strike, x_px, total_px, cells])
@@ -871,7 +1047,6 @@ class WebBackend(Backend):
         for cmd in frame:
             if cmd[0] == "image":
                 self._ensure_image(cmd[3])
-        ops = self._serialize(frame)
         # The CSS-pixel size this frame was laid out for. The client sizes its
         # canvas backing store to match *this*, not the live window — so mid-
         # resize it CSS-scales the last frame instead of clearing to black while
@@ -880,7 +1055,26 @@ class WebBackend(Backend):
             self._initial_size[0] * self._base_w,
             self._initial_size[1] * self._base_h,
         )
-        server.send(json.dumps({"type": "frame", "w": w, "h": h, "ops": ops}))
+        if self._frame_unchanged(frame, (w, h)):
+            return      # the page shows this frame already
+        defs, order, tdefs = self._frame_parts(frame, server)
+        if defs:
+            server.send(defs)       # in order, never replaced: ahead of the frame
+        # A frame replaces one not sent yet (WebServer.send_frame); a transport
+        # without that slot (Android's) sends every frame.
+        send = getattr(server, "send_frame", server.send)
+        send('{"type":"frame","w":%s,"h":%s,"list":%s,"tdefs":%s}' % (
+            json.dumps(w), json.dumps(h), order, tdefs))
+
+    def _frame_unchanged(self, frame: list, size: tuple) -> bool:
+        """Whether the page shows this frame already: the same display list
+        at the same size as the last frame sent to it. Not the first frame on a
+        connection (a reloaded page has nothing on its canvas)."""
+        # Per page: a secondary window (Android) is a View of its own.
+        key = id(self._server)
+        last = self._last_frames.get(key)
+        self._last_frames[key] = (frame, size)
+        return last is not None and last[1] == size and last[0] == frame
 
     def _ensure_image(self, source: Any) -> None:
         """Make sure the page holds the image this frame is about to reference,
@@ -1215,6 +1409,8 @@ class WebBackend(Backend):
         # A reconnected tab (a reload) starts with an empty image cache, a
         # default cursor, and no WebGL background, so forget what the previous
         # page was told and re-issue the background.
+        self._last_frames.clear()   # nothing on its canvas: the next frame is whole
+        self._forget_pieces(self._server)   # and no pieces kept
         self._sent_images.clear()
         self._pointer_shape = None
         self._send_background()
@@ -1226,6 +1422,10 @@ class WebBackend(Backend):
         except ValueError:
             return
         kind = msg.get("type")
+        if kind == "defs_missing":
+            # The page met a piece it does not hold: send them all again.
+            self.call_on_main_thread(lambda: self._forget_pieces(self._server))
+            return
         if kind == "resize":
             self._handle_resize(msg)
         elif kind == "key":
@@ -1332,15 +1532,69 @@ class WebBackend(Backend):
             except queue.Empty:
                 break
         tick = False
-        for item in items:
+        self._batch = items
+        for i, item in enumerate(items):
+            self._batch_at = i
             if item is _TICK:
                 tick = True
             elif item is _WAKE:
                 pass
+            elif isinstance(item, _MainThreadCall):
+                item.run(self)
             elif isinstance(item, Event):
                 handler(item)
+        self._batch = []
         if tick and not self._quit:
             self._run_ticks()
+
+    def call_later(self, delay_seconds: float, callback: Callable[[], None]) -> Callable[[], None]:
+        """A call queued with the events, as call_on_main_thread queues one:
+        ``0`` now, behind the input already queued (Panel's frame put off
+        behind input runs right after it), a delay from a timer thread at its
+        deadline - not at the next 30 Hz animation tick, as the base class's
+        fallback would. UI-thread-only."""
+        self._assert_ui_thread("call_later")
+        state = {"cancelled": False, "timer": None}
+
+        def run() -> None:
+            if not state["cancelled"]:
+                state["cancelled"] = True
+                callback()
+        item = _MainThreadCall(run)
+        if delay_seconds <= 0:
+            self._queue.put(item)
+        else:
+            timer = threading.Timer(delay_seconds, self._queue.put, (item,))
+            timer.daemon = True
+            state["timer"] = timer
+            timer.start()
+
+        def cancel() -> None:
+            self._assert_ui_thread("cancel (from call_later)")
+            state["cancelled"] = True
+            if state["timer"] is not None:
+                state["timer"].cancel()
+        return cancel
+
+    def call_on_main_thread(self, callback: Callable[[], None]) -> None:
+        """Run ``callback`` on the event-loop thread, in order with the events
+        queued before it; wakes a loop blocked on the queue. Thread-safe."""
+        self._queue.put(_MainThreadCall(callback))
+
+    def input_pending(self) -> bool:
+        """A key, mouse button, wheel or IME event is waiting: later in the
+        batch _drain is handling, or still in the queue. Panel.render skips a
+        frame the next event would replace. Pointer moves are left out, so a
+        moving pointer does not starve the frame."""
+        rest = self._batch[self._batch_at + 1:]
+        with self._queue.mutex:
+            rest = rest + list(self._queue.queue)
+        for item in rest:
+            if isinstance(item, tuple) and len(item) == 2:
+                item = item[1]      # (window, event) on Android
+            if isinstance(item, Event) and item.type in _INPUT_TYPES:
+                return True
+        return False
 
     def run_event_loop(self, handler: EventHandler) -> None:
         self._quit = False
@@ -1369,3 +1623,63 @@ class WebBackend(Backend):
 # Loop control sentinels (identity-compared in the loop).
 _TICK = object()
 _WAKE = object()
+
+
+class _MainThreadCall:
+    """A call_on_main_thread callback, queued with the events."""
+
+    __slots__ = ("callback",)
+
+    def __init__(self, callback: Callable[[], None]) -> None:
+        self.callback = callback
+
+    def run(self, backend: "WebBackend") -> None:
+        try:
+            backend._watch_callback(self.callback, "main-thread call")()
+        except Exception:   # noqa: BLE001 - one bad callback must not end the loop
+            logger.exception("call_on_main_thread callback failed")
+
+#: Where an op names its y: a page places a piece ``[id, dy]`` by moving it
+#: down ``dy`` px (client.js and PocketView translate the canvas instead).
+_OP_Y = {"fill": 2, "box": 2, "rrect": 2, "check": 2, "chevron": 2, "dim": 2, "shadow": 2,
+         "sbar": 2, "clip": 2, "text": 2, "gtext": 3, "img": 7}
+
+
+class FramePieces:
+    """What a page does with the pieces (_frame_parts), in Python: the
+    reference the page and PocketView follow, and what tests read frames
+    through. Feed it each message in order."""
+
+    def __init__(self) -> None:
+        self.pieces: dict = {}
+
+    def take(self, msg: dict) -> "dict | None":
+        """Keep a ``defs`` message's pieces; return a ``frame`` message with
+        its pieces put together as ``"ops"``; None for anything else."""
+        kind = msg.get("type")
+        if kind == "defs":
+            if msg.get("reset"):
+                self.pieces.clear()
+            for pid, ops in msg.get("defs", []):
+                self.pieces[pid] = ops
+            return None
+        if kind != "frame" or "list" not in msg:
+            return None
+        temp = {pid: ops for pid, ops in msg.get("tdefs", [])}
+        ops: list = []
+        for entry in msg["list"]:
+            pid, dy = (entry, 0) if isinstance(entry, int) else entry
+            for op in temp.get(pid) if pid < 0 else self.pieces[pid]:
+                if dy and op[0] in _OP_Y:
+                    op = list(op)
+                    i = _OP_Y[op[0]]
+                    op[i] = round(op[i] + dy, 2)
+                ops.append(op)
+        out = dict(msg)
+        out["ops"] = ops
+        return out
+
+
+#: What input_pending counts as waiting input.
+_INPUT_TYPES = frozenset({EventType.KEY, EventType.MOUSE_DOWN, EventType.MOUSE_UP,
+                          EventType.MOUSE_SCROLL, EventType.IME_COMPOSITION})

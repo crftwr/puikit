@@ -68,3 +68,59 @@ def test_a_new_hold_during_the_settle_starts_over():
     _feed(view, b"<h>a<l>")
     _feed(view, b"<h>b")
     assert view._held_since is not None and view._settle_until is None
+
+
+class _Panel:
+    """Records renders and keeps call_later callbacks to fire by hand."""
+
+    def __init__(self):
+        self.renders = 0
+        self.later = []
+
+    def render(self):
+        self.renders += 1
+
+    def call_later(self, delay, callback):
+        self.later.append(callback)
+
+    def call_on_main_thread(self, callback):
+        return True
+
+
+def _panel_view(settle=0.0):
+    view = _view(settle)
+    view._panel = _Panel()
+    view._last_frame = ("cursor", "colors")
+    return view
+
+
+def test_output_that_leaves_the_hold_open_draws_nothing():
+    # The frame would show the screen as it was; the one that ends the hold
+    # draws it.
+    view = _panel_view()
+    view._pending.append(b"<h>clear")
+    view._drain_and_render()
+    assert view._panel.renders == 0
+    view._pending.append(b"text<l>")
+    view._drain_and_render()
+    assert view._panel.renders == 1
+
+
+def test_the_hold_timer_draws_only_a_hold_that_never_ended():
+    view = _panel_view()
+    _feed(view, b"<h>a<l>")
+    _feed(view, b"<h>b")
+    first, second = view._panel.later
+    first()                          # that hold ended; a newer one is open
+    assert view._panel.renders == 0
+    second()                         # the open one: its frame is overdue
+    assert view._panel.renders == 1
+
+
+def test_the_settle_timer_draws_only_a_settle_still_waiting():
+    view = _panel_view(settle=0.5)
+    _feed(view, b"<h>a<l>")
+    _feed(view, b"redraw")           # the settle ended with this output
+    settled = view._panel.later[-1]
+    settled()
+    assert view._panel.renders == 0

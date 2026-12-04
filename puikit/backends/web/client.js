@@ -102,9 +102,18 @@
 
   function dispatch(msg) {
     switch (msg.type) {
+      case "defs":
+        // Pieces of frames to come, kept until the server starts them over
+        // (web_backend._frame_parts).
+        if (msg.reset) pieces.clear();
+        for (const [id, ops] of msg.defs) pieces.set(id, ops);
+        break;
       case "frame":
         lastFrame = msg;
         render(msg);
+        // The server sends the next frame once this one is drawn, the newest
+        // it has by then (_web_server.send_frame).
+        send({ type: "drawn" });
         break;
       case "asset": {
         // Only a URL comes down the socket; the image is fetched on its own
@@ -185,6 +194,38 @@
     }
   }
 
+  // A frame's pieces, by id (web_backend._frame_parts): a frame is a list of
+  // them, each placed moved down by its dy.
+  const pieces = new Map();
+
+  function paintPieces(msg) {
+    const temp = new Map(msg.tdefs || []);
+    let missing = false;
+    for (const entry of msg.list) {
+      const id = typeof entry === "number" ? entry : entry[0];
+      const dy = typeof entry === "number" ? 0 : entry[1];
+      const ops = id < 0 ? temp.get(id) : pieces.get(id);
+      if (!ops) { missing = true; continue; }
+      if (!dy) {
+        for (let i = 0; i < ops.length; i++) paint(ops[i]);
+        continue;
+      }
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        if (op[0] === "clip") {
+          // A clip saves the canvas state: moved by its rect, not the
+          // transform, or the move would come back with its unclip.
+          paint(["clip", op[1], op[2] + dy, op[3], op[4]]);
+        } else {
+          ctx.translate(0, dy);
+          paint(op);
+          ctx.translate(0, -dy);
+        }
+      }
+    }
+    if (missing) send({ type: "defs_missing" });
+  }
+
   function render(msg) {
     const ops = msg.ops || [];
     // The CSS size this frame was laid out for (from the server). Size the
@@ -204,9 +245,8 @@
     resetClips();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, fw, fh);
-    for (let i = 0; i < ops.length; i++) {
-      paint(ops[i]);
-    }
+    if (msg.list) paintPieces(msg);
+    else for (let i = 0; i < ops.length; i++) paint(ops[i]);
     resetClips();
     fxUiDirty = true; // the UI changed; the post-effect pass should re-sample it
   }
@@ -887,19 +927,24 @@
     }
 
     const inputSizes = new Float32Array(32);
+    // The part of a target a frame draws (draw's fraction): all of an absolute
+    // one, the fraction of a drawable-sized one.
+    let part = 1;
+    const used = (t) => (t.size ? 1 : part);
     function run(s, w, h, u, buf, slice) {
       const p = programs[s.program];
       const out = s.output >= 0 ? targets[s.output] : null;
-      const ow = out ? out.w : w, oh = out ? out.h : h, od = out ? out.d : 1;
+      const of = out ? used(out) : part;
+      const ow = (out ? out.w : w) * of, oh = (out ? out.h : h) * of, od = out ? out.d : 1;
       if (!out) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       else {
         gl.bindFramebuffer(gl.FRAMEBUFFER, out.fbo);
         if (out.is3d) gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, out.tex, 0, slice);
       }
-      gl.viewport(0, 0, ow, oh);
+      gl.viewport(0, 0, Math.ceil(ow), Math.ceil(oh));
       gl.useProgram(p.id);
       const l = p.loc;
-      if (l[0]) gl.uniform2f(l[0], w, h);
+      if (l[0]) gl.uniform2f(l[0], w * part, h * part);
       if (l[1]) gl.uniform1f(l[1], u.time);
       if (l[2]) gl.uniform1f(l[2], u.opacity);
       if (l[3]) gl.uniform4fv(l[3], u.ink);
@@ -918,10 +963,14 @@
           inputSizes[i * 4] = sizes[ref.index][0];
           inputSizes[i * 4 + 1] = sizes[ref.index][1];
           inputSizes[i * 4 + 2] = 1;
+          inputSizes[i * 4 + 3] = 1;
         } else {
           const t = targets[ref.index];
           gl.bindTexture(t.is3d ? gl.TEXTURE_3D : gl.TEXTURE_2D, t.tex);
-          inputSizes[i * 4] = t.w; inputSizes[i * 4 + 1] = t.h; inputSizes[i * 4 + 2] = t.d;
+          // PassUniforms.inputs[i]: the part in use, and its fraction in w.
+          const f = used(t);
+          inputSizes[i * 4] = t.w * f; inputSizes[i * 4 + 1] = t.h * f;
+          inputSizes[i * 4 + 2] = t.d; inputSizes[i * 4 + 3] = f;
         }
       });
       if (l[11]) gl.uniform4fv(l[11], inputSizes);
@@ -941,9 +990,13 @@
     return {
       // Called once every texture is on the GPU (the scene can then draw).
       set onReady(f) { onReady = f; },
+      // Built and its textures up: a frame now is a frame of the scene.
+      get ready() { return !failed && pending === 0; },
       // Draw one frame onto the canvas (w x h); a clear until the textures are
-      // up, and for good if the scene could not be built.
-      draw(w, h, u, buf) {
+      // up, and for good if the scene could not be built. ``fraction`` draws
+      // only that bottom-left part (GL's origin) of the canvas and of the
+      // drawable-sized targets, as a smaller canvas would be drawn.
+      draw(w, h, u, buf, fraction = 1) {
         if (failed || pending > 0) {
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
           gl.viewport(0, 0, w, h);
@@ -959,7 +1012,9 @@
           }
           baked = true;
         }
+        part = fraction;
         for (const s of frame) run(s, w, h, u, buf, 0);
+        part = 1;
       },
       release() {
         dead = true;
@@ -973,6 +1028,100 @@
     };
   }
 
+  // How finely to render the shader background here, measured and changed
+  // without steps: puikit/backends/_render_scale.py, ported (the same
+  // constants and rule). The canvas keeps the scene's own scale; a frame draws
+  // a fraction of it, shown stretched (bg.draw), so nothing is rebuilt.
+  const RS = { BUDGET: 0.25, MIN: 0.3, STEP: 0.05, WARM: 2, FIT: 4, NOISE: 1.15, RESIZE: 4,
+    OPACITY: 0.85, TAIL: 0.3, EASE: 0.5, GIVE_UP: 40 };
+  function rsFit(samples) {
+    const xs = samples.map(([f]) => f * f), ys = samples.map(([, ms]) => ms);
+    const mx = xs.reduce((a, b) => a + b, 0) / xs.length, my = ys.reduce((a, b) => a + b, 0) / ys.length;
+    const v = xs.reduce((a, x) => a + (x - mx) ** 2, 0);
+    if (samples.length < 3 || v < 1e-4) return [0, my / Math.max(mx, 1e-6)];
+    const b = xs.reduce((a, x, i) => a + (x - mx) * (ys[i] - my), 0) / v;
+    return b <= 0 ? [0, my / Math.max(mx, 1e-6)] : [my - b * mx, b];
+  }
+  function rsSolve(a, b, allowed) {
+    if (b <= 0 || allowed <= a) return RS.MIN;
+    return Math.max(RS.MIN, Math.min(1, Math.sqrt((allowed - a) / b)));
+  }
+  class ScaleCalibration {
+    constructor() { this.key = null; this.fadeIn = false; this.factor = 1; this.model = null;
+      this.allowed = 0; this.cur = 1; this.measuring = false; this.frames = 0; this.samples = [];
+      this.ease = null; this.doneAt = null; this.doneOpacity = 1; }
+    reset() { this.key = null; this.measuring = false; this.ease = null; this.doneAt = null; }
+    get pending() { return this.key === null; }
+    begin(key, fadeIn, now) {
+      if (key === this.key) return;
+      const start = this.fraction(now);
+      this.key = key; this.fadeIn = fadeIn;
+      this.measuring = true; this.frames = 0; this.samples = []; this.ease = null; this.doneAt = null;
+      this.cur = fadeIn ? RS.MIN : start;
+    }
+    fraction(now) {
+      if (this.measuring) return this.cur;
+      if (this.ease) {
+        const [f0, f1, t0] = this.ease;
+        let t = (now - t0) / RS.EASE;
+        if (t >= 1) { this.ease = null; return f1; }
+        t = t * t * (3 - 2 * t);
+        return f0 + (f1 - f0) * t;
+      }
+      return this.factor;
+    }
+    record(ms, rate, now, fraction) {
+      if (!this.measuring) return false;
+      this.frames += 1;
+      this.allowed = RS.BUDGET * 1000 / Math.max(1, rate);
+      if (ms === null || this.frames <= RS.WARM) {
+        if (!this.samples.length && this.frames >= RS.GIVE_UP) return this.decide(this.cur, now);
+        return false;
+      }
+      this.samples.push([fraction === undefined ? this.cur : fraction, ms]);
+      const [a, b] = this.model = rsFit(this.samples);
+      if (!this.fadeIn) {
+        return this.samples.length >= RS.RESIZE ? this.decide(rsSolve(a, b, this.allowed), now) : false;
+      }
+      const nxt = Math.min(1, this.cur + RS.STEP);
+      const spread = new Set(this.samples.map(([f]) => f.toFixed(3))).size;
+      if (this.samples.length < RS.FIT || spread < 3) {
+        const last = this.samples.slice(-2).map(([, m]) => m).sort((x, y) => x - y);
+        const recent = last.length === 2 ? (last[0] + last[1]) / 2 : last[0];
+        if (recent > this.allowed * RS.NOISE) {
+          const done = this.samples.filter(([, m]) => m <= this.allowed).map(([f]) => f);
+          return this.decide(done.length ? Math.max(...done) : RS.MIN, now);
+        }
+        if (this.cur >= 1) return this.decide(1, now);
+        this.cur = nxt;
+        return false;
+      }
+      if (a + b * nxt * nxt > this.allowed || this.cur >= 1)
+        return this.decide(Math.min(nxt, rsSolve(a, b, this.allowed)), now);
+      this.cur = nxt;
+      return false;
+    }
+    decide(factor, now) {
+      this.doneOpacity = this.opacity(now);
+      const start = this.cur;
+      this.measuring = false; this.factor = factor; this.doneAt = now;
+      if (Math.abs(start - factor) > 1e-3) this.ease = [start, factor, now];
+      return true;
+    }
+    opacity(now) {
+      if (this.pending) return 0;
+      if (!this.fadeIn) return 1;
+      if (this.measuring) {
+        if (this.frames <= RS.WARM) return 0;
+        const rise = (this.cur - RS.MIN) / (1 - RS.MIN);
+        return RS.OPACITY * Math.min(1, 0.15 + 0.85 * rise);
+      }
+      if (this.doneAt === null) return 1;
+      const t = Math.min(1, (now - this.doneAt) / RS.TAIL);
+      return this.doneOpacity + (1 - this.doneOpacity) * t;
+    }
+  }
+
   const bg = (function () {
     let gl = null, buf = null;
     let prog = null, loc = {}, graph = null;
@@ -984,6 +1133,12 @@
     let seed = 0, seedPrev = 0, seedMix = 1, reseedOwed = false;
     // Set when the canvas got a new frame, for the post effect to re-sample it.
     let drew = false;
+    // The fraction of its scale the scene renders at (ScaleCalibration), the
+    // part of the canvas the last frame drew (canvas pixels, from the bottom
+    // left), and how much of the scene to show.
+    const scaleCal = new ScaleCalibration();
+    let sizeSeen = "", sizeSince = 0, shownPart = [1, 1], shownOpacity = 1;
+    const syncPx = new Uint8Array(4);
 
     function ensureGl() {
       if (gl) return gl;
@@ -1043,6 +1198,9 @@
       };
       clock = 0; rate = 1; fade = 1; lastDrawn = 0;
       seed = Math.floor(Math.random() * 65536); seedPrev = seed; seedMix = 1; reseedOwed = false;
+      current.id = (current.id || 0) + Math.random();
+      scaleCal.reset();          // measured again, faded in
+      bgCanvas.style.opacity = "0";
       bgCanvas.style.display = "block";
       activity.note();
       wake();
@@ -1063,36 +1221,50 @@
     }
     activity.listeners.push(wake);
 
-    function draw() {
+    function canvasSize() {
       const scale = current.density > 0
         ? Math.max(0.1, Math.min(1, current.density / dpr)) : current.scale;
-      const w = Math.max(1, Math.round(window.innerWidth * dpr * scale));
-      const h = Math.max(1, Math.round(window.innerHeight * dpr * scale));
+      return [Math.max(1, Math.round(window.innerWidth * dpr * scale)),
+        Math.max(1, Math.round(window.innerHeight * dpr * scale)), scale];
+    }
+
+    // Draw a frame at ``f`` of the scene's scale into the canvas's bottom-left
+    // part, and show that part stretched over the window: the canvas's CSS box
+    // grown so the part covers it, half a pixel in from the far edges, past
+    // which the frame did not draw. Set with the frame, so the two land in the
+    // same composite.
+    function draw(f = 1) {
+      const [w, h, scale] = canvasSize();
       if (bgCanvas.width !== w || bgCanvas.height !== h) {
         bgCanvas.width = w;
         bgCanvas.height = h;
       }
-      bgCanvas.style.width = window.innerWidth + "px";
-      bgCanvas.style.height = window.innerHeight + "px";
+      const lw = w * f, lh = h * f;
+      const px = Math.max(0.5, lw - (f < 1 ? 0.5 : 0)), py = Math.max(0.5, lh - (f < 1 ? 0.5 : 0));
+      const cw = window.innerWidth * w / px, ch = window.innerHeight * h / py;
+      bgCanvas.style.width = cw + "px";
+      bgCanvas.style.height = ch + "px";
+      bgCanvas.style.top = (window.innerHeight - ch) + "px";
+      shownPart = [px / w, py / h];
       const opacity = current.opacity * smooth(fade);
       if (graph) {
         graph.draw(w, h, {
           time: clock, opacity, ink: current.ink, seed, seedPrev,
-          seedMix: smooth(seedMix), pixelScale: dpr * scale,
-        }, buf);
+          seedMix: smooth(seedMix), pixelScale: dpr * scale * f,
+        }, buf, f);
       } else {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.viewport(0, 0, w, h);
+        gl.viewport(0, 0, Math.ceil(lw), Math.ceil(lh));
         gl.useProgram(prog);
         gl.bindBuffer(gl.ARRAY_BUFFER, buf);
         gl.enableVertexAttribArray(0);
         gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-        if (loc.resolution) gl.uniform2f(loc.resolution, w, h);
+        if (loc.resolution) gl.uniform2f(loc.resolution, lw, lh);
         if (loc.time) gl.uniform1f(loc.time, clock);
         if (loc.opacity) gl.uniform1f(loc.opacity, opacity);
         if (loc.ink) gl.uniform4fv(loc.ink, current.ink);
         if (loc.backdrop) gl.uniform4fv(loc.backdrop, current.backdrop);
-        if (loc.pixel_scale) gl.uniform1f(loc.pixel_scale, dpr * scale);
+        if (loc.pixel_scale) gl.uniform1f(loc.pixel_scale, dpr * scale * f);
         if (loc.seed) gl.uniform1f(loc.seed, seed);
         if (loc.seed_prev) gl.uniform1f(loc.seed_prev, seedPrev);
         if (loc.seed_mix) gl.uniform1f(loc.seed_mix, smooth(seedMix));
@@ -1120,9 +1292,34 @@
       }
       if (seedMix < 1) seedMix = Math.min(1, seedMix + dt / SEED_BLEND_S);
       const parked = rate <= 0 && fade === fadeTarget;
-      if (parked || fade < 1 || lastDrawn === 0 || now - lastDrawn >= 1000 / current.frameRate) {
+      // The scale: measured when the scene or the settled size is new.
+      const [cw0, ch0] = canvasSize();
+      const sizeKey = cw0 + "x" + ch0;
+      if (sizeKey !== sizeSeen) { sizeSeen = sizeKey; sizeSince = now; }
+      const sec = now / 1000;
+      if (now - sizeSince >= 300 && (prog || (graph && graph.ready))) {
+        scaleCal.begin(current.id + ":" + sizeKey, scaleCal.pending || !scaleCal.key.startsWith(current.id + ":"), sec);
+      }
+      const op = scaleCal.opacity(sec);
+      if (op !== shownOpacity) { shownOpacity = op; bgCanvas.style.opacity = String(op); }
+      const f = scaleCal.fraction(sec);
+      const changing = scaleCal.measuring || Math.abs(f - scaleCal.factor) > 1e-4;
+      // Due once the interval less half a tick has passed: the tick nearest
+      // it draws, whichever side it falls (puikit/backends/_frame_gate.py).
+      const interval = 1000 / current.frameRate;
+      if (scaleCal.pending) {
+        // Not measurable yet: hidden (opacity 0).
+      } else if (scaleCal.measuring) {
+        // Timed from an idle GPU to its end: a one-pixel read waits for each.
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, syncPx);
+        const t0 = performance.now();
         lastDrawn = now;
-        draw();
+        draw(f);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, syncPx);
+        scaleCal.record(performance.now() - t0, current.frameRate, sec, f);
+      } else if (changing || parked || fade < 1 || lastDrawn === 0 || now - lastDrawn >= interval - 0.5 * Math.min(dt * 1000, interval)) {
+        lastDrawn = now;
+        draw(f);
       }
       if (parked) reseedOwed = true;
       else rafId = requestAnimationFrame(frame);
@@ -1135,6 +1332,10 @@
       setShader, clear,
       // Whether the canvas changed since the last call (the post effect asks).
       takeDrawn() { const d = drew; drew = false; return d; },
+      // The part of the canvas the scene is in (bottom left), and how much of
+      // it to show, for the post effect that samples the canvas.
+      get part() { return shownPart; },
+      get opacity() { return shownOpacity; },
     };
   })();
 
@@ -1164,13 +1365,15 @@ uniform vec2 uRes;
 uniform float uTime;
 uniform vec3 uTint;
 uniform float uHasTint, uHasBg;
+uniform vec2 uBgPart;      // the canvas's part the scene is in (bg.part)
+uniform float uBgOpacity;
 uniform float uBloom, uScanline, uVignette, uGlow, uFlicker, uRoll;
 in vec2 vUV;
 out vec4 outColor;
 const vec3 LUMA = vec3(0.299, 0.587, 0.114);
 vec3 frameAt(vec2 uv) {
   vec4 ui = texture(uUI, uv);
-  vec3 bg = uHasBg > 0.5 ? texture(uBg, uv).rgb : vec3(0.094);
+  vec3 bg = uHasBg > 0.5 ? texture(uBg, uv * uBgPart).rgb * uBgOpacity : vec3(0.094);
   return mix(bg, ui.rgb, ui.a);
 }
 void main() {
@@ -1243,7 +1446,7 @@ void main() {
         gl = null; return null;
       }
       prog = p;
-      for (const u of ["uUI", "uBg", "uRes", "uTime", "uTint", "uHasTint", "uHasBg",
+      for (const u of ["uUI", "uBg", "uBgPart", "uBgOpacity", "uRes", "uTime", "uTint", "uHasTint", "uHasBg",
         "uBloom", "uScanline", "uVignette", "uGlow", "uFlicker", "uRoll"]) {
         loc[u] = gl.getUniformLocation(prog, u);
       }
@@ -1331,6 +1534,8 @@ void main() {
       gl.uniform3fv(loc.uTint, t.tint || [0, 0, 0]);
       gl.uniform1f(loc.uHasTint, t.tint ? 1 : 0);
       gl.uniform1f(loc.uHasBg, hasBg ? 1 : 0);
+      gl.uniform2f(loc.uBgPart, bg.part[0], bg.part[1]);
+      gl.uniform1f(loc.uBgOpacity, bg.opacity);
       gl.uniform1f(loc.uBloom, t.bloom);
       gl.uniform1f(loc.uScanline, t.scanline);
       gl.uniform1f(loc.uVignette, t.vignette);

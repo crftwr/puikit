@@ -71,6 +71,7 @@ from ._textgrid import (
     to_gray,
     vbar_cells,
 )
+from ._loop_timers import LoopTimers
 from ._vt import VTGrid
 
 _IS_WINDOWS = sys.platform == "win32"
@@ -341,6 +342,9 @@ class VTBackend(Backend):
         self._console = console if console is not None else _console_adapter()
         self._quit_requested = False
         self._pending: list[Event] = []
+        # call_later and the ticks by the clock (_loop_timers): 50 ms, the
+        # tick cadence the curses backend has.
+        self._timers = LoopTimers(0.05)
         self._tick_callbacks: list[Callable[[], None]] = []
         self._clipboard = ""
         self._input_pos: tuple[int, int] | None = None
@@ -1292,13 +1296,24 @@ class VTBackend(Backend):
             return False
         handler = self._watch_handler(handler)
         self._service_images()
+        if not self._pending and self._timers.has_soon:
+            # call_later(0): after what the terminal has already sent.
+            self._take_input(0)
+            if not self._pending:
+                self._timers.run_soon()
+        if not self._pending:
+            ticking = bool(self._tick_callbacks)
+            self._take_input(self._timers.timeout_ms(timeout_ms, ticking))
         if self._pending:
             handler(self._pending.pop(0))
-            return not self._quit_requested
+        self._timers.run_due(self._run_ticks, bool(self._tick_callbacks))
+        return not self._quit_requested
+
+    def _take_input(self, timeout_ms: int) -> None:
+        """Read what the terminal sends within ``timeout_ms`` into _pending."""
         events = self._console.read_input(timeout_ms)
         if not events:
-            self._run_ticks()
-            return not self._quit_requested
+            return
         for record in events:
             if record.get("type") == "mouse":
                 self._pending.extend(self._mouse_events(record))
@@ -1307,9 +1322,27 @@ class VTBackend(Backend):
             if event is not None:
                 self._pending.append(event)
         self._pending = _coalesce(self._pending)
-        if self._pending:
-            handler(self._pending.pop(0))
-        return not self._quit_requested
+
+    def input_pending(self) -> bool:
+        """A key, mouse button or wheel event waits: read already, or sent by
+        the terminal and not read yet (read now, without waiting, and kept
+        in order). Panel.render puts off a frame the next event would replace;
+        pointer moves are left out, so a moving mouse does not starve it."""
+        if not any(e.type in _INPUT_TYPES for e in self._pending):
+            self._take_input(0)
+        return any(e.type in _INPUT_TYPES for e in self._pending)
+
+    def call_later(self, delay_seconds: float, callback: Callable[[], None]) -> Callable[[], None]:
+        """A timer of the event loop's own (_loop_timers): ``0`` runs once the
+        input waiting is handled, a delay at its deadline - not at the next
+        idle wake, as the base class's tick fallback would. UI-thread-only."""
+        self._assert_ui_thread("call_later")
+        cancel = self._timers.call_later(delay_seconds, self._watch_callback(callback))
+
+        def guarded() -> None:
+            self._assert_ui_thread("cancel (from call_later)")
+            cancel()
+        return guarded
 
     def _mouse_events(self, record: dict) -> list[Event]:
         """Turn one mouse GESTURE record into puikit events.
@@ -2195,3 +2228,10 @@ class _WindowsConsole:
                 self._u32.CloseClipboard()
         except OSError:
             return ""
+
+
+#: What input_pending counts as waiting input, as the web backend's: keys,
+#: buttons and the wheel. A click too: the consoles report it as a gesture of
+#: its own, where a GUI backend has the button's down and up.
+_INPUT_TYPES = frozenset({EventType.KEY, EventType.MOUSE_DOWN, EventType.MOUSE_UP,
+                          EventType.MOUSE_CLICK, EventType.MOUSE_SCROLL})

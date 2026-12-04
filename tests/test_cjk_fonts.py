@@ -116,7 +116,7 @@ def test_web_grid_text_serializes_column_aligned_cells():
     # "a" at col 0, "漢" at col 1 (its own cell), "b" at col 3 (after 2-wide 漢).
     # A solo cell carries a third field — the cell width the client seats its
     # ink in; a batched run carries none and is drawn untouched.
-    assert cells == [["a", 0.0], ["漢", 1 * bw, 2 * bw], ["b", 3 * bw]]
+    assert cells == [["a", 0.0], ["漢", round(1 * bw, 2), round(2 * bw, 2)], ["b", round(3 * bw, 2)]]
     assert total_px == pytest.approx(4 * bw)  # 1 + 2 + 1 columns
     assert x_px == 0.0
 

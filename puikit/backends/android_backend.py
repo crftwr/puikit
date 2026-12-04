@@ -33,6 +33,7 @@ from ..capability import CapabilityProfile
 from ..event import Event, EventType
 from ..gamepad import GamepadMap
 from .web_backend import (_BROWSER_IMAGE_FORMATS, _FONT_DIR, _TICK, _WAKE, PROFILE_WEB, WebBackend,
+                          _MainThreadCall,
                           _asset_id, _encode_raster, _modifier_names, translate_key)
 
 PROFILE_ANDROID = CapabilityProfile(
@@ -397,17 +398,22 @@ class AndroidBackend(WebBackend):
             except queue.Empty:
                 break
         tick = False
-        for item in items:
+        self._batch = items
+        for i, item in enumerate(items):
+            self._batch_at = i
             if item is _TICK:
                 tick = True
             elif item is _WAKE:
                 pass
+            elif isinstance(item, _MainThreadCall):
+                item.run(self)
             elif isinstance(item, Event):
                 handler(item)
             elif isinstance(item, tuple) and len(item) == 2:
                 window, event = item
                 if window.on_event is not None and not window.closed:
                     window.on_event(event)
+        self._batch = []
         if tick and not self._quit:
             self._run_ticks()
 
@@ -445,7 +451,9 @@ class AndroidBackend(WebBackend):
         if msg.get("type") == "notification_clicked":
             callback = getattr(self, "_notify_click", None)
             if callback is not None:
-                self.call_later(0, callback)  # on the UI thread
+                # This runs on the thread input arrives on; call_later is
+                # UI-thread-only.
+                self.call_on_main_thread(callback)
             return
         if msg.get("type") == "visibility":
             # The activity started or stopped (Back, Home, another app).
@@ -663,14 +671,23 @@ class AndroidBackend(WebBackend):
             if cmd[0] == "image":
                 self._ensure_image(cmd[3])
         t0 = time.perf_counter()
-        ops = self._serialize(frame)
         w, h = self._canvas_px or (
             self._initial_size[0] * self._base_w,
             self._initial_size[1] * self._base_h,
         )
-        msg: dict[str, Any] = {"type": "frame", "w": w, "h": h, "ops": ops,
+        unchanged = self._frame_unchanged(frame, (w, h))
+        if unchanged and self._pending_key_t is None:
+            return      # the View shows this frame already (a key's still goes,
+                        # marked unchanged, so the View can time the key)
+        defs, order, tdefs = self._frame_parts(frame, server)
+        if defs:
+            server.send(defs)       # the pieces the View lacks, ahead of the frame
+        msg: dict[str, Any] = {"type": "frame", "w": w, "h": h,
                                "ser_ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+        if unchanged:
+            msg["dirty"] = []   # the View keeps what it shows (PocketView)
         if self._pending_key_t is not None:
             msg["key_t"] = self._pending_key_t
             self._pending_key_t = None
-        server.send(json.dumps(msg))
+        head = json.dumps(msg, separators=(",", ":"))
+        server.send(head[:-1] + ',"list":' + order + ',"tdefs":' + tdefs + "}")
