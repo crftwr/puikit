@@ -465,7 +465,35 @@ See git history if you ever need the old implementation.
 
 ---
 
-## 7. Relationship to other systems
+## 7. The foreground (`set_foreground`)
+
+Back to front the window is **background, UI, post effect, foreground**. The
+foreground pairs with the background: a scene drawn over everything else,
+post effect included - not limited to effects (something crossing in front
+of the UI). It is provisional in this release.
+
+- The scene is a `Shader` like a background's - the same sources, `speed`,
+  `ink`, `resolution_scale`, `frame_rate`, `idle`, `adaptive_scale` - but it
+  is cleared to **transparent**, not to a `backdrop`, and its output is
+  **premultiplied** colour whose alpha is how much it covers.
+- It takes no input: every click and scroll reaches the UI.
+- `opacity` is advisory, as a background's, and keeping the UI legible is
+  the scene's own responsibility; PuiKit enforces no cap.
+- It runs and parks as a background does (idle, reduced motion, frame rate),
+  with its own `SceneMotion` (`_scene_motion`, shared with the background's
+  state machine) and its own share of the GPU.
+- **Budgets.** `set_scene_budget(background=0.25, foreground=0.25)` sets each
+  scene's share of the GPU's time; a change measures them again. The scene
+  says whether it may be softened (`adaptive_scale`), the app how much GPU it
+  may use. A post effect is never counted.
+- Capability `foreground_shader`; a backend without it no-ops.
+
+| Backend | Realization |
+|---|---|
+| macOS | A second `CAMetalLayer` at the top of the container (over the UI view and the post effect's layer), not opaque; its renderer clears to transparent (`MetalBackground.transparent`). Drawn with each UI frame and by its tick between them, as the background's. |
+| Windows, web, Android | Not yet (the capability is off). |
+
+## 8. Relationship to other systems
 
 - [`post_effects.md`](post_effects.md) — the over-the-UI twin
 - [`rendering_system.md`](rendering_system.md) — the display list a background
