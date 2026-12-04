@@ -344,6 +344,9 @@ class MetalBackground:
         self.drawn: "tuple[float, float]" = (0.0, 0.0)
         #: Tag every frame's GPU time with its fraction, not only partial ones.
         self.timed = False
+        #: Clear to transparent, not to the scene's backdrop: a foreground,
+        #: drawn over the UI, where alpha 0 shows what is under it.
+        self.transparent = False
 
     @property
     def available(self) -> bool:
@@ -644,7 +647,8 @@ class MetalBackground:
         pass in order, the last into ``texture``. Until the scene's textures are
         on the GPU and its once passes have run — or for good if a texture
         failed — the frame is the bare backdrop."""
-        clear = _rgba(getattr(self._shader, "backdrop", None), 0.08)
+        clear = ((0.0, 0.0, 0.0, 0.0) if self.transparent
+                 else _rgba(getattr(self._shader, "backdrop", None), 0.08))
         fraction = min(1.0, max(0.05, float(fraction)))
         self._fraction = fraction
         context = dict(time=float(elapsed), size=f"{int(width)}x{int(height)}",

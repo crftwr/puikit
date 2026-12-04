@@ -1963,6 +1963,8 @@ class MacOSBackend(Backend):
                                      # the UI in the render pass (see set_background).
             "background_shader": True,  # GPU fragment-shader background; gated on
                                         # _HAS_METAL in `capabilities` below.
+            "foreground_shader": True,  # a scene over everything (set_foreground);
+                                        # gated with the background's.
         }
     )
 
@@ -1979,6 +1981,7 @@ class MacOSBackend(Backend):
             # No Metal bindings (or no CAMetalLayer): a shader background cannot be
             # composited, so declare it unsupported and let the app fall back.
             overrides["background_shader"] = False
+            overrides["foreground_shader"] = False
         if overrides:
             return CapabilityProfile({**self.PROFILE, **overrides})
         return self.PROFILE
@@ -2111,6 +2114,20 @@ class MacOSBackend(Backend):
         self._bg_size_seen: tuple = ()
         self._bg_size_since = 0.0
         self._bg_contents_rect: Any = None
+        # The foreground (set_foreground): a scene over the UI and the post
+        # effect, in a layer of its own at the top of the container, cleared to
+        # transparent. Its own renderer, motion and share of the GPU.
+        self._foreground: Any = None
+        self._fg_metal: Any = None
+        self._fg_layer: Any = None
+        self._fg_motion = SceneMotion()
+        self._fg_scale = ScaleCalibration()
+        self._fg_size_seen: tuple = ()
+        self._fg_size_since = 0.0
+        self._fg_contents_rect: Any = None
+        self._fg_pixel_scale = 1.0
+        self._fg_ui_drawn_at = 0.0
+        self._fg_from_ui = False
         # True for the span of a live window resize (delegate bracket). While set,
         # the GPU layer presents inside the resize's CA transaction — see
         # _on_live_resize — so the shader tracks the dragged edge instead of
@@ -2263,6 +2280,9 @@ class MacOSBackend(Backend):
         # A post effect set before open() (e.g. from the launch theme) now has a
         # view to attach to; re-assert it (no-op when none / unsupported).
         self._apply_post_effect()
+        # Likewise a foreground set before there was a container to hold it.
+        self._sync_foreground_layer()
+        self._ensure_foreground_ticker()
         # Accept files dropped onto the window from other apps (drop-IN): the view
         # becomes an NSDraggingDestination for file URLs and turns a drop into a
         # FILE_DROP event (see the NSDraggingDestination methods on _PuiKitView).
@@ -2763,6 +2783,8 @@ class MacOSBackend(Backend):
         self._tick_callbacks.clear()
         self._crt_roll = None
         self._background = None
+        self._foreground = None
+        self._fg_motion.running = False
         if self._window is not None:
             self._window.setDelegate_(None)
             self._window.orderOut_(None)
@@ -3416,7 +3438,7 @@ class MacOSBackend(Backend):
         # because it does not repaint the UI — but the tick is now the *only* thing
         # advancing it, so leaving it out drops it to the idle rate and it animates
         # at 10fps.
-        fast = bool(self._animations) or self._bg_running
+        fast = bool(self._animations) or self._bg_running or self._fg_motion.running
         interval = self._ANIM_INTERVAL if fast else self._IDLE_TICK_INTERVAL
         if self._anim_timer is not None and self._anim_timer_interval == interval:
             return
@@ -3520,8 +3542,9 @@ class MacOSBackend(Backend):
         view = self._target_view()
         if view is not None and self._active_win is None:
             # The background's frame goes to the GPU before the UI is rasterized,
-            # so the two overlap (_background_with_ui).
+            # so the two overlap (_background_with_ui); the foreground's likewise.
             self._background_with_ui()
+            self._foreground_with_ui()
         if view is not None:
             # A list the view shows already is not drawn again.
             if not self._frame_unchanged(old, self._front):
@@ -4880,7 +4903,7 @@ class MacOSBackend(Backend):
         # whatever it costs for the rest of the session — and quietly
         # skews any before/after comparison between kinds. Kept while the
         # effect's layer lives in it (_sync_effect_layer).
-        if self._container is not None and self._fx_layer is None:
+        if self._container is not None and self._fx_layer is None and self._fg_layer is None:
             self._container.setWantsLayer_(False)
         self._sync_effect_layer()
 
@@ -5061,6 +5084,7 @@ class MacOSBackend(Backend):
         turning it *off* needs one to ramp back up. Re-applying the post effect
         starts or stops its rolling band to match."""
         self._ensure_background_ticker()
+        self._ensure_foreground_ticker()
         self._apply_post_effect()
 
     @property
@@ -5122,6 +5146,205 @@ class MacOSBackend(Backend):
         # The first dt is from now, not the whole idle stretch.
         self._bg_motion.arm(time.monotonic())
         self.request_animation_ticks(self._background_tick)
+
+    # --- the foreground: a scene over everything --------------------------------
+    #
+    # Back to front the window is background (the shader's layer), UI (the
+    # view), post effect (_fx_layer) and foreground: a CAMetalLayer at the top
+    # of the container, not opaque, its frames cleared to transparent and the
+    # scene's premultiplied colour composited over all of it. It runs as the
+    # background does - its own SceneMotion and ScaleCalibration, drawn with
+    # each UI frame and by its tick between them, parked when idle - and takes
+    # no input (a layer is not in the view hierarchy's hit testing).
+
+    def set_foreground(self, scene: Any | None) -> None:
+        """See ``Backend.set_foreground``."""
+        scene = scene if isinstance(scene, Shader) and not scene.is_noop else None
+        self._foreground = scene
+        if scene is not None:
+            self._fg_motion.scene_set()
+            self._fg_scale.reset()
+        self._sync_foreground_layer()
+        self._ensure_foreground_ticker()
+
+    def set_scene_budget(self, background: float = 0.25, foreground: float = 0.25) -> None:
+        """See ``Backend.set_scene_budget``."""
+        self._bg_scale.set_budget(background)
+        self._fg_scale.set_budget(foreground)
+
+    def _sync_foreground_layer(self) -> None:
+        scene = self._foreground
+        if scene is None or not _HAS_METAL or CAMetalLayer is None:
+            self._drop_foreground_layer()
+            return
+        if self._fg_metal is None:
+            self._fg_metal = MetalBackground()
+            self._fg_metal.transparent = True
+            if not self._fg_metal.available:
+                self._fg_metal = None
+                return
+        if not self._fg_metal.set_shader(scene):
+            sys.stderr.write(f"[puikit] foreground shader failed to compile: "
+                             f"{self._fg_metal.error}\n")
+            self._drop_foreground_layer()
+            return
+        if self._fg_layer is None and self._container is not None:
+            layer = CAMetalLayer.layer()
+            layer.setDevice_(self._fg_metal.device)
+            layer.setPixelFormat_(_METAL_PIXEL_FORMAT)
+            layer.setFramebufferOnly_(True)
+            layer.setOpaque_(False)
+            layer.setPresentsWithTransaction_(self._in_live_resize)
+            layer.setZPosition_(20.0)          # over the UI and the effect's layer
+            self._container.setWantsLayer_(True)
+            self._container.layer().addSublayer_(layer)
+            self._fg_layer = layer
+        self._fit_foreground_layer()
+
+    def _drop_foreground_layer(self) -> None:
+        if self._fg_layer is None:
+            return
+        self._fg_layer.removeFromSuperlayer()
+        self._fg_layer = None
+
+    def _fit_foreground_layer(self) -> None:
+        """Size the layer's drawable to the container in pixels at the scene's
+        scale (as _fit_shader_layer does for the background)."""
+        if self._fg_layer is None or self._container is None:
+            return
+        if self._fg_layer.superlayer() is not self._container.layer():
+            # The container's layer was replaced: the layer goes into the new one.
+            self._fg_layer.removeFromSuperlayer()
+            self._container.setWantsLayer_(True)
+            self._container.layer().addSublayer_(self._fg_layer)
+        bounds = self._container.bounds()
+        scale = self._window.backingScaleFactor() if self._window is not None else 1.0
+        scene = self._foreground
+        shader_scale = scene.render_scale(scale) if scene is not None else 1.0
+        self._fg_pixel_scale = scale * shader_scale
+        if CATransaction is not None:
+            CATransaction.begin()
+            CATransaction.setDisableActions_(True)
+        try:
+            self._fg_layer.setFrame_(bounds)
+            self._fg_layer.setContentsScale_(scale)
+            self._fg_layer.setDrawableSize_(
+                NSMakeSize(max(1.0, bounds.size.width * scale * shader_scale),
+                           max(1.0, bounds.size.height * scale * shader_scale)))
+        finally:
+            if CATransaction is not None:
+                CATransaction.commit()
+
+    def _foreground_fraction(self, now: float) -> "tuple[float | None, bool]":
+        """The foreground's measured fraction this frame, and whether it is
+        changing (as _shader_fraction, for the foreground's own calibration)."""
+        scene, cal, metal, layer = self._foreground, self._fg_scale, self._fg_metal, self._fg_layer
+        size = layer.drawableSize()
+        key = (round(size.width), round(size.height))
+        if key != self._fg_size_seen:
+            self._fg_size_seen, self._fg_size_since = key, now
+        if now - self._fg_size_since >= _BG_SCALE_SETTLE and metal.settled:
+            cal.begin((id(scene), key), fade_in=cal.pending or cal.key[0] != id(scene), now=now,
+                      adaptive=getattr(scene, "adaptive_scale", True))
+        rate = float(getattr(scene, "frame_rate", 0.0) or 0.0) or 60.0
+        timings = metal.gpu_watch.take_timings()
+        metal.timed = cal.measuring
+        if cal.measuring:
+            decided = False
+            for f, ms in timings:
+                decided = cal.record(ms, rate, now, fraction=f) or decided
+            if not timings:
+                decided = cal.record(None, rate, now)
+            if decided:
+                logging.getLogger(__name__).info("foreground scale %.2f", cal.factor)
+        opacity = cal.opacity(now)
+        if abs(float(layer.opacity()) - opacity) > 1e-3:
+            if CATransaction is not None:
+                CATransaction.begin()
+                CATransaction.setDisableActions_(True)
+            layer.setOpacity_(opacity)
+            if CATransaction is not None:
+                CATransaction.commit()
+        if cal.pending:
+            return None, False
+        fraction = cal.fraction(now)
+        return fraction, cal.measuring or abs(fraction - cal.factor) > 1e-4
+
+    def _render_foreground(self, now: float) -> bool:
+        """Draw one frame of the foreground onto its layer (as _render_shader
+        does the background's). Returns whether it reached the layer."""
+        if self._fg_metal is None or self._fg_layer is None or self._foreground is None:
+            return True
+        fraction, changing = self._foreground_fraction(now)
+        if fraction is None:
+            return True
+        layer = self._fg_layer
+        sync = changing or self._in_live_resize
+        if sync != bool(layer.presentsWithTransaction()):
+            layer.setPresentsWithTransaction_(sync)
+        if CATransaction is not None:
+            CATransaction.begin()
+            CATransaction.setDisableActions_(True)
+        try:
+            size = layer.drawableSize()
+            w, h = max(1.0, size.width), max(1.0, size.height)
+            fx = max(0.5, w * fraction - 0.5) / w
+            fy = max(0.5, h * fraction - 0.5) / h
+            rect = ((0.0, 1.0 - fy), (fx, fy))
+            if rect != self._fg_contents_rect:
+                self._fg_contents_rect = rect
+                layer.setContentsRect_(rect)
+            motion = self._fg_motion
+            return self._fg_metal.render_to_layer(
+                layer, motion.clock, _smoothstep(motion.fade), wait=sync,
+                seed=motion.seeds.seed, seed_prev=motion.seeds.prev, seed_mix=motion.seeds.mix,
+                pixel_scale=self._fg_pixel_scale * fraction, fraction=fraction, force=changing)
+        finally:
+            if CATransaction is not None:
+                CATransaction.commit()
+
+    def _foreground_tick(self) -> bool:
+        """The foreground's frame callback (as _background_tick): ease, advance,
+        draw, and park once settled."""
+        scene = self._foreground
+        if scene is None or (self._fg_metal is not None and self._fg_metal.gpu_watch.stopped is not None):
+            self._fg_motion.running = False
+            return False
+        now = time.monotonic()
+        if not self._fg_from_ui and now - self._fg_ui_drawn_at < _BG_WITH_UI_GAP_S:
+            return True     # a UI frame drew it just now (_foreground_with_ui)
+        motion = self._fg_motion
+        fade_target = motion.step(now, scene, self._bg_user_active(now), self.reduced_motion,
+                                  _BG_RAMP_UP, _BG_RAMP_DOWN)
+        drawn = self._render_foreground(now)
+        if motion.settled(fade_target):
+            if drawn or motion.park_retries >= _BG_PARK_RETRIES:
+                motion.park()
+                return False
+            motion.park_retries += 1
+            return True
+        motion.park_retries = 0
+        return True
+
+    def _foreground_with_ui(self) -> None:
+        """Draw the foreground's frame first thing in a UI frame, as the
+        background's (_background_with_ui)."""
+        if not self._fg_motion.running:
+            return
+        self._fg_from_ui = True
+        try:
+            if self._foreground_tick():
+                self._fg_ui_drawn_at = time.monotonic()
+        except Exception as e:   # noqa: BLE001 - a foreground must not break a frame
+            logging.getLogger(__name__).error(f"foreground frame failed: {e}")
+        finally:
+            self._fg_from_ui = False
+
+    def _ensure_foreground_ticker(self) -> None:
+        if self._fg_motion.running or self._foreground is None or self._fg_layer is None:
+            return
+        self._fg_motion.arm(time.monotonic())
+        self.request_animation_ticks(self._foreground_tick)
 
     def _apply_post_effect(self) -> None:
         """(Re)attach the stored effect's filter chain to the view. Safe to call
@@ -5464,6 +5687,7 @@ class MacOSBackend(Backend):
         self._last_input_time = time.monotonic()
         self._ensure_roll_ticker()
         self._ensure_background_ticker()
+        self._ensure_foreground_ticker()
         if self._handler is not None:
             self._handler(event)
 
@@ -5481,6 +5705,9 @@ class MacOSBackend(Backend):
         # advanced (the tick owns that), this is the same frame at the new size.
         if isinstance(self._background, Shader) and self._metal_layer is not None:
             self._render_shader(self._background, time.monotonic())
+        self._fit_foreground_layer()
+        if self._fg_layer is not None:
+            self._render_foreground(time.monotonic())
         w, h = self.size
         self._dispatch(Event(type=EventType.RESIZE, hints={"w": w, "h": h}))
 
@@ -5496,6 +5723,8 @@ class MacOSBackend(Backend):
         self._in_live_resize = active
         if self._metal_layer is not None:
             self._metal_layer.setPresentsWithTransaction_(active)
+        if self._fg_layer is not None:
+            self._fg_layer.setPresentsWithTransaction_(active)
 
     def run_event_loop(self, handler: EventHandler) -> None:
         self._handler = self._watch_handler(handler)

@@ -70,7 +70,10 @@ def solve(a: float, b: float, allowed: float) -> float:
 
 
 class ScaleCalibration:
-    def __init__(self) -> None:
+    def __init__(self, budget: float = BUDGET) -> None:
+        #: The share of each second this scene may take of the GPU
+        #: (``Backend.set_scene_budget``).
+        self.budget = float(budget)
         self.key: object = None
         self.fade_in = False
         #: The fraction chosen (what is rendered once measuring is over).
@@ -119,6 +122,16 @@ class ScaleCalibration:
         self._ease, self._done_at = None, None
         self._current = MIN_FRACTION if fade_in else start
 
+    def set_budget(self, budget: float) -> None:
+        """A new share of the GPU: the scene is measured again (as a new one is,
+        fading in) unless it has not been yet."""
+        budget = min(1.0, max(0.01, float(budget)))
+        if budget == self.budget:
+            return
+        self.budget = budget
+        if self.key is not None:
+            self.key = (None, None)          # no scene's key: the next begin measures
+
     def restart(self) -> None:
         """Measure the current key over again (the times so far could not be
         trusted - a backend changing how it times frames)."""
@@ -150,7 +163,7 @@ class ScaleCalibration:
         if not self._measuring:
             return False
         self._frames += 1
-        self.allowed = BUDGET * 1000.0 / max(1.0, rate)
+        self.allowed = self.budget * 1000.0 / max(1.0, rate)
         if ms is None or self._frames <= WARM_FRAMES:
             if not self._samples and self._frames >= GIVE_UP_FRAMES:
                 return self._decide(self._current, now)

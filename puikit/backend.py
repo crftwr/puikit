@@ -1116,6 +1116,34 @@ class Backend(ABC):
         call is always safe. A backend that implements it keeps a shader running
         and re-fits the background across window resizes on its own."""
 
+    def set_foreground(self, scene: "Shader | None") -> None:
+        """Set a scene drawn *over* everything else - the UI and its post effect
+        included - as ``set_background`` sets one behind it.
+
+        Provisional: new in this release, its details may still change before a
+        later release states it settled (xefm#1034).
+
+        Back to front the window is background, UI, post effect, foreground.
+        The scene is a ``Shader`` like a background's (the same sources,
+        ``speed``, ``ink``, ``resolution_scale``, ``frame_rate``, ``idle``,
+        ``adaptive_scale``), with two differences: it is cleared to transparent,
+        not to a ``backdrop``, and its output is premultiplied colour whose
+        alpha is how much it covers (0 shows what is under it). It never takes
+        input: every click and scroll reaches the UI. ``opacity`` is advisory,
+        as a background's; keeping the UI legible is the scene's own
+        responsibility. It runs and parks as a background does (idle, reduced
+        motion, frame rate) and has its own share of the GPU
+        (``set_scene_budget``). Gated on the ``foreground_shader`` capability;
+        a backend without it no-ops, so the call is always safe."""
+
+    def set_scene_budget(self, background: float = 0.25, foreground: float = 0.25) -> None:
+        """The share of the GPU's time each scene may take, ``0.01``..``1``: a
+        backend renders an ``adaptive_scale`` scene at the largest fraction of
+        its scale whose frames fit (measured on the machine, again when this
+        changes). A quarter each by default; lower on battery, higher where the
+        GPU is idle and the look matters. A post effect is never counted.
+        Provisional, as ``set_foreground``."""
+
     def set_clear_color(self, color: "Color | None") -> None:
         """The color the window is cleared to before anything is drawn, for the
         window being drawn (the main one, or the one a Panel bound to another

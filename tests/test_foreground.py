@@ -1,0 +1,145 @@
+"""The foreground: a scene over the UI and its post effect (set_foreground),
+and each scene's share of the GPU (set_scene_budget)."""
+import pytest
+
+from puikit import Shader
+from puikit.backends import _render_scale as rs
+from puikit.backends._render_scale import ScaleCalibration
+from puikit.backends.memory_backend import MemoryBackend
+
+# Discards the left half, draws the right half opaque: what the left half is
+# cleared to shows through.
+HALF = """
+fragment float4 puikit_bg_fragment(float4 pos [[position]],
+                                   constant BackgroundUniforms &u [[buffer(0)]]) {
+    if (pos.x < u.resolution.x * 0.5) discard_fragment();
+    return float4(0.2, 0.4, 0.6, 1.0);
+}
+"""
+
+
+def test_the_base_backend_takes_both_calls_and_does_nothing():
+    b = MemoryBackend()
+    b.set_foreground(Shader(source=HALF))
+    b.set_scene_budget(background=0.1, foreground=0.5)
+    assert not b.capabilities.supports("foreground_shader")
+
+
+# --- the budget -------------------------------------------------------------
+
+def test_a_calibration_measures_against_its_own_budget():
+    cal = ScaleCalibration(budget=0.5)
+    cal.begin(("s", 1, 1), fade_in=True, now=0.0)
+    cal.record(1.0, 30, 0.1)
+    assert cal.allowed == pytest.approx(0.5 * 1000 / 30)
+    assert ScaleCalibration().budget == rs.BUDGET == 0.25
+
+
+def test_a_new_budget_measures_the_scene_again():
+    cal = ScaleCalibration()
+    cal.begin(("s", 1, 1), fade_in=True, now=0.0, adaptive=False)   # decided at once
+    assert not cal.measuring
+    cal.set_budget(0.1)
+    assert cal.budget == 0.1 and cal.key != ("s", 1, 1)
+    cal.begin(("s", 1, 1), fade_in=True, now=1.0)
+    assert cal.measuring                     # measured again, against 10 %
+    cal.set_budget(5.0)
+    assert cal.budget == 1.0                 # clamped
+
+
+def test_a_budget_before_any_scene_does_not_invent_one():
+    cal = ScaleCalibration()
+    cal.reset()
+    cal.set_budget(0.5)
+    assert cal.pending
+
+
+# --- macOS ------------------------------------------------------------------
+
+def _macos():
+    mb = pytest.importorskip("puikit.backends.macos_backend")
+    if not mb._HAS_METAL or mb.CAMetalLayer is None:
+        pytest.skip("Metal unavailable")
+    return mb
+
+
+def _pixel(texture, x, y):
+    from puikit.backends._metal import MetalBackground
+    px = MetalBackground.texture_pixels(texture)
+    i = (y * int(texture.width()) + x) * 4
+    b, g, r, a = px[i], px[i + 1], px[i + 2], px[i + 3]
+    return (r, g, b, a)
+
+
+def test_a_transparent_renderer_clears_to_nothing_not_to_the_backdrop():
+    mb = _macos()
+    from puikit.backends._metal import MetalBackground
+    scene = Shader(source=HALF, backdrop=(200, 0, 0))
+    opaque, clear = MetalBackground(), MetalBackground()
+    clear.transparent = True
+    for r in (opaque, clear):
+        assert r.set_shader(scene)
+    assert _pixel(opaque.render_to_texture(16, 8, 0.0), 2, 4) == (200, 0, 0, 255)
+    assert _pixel(clear.render_to_texture(16, 8, 0.0), 2, 4) == (0, 0, 0, 0)
+    assert _pixel(clear.render_to_texture(16, 8, 0.0), 12, 4)[3] == 255   # the scene
+
+
+def _with_container(mb):
+    from AppKit import NSView
+    from Foundation import NSMakeRect
+    be = mb.MacOSBackend()
+    be._container = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 200, 100))
+    be._view = mb._PuiKitView.alloc().initWithFrame_(NSMakeRect(0, 0, 200, 100))
+    be._container.addSubview_(be._view)
+    return be
+
+
+def test_macos_declares_the_foreground_with_the_background():
+    mb = _macos()
+    caps = mb.MacOSBackend().capabilities
+    assert caps.supports("foreground_shader") == caps.supports("background_shader")
+
+
+def test_macos_puts_the_foreground_over_the_ui_and_the_post_effect():
+    mb = _macos()
+    from puikit import PostEffect
+    be = _with_container(mb)
+    be.set_post_effect(PostEffect(scanline=0.3))
+    be.set_foreground(Shader(source=HALF))
+    layer = be._fg_layer
+    assert layer is not None and layer.superlayer() is be._container.layer()
+    assert not layer.isOpaque()
+    assert layer.zPosition() > be._fx_layer.zPosition() > be._view.layer().zPosition()
+    assert be._fg_metal.transparent
+    assert be._fg_motion.running                       # its tick is armed
+    be.set_foreground(None)
+    assert be._fg_layer is None and layer.superlayer() is None
+    assert be._foreground_tick() is False              # and retires
+
+
+def test_macos_a_foreground_set_before_the_window_waits_for_it():
+    mb = _macos()
+    be = mb.MacOSBackend()
+    be.set_foreground(Shader(source=HALF))
+    assert be._foreground is not None and be._fg_layer is None
+    assert not be._fg_motion.running
+
+
+def test_macos_the_foreground_keeps_the_container_layered():
+    """Dropping a background's layer gives up the container's layer backing -
+    not while the foreground lives in it."""
+    mb = _macos()
+    from Quartz import CALayer
+    be = _with_container(mb)
+    be.set_foreground(Shader(source=HALF))
+    be._metal_layer = CALayer.layer()
+    be._container.layer().insertSublayer_atIndex_(be._metal_layer, 0)
+    be._drop_shader_layer()
+    assert be._fg_layer.superlayer() is be._container.layer()
+
+
+def test_macos_each_scene_has_its_own_budget():
+    mb = _macos()
+    be = mb.MacOSBackend()
+    be.set_scene_budget(background=0.1, foreground=0.4)
+    assert be._bg_scale.budget == 0.1 and be._fg_scale.budget == 0.4
