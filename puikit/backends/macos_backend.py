@@ -144,11 +144,12 @@ import objc
 from PyObjCTools import AppHelper
 
 from ..background import Shader, Wallpaper
-from ._bg_seed import SceneSeed
 from . import _screen_mark
 from ._drop_policy import drop_operation_macos
 from ._metal import HAVE_METAL as _HAS_METAL, MetalBackground, PIXEL_FORMAT as _METAL_PIXEL_FORMAT
 from ._render_scale import ScaleCalibration
+from ._scene_motion import SceneMotion, approach as _scene_approach, motion_alias as _motion_alias
+from ._scene_motion import smoothstep as _scene_smoothstep
 
 try:
     from Quartz import CAMetalLayer, CATransaction
@@ -315,32 +316,12 @@ _BG_PARK_RETRIES = 30
 _NS_VIEW_WIDTH_SIZABLE = 2
 _NS_VIEW_HEIGHT_SIZABLE = 16
 
-def _smoothstep(t: float) -> float:
-    """Ease ``t`` (0..1) so it leaves 0 and arrives at 1 with zero slope.
-
-    Applied to the background's rate: a linear ramp would start and stop the
-    motion with a visible kick at each end, which defeats the point of ramping at
-    all. This makes the change in speed itself gradual.
-    """
-    t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
-    return t * t * (3.0 - 2.0 * t)
+#: Eases 0..1 with zero slope at both ends (shared: _scene_motion).
+_smoothstep = _scene_smoothstep
 
 
-def _approach(current: float, target: float, dt: float,
-              up: float, down: float) -> float:
-    """Move ``current`` toward ``target`` (both 0..1) by one ``dt`` step.
-
-    Separate spans for rising and falling, so a background can coast to a stop
-    slowly while still answering input briskly. A zero-length span snaps, which
-    keeps the helper total for degenerate configuration.
-    """
-    span = up if target > current else down
-    if span <= 0.0:
-        return target
-    step = dt / span
-    if target > current:
-        return min(target, current + step)
-    return max(target, current - step)
+#: Moves a ramp toward its target (shared with the foreground: _scene_motion).
+_approach = _scene_approach
 
 
 #: ``PUIKIT_BG_PROFILE=1`` prints a timing summary for the animated background
@@ -2110,25 +2091,10 @@ class MacOSBackend(Backend):
         # where it left off instead of jumping ahead by the idle stretch.
         # Render pixels per point the shader layer is drawn at (see _fit_shader_layer).
         self._shader_pixel_scale: float = 1.0
-        self._bg_clock: float = 0.0
-        # Current speed, 0..1, eased between by _background_tick; and whether the
-        # tick is registered (False once parked, until _dispatch re-arms it).
-        self._bg_rate: float = 1.0
-        # How present the scene is, 0..1, on its own ramp — 1 unless the scene
-        # declares idle="fade" and the app has gone idle, in which case it eases to
-        # 0 and the scene dissolves into its backdrop instead of freezing. Separate
-        # from _bg_rate because the two diverge under reduced motion, whose rest
-        # state is a still frame at full presence.
-        self._bg_fade: float = 1.0
-        # Consecutive settled frames the compositor withheld a drawable for, so the
-        # tick does not park on a frame that never reached the layer (see
-        # _BG_PARK_RETRIES).
-        self._bg_park_retries: int = 0
-        self._bg_running: bool = False
-        # The ``seed`` uniforms (see puikit.background.SHADER_PRELUDE and
-        # _bg_seed): a fresh composition per background, and one per return.
-        self._bg_seeds = SceneSeed()
-        self._bg_last_tick: float = 0.0
+        # The scene's clock (seconds of *animated* time), rate, fade, seeds and
+        # tick state (SceneMotion; the _bg_* names alias it). The clock advances
+        # only by what was drawn, so a scene that parked resumes where it stopped.
+        self._bg_motion = SceneMotion()
         # Loaded NSImage per wallpaper path, so the file is decoded once (not every
         # frame); keyed by the expanded path.
         self._wallpaper_images: dict[str, Any] = {}
@@ -4829,13 +4795,8 @@ class MacOSBackend(Backend):
             # A new background starts from the beginning of its own clock, at full
             # rate and fully present — switching theme is itself user activity, so
             # it should not arrive mid-coast or half faded out.
-            self._bg_clock = 0.0
-            self._bg_rate = 1.0
-            self._bg_fade = 1.0
-            self._bg_seeds.background_set()
+            self._bg_motion.scene_set()
             self._bg_scale.reset()          # measured again, faded in (_render_scale)
-            self._bg_park_retries = 0
-            self._bg_running = False
         # A shader draws on the GPU into its own layer beneath the UI, so it needs
         # that layer attached (and the UI view made transparent so it shows
         # through); anything else needs it gone so the UI is opaque again.
@@ -5002,39 +4963,12 @@ class MacOSBackend(Backend):
         now = time.monotonic()
         if not self._bg_from_ui and now - self._bg_ui_drawn_at < _BG_WITH_UI_GAP_S:
             return True     # a UI frame drew it just now (_background_with_ui)
-        # Clamp dt so a stalled main thread (a modal drag, a slow directory read)
-        # resumes by continuing the motion rather than lurching forward by the
-        # whole stall.
-        dt = min(max(0.0, now - self._bg_last_tick), 0.25)
-        self._bg_last_tick = now
-
-        fade_target = self._bg_fade_target(now)
-        self._bg_fade = _approach(self._bg_fade, fade_target, dt,
-                                  _BG_RAMP_UP, _BG_RAMP_DOWN)
-
-        if self._bg_dissolves:
-            # A dissolving scene does **not** also decelerate. Fading and slowing
-            # are two gestures at once, and the deceleration is on screen for the
-            # whole 40s of the fade — which is precisely the "it has stopped"
-            # reading the fade exists to avoid. So the scene keeps its speed and
-            # simply goes.
-            #
-            # And once the fade reaches zero there is nothing left on screen to
-            # witness a rate change, so the rate drops outright instead of coasting:
-            # a 40s coast on an invisible scene would be pure battery, and the
-            # snap back to full on resume is equally unobservable at zero opacity.
-            self._bg_rate = 1.0 if self._bg_fade > 0.0 else 0.0
-        else:
-            self._bg_rate = _approach(self._bg_rate, self._bg_target(now), dt,
-                                      _BG_RAMP_UP, _BG_RAMP_DOWN)
-        eased = _smoothstep(self._bg_rate)
-        # The scene's clock advances only by what was actually animated, so it
-        # never jumps: park for ten minutes and it resumes exactly where it
-        # stopped, rather than teleporting ten minutes into the scene.
-        self._bg_clock += dt * eased
-        # A reseed owed since parking is paid once the app is really in use again
-        # — not on a wake the tick is about to park from (see _bg_seed).
-        self._bg_seeds.tick(dt, self._bg_user_active(now) and not self.reduced_motion)
+        # The fade and rate ease toward their targets and the clock advances by
+        # what was animated (SceneMotion.step: why a dissolving scene keeps its
+        # speed, why dt is clamped, why reduced motion never fades).
+        fade_target = self._bg_motion.step(now, background, self._bg_user_active(now),
+                                           self.reduced_motion, _BG_RAMP_UP, _BG_RAMP_DOWN,
+                                           fade_target=self._bg_fade_target(now))
 
         # A shader owns its own layer *behind* the UI, so advancing it does not
         # touch a single UI pixel — draw straight into that layer and leave the
@@ -5048,7 +4982,7 @@ class MacOSBackend(Backend):
         # scene still in it.
         drawn = self._render_shader(background, now)
 
-        if self._bg_rate <= 0.0 and self._bg_fade == fade_target:
+        if self._bg_motion.settled(fade_target):
             # Fully coasted and fully resolved: drop the callback so the frame
             # timer can fall back to the idle rate (or stop). The frame just drawn
             # stays on screen — the shader's layer keeps its last drawable — so
@@ -5060,8 +4994,7 @@ class MacOSBackend(Backend):
             # because a window that can never get a drawable must not hold the
             # timer open forever — the point of parking is the battery.
             if drawn or self._bg_park_retries >= _BG_PARK_RETRIES:
-                self._bg_running = False
-                self._bg_seeds.parked()
+                self._bg_motion.park()
                 return False
             self._bg_park_retries += 1
             return True
@@ -5142,6 +5075,17 @@ class MacOSBackend(Backend):
             return effect
         return effect.without_motion()
 
+    # The background's motion (clock, rate, fade, seeds, tick state) lives in
+    # a SceneMotion (_scene_motion), shared with the foreground's; these names
+    # stay as they were for the code, the tests and the tools that read them.
+    _bg_clock = _motion_alias("clock")
+    _bg_rate = _motion_alias("rate")
+    _bg_fade = _motion_alias("fade")
+    _bg_seeds = _motion_alias("seeds")
+    _bg_running = _motion_alias("running")
+    _bg_last_tick = _motion_alias("last_tick")
+    _bg_park_retries = _motion_alias("park_retries")
+
     _bg_from_ui = False
     _bg_ui_drawn_at = 0.0
 
@@ -5175,9 +5119,8 @@ class MacOSBackend(Backend):
         if (self._bg_running or not isinstance(self._background, Shader)
                 or self._shader_stopped):
             return
-        self._bg_running = True
-        # Reset the tick baseline, or the first dt would be the whole idle stretch.
-        self._bg_last_tick = time.monotonic()
+        # The first dt is from now, not the whole idle stretch.
+        self._bg_motion.arm(time.monotonic())
         self.request_animation_ticks(self._background_tick)
 
     def _apply_post_effect(self) -> None:
