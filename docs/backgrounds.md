@@ -491,7 +491,8 @@ of the UI). It is provisional in this release.
 | Backend | Realization |
 |---|---|
 | macOS | A second `CAMetalLayer` at the top of the container (over the UI view and the post effect's layer), not opaque; its renderer clears to transparent (`MetalBackground.transparent`). Drawn with each UI frame and by its tick between them, as the background's. |
-| Windows, web, Android | Not yet (the capability is off). |
+| Windows | A second `D3DShaderBackground` on the backend's device, cleared to transparent (`transparent`), rendered before the frame's batch opens as the background's is, and drawn last with premultiplied alpha (`dc_wrap_texture_as_bitmap(premultiplied=True)`): over the UI, or over the post effect's composite and overlays when there is one. Its tick only advances its motion; the frame the tick asks for renders it. |
+| Web, Android | Not yet (the capability is off). |
 
 ## 8. Relationship to other systems
 

@@ -2048,7 +2048,8 @@ def swapchain_bind_target(dc: ComPtr, swap_chain: ComPtr, width: int, height: in
 D2D1_ALPHA_MODE_IGNORE = 3
 
 
-def dc_wrap_texture_as_bitmap(dc: ComPtr, texture_addr: int) -> ComPtr | None:
+def dc_wrap_texture_as_bitmap(dc: ComPtr, texture_addr: int,
+                              premultiplied: bool = False) -> ComPtr | None:
     """Wrap a D3D11 texture (given by its COM pointer address) as a *source*
     ID2D1Bitmap the device context can DrawBitmap, via its IDXGISurface. Used to
     composite the D3D shader background (rendered into that texture on the same
@@ -2061,10 +2062,13 @@ def dc_wrap_texture_as_bitmap(dc: ComPtr, texture_addr: int) -> ComPtr | None:
     except OSError:
         return None
     try:
-        # A plain (non-target) source bitmap; the shader writes opaque pixels, so
-        # ALPHA_MODE_IGNORE composites it straight without a premultiply.
+        # A plain (non-target) source bitmap; a background writes opaque pixels,
+        # so ALPHA_MODE_IGNORE composites it straight without a premultiply. A
+        # foreground's are premultiplied colour over transparent: its alpha is
+        # what it covers.
         props = D2D1_BITMAP_PROPERTIES1(
-            D2D1_PIXEL_FORMAT(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            D2D1_PIXEL_FORMAT(DXGI_FORMAT_B8G8R8A8_UNORM,
+                              D2D1_ALPHA_MODE_PREMULTIPLIED if premultiplied else D2D1_ALPHA_MODE_IGNORE),
             96.0, 96.0, 0, None,
         )
         out = ctypes.c_void_p()

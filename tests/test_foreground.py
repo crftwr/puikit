@@ -1,5 +1,7 @@
 """The foreground: a scene over the UI and its post effect (set_foreground),
 and each scene's share of the GPU (set_scene_budget)."""
+import sys
+
 import pytest
 
 from puikit import Shader
@@ -143,3 +145,61 @@ def test_macos_each_scene_has_its_own_budget():
     be = mb.MacOSBackend()
     be.set_scene_budget(background=0.1, foreground=0.4)
     assert be._bg_scale.budget == 0.1 and be._fg_scale.budget == 0.4
+
+
+# --- Windows ----------------------------------------------------------------
+
+HALF_HLSL = """
+float4 puikit_bg_fragment(float4 pos : SV_Position) : SV_Target {
+    if (pos.x < resolution.x * 0.5) discard;
+    return float4(0.2, 0.4, 0.6, 1.0);
+}
+"""
+
+
+def _d3d():
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+    from puikit.backends._d3d_shader import HAVE_D3D_SHADER, D3DShaderBackground
+    if not HAVE_D3D_SHADER:
+        pytest.skip("D3D shader support unavailable")
+    return D3DShaderBackground
+
+
+def test_windows_a_transparent_renderer_clears_to_nothing():
+    D3D = _d3d()
+    scene = Shader(source="", source_hlsl=HALF_HLSL, backdrop=(200, 0, 0))
+    opaque, clear = D3D(), D3D()
+    clear.transparent = True
+    try:
+        for r in (opaque, clear):
+            assert r.set_shader(scene)
+        px = opaque.render_pixels(16, 8, 0.0)
+        assert (px[(4 * 16 + 2) * 4 + 2], px[(4 * 16 + 2) * 4 + 3]) == (200, 255)   # backdrop
+        px = clear.render_pixels(16, 8, 0.0)
+        assert bytes(px[(4 * 16 + 2) * 4:(4 * 16 + 2) * 4 + 4]) == b"\0\0\0\0"
+        assert px[(4 * 16 + 12) * 4 + 3] == 255                                   # the scene
+    finally:
+        opaque.close()
+        clear.close()
+
+
+def test_windows_declares_the_foreground_with_the_background():
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+    from puikit.backends.windows_backend import WindowsBackend
+    caps = WindowsBackend().capabilities
+    assert caps.supports("foreground_shader") == caps.supports("background_shader")
+
+
+def test_windows_the_foreground_before_a_device_waits_for_it():
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+    from puikit.backends.windows_backend import WindowsBackend
+    be = WindowsBackend()
+    be.set_foreground(Shader(source="", source_hlsl=HALF_HLSL))
+    assert be._foreground is not None and be._fg_d3d is None
+    be.set_scene_budget(background=0.1, foreground=0.4)
+    assert be._bg_scale.budget == 0.1 and be._fg_scale.budget == 0.4
+    be.set_foreground(None)
+    assert be._foreground is None

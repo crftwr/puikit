@@ -493,6 +493,9 @@ class D3DShaderBackground:
         #: Called from the compiling thread when a background compile finishes,
         #: so the owner can repaint (the next render_to_texture adopts it).
         self.on_ready: "Callable[[], None] | None" = None
+        #: Clear to transparent, not to the scene's backdrop: a foreground,
+        #: composited over the UI with premultiplied alpha.
+        self.transparent = False
         if not HAVE_D3D_SHADER:
             return
         try:
@@ -881,7 +884,8 @@ class D3DShaderBackground:
             return self._tex
         self._last_frame = None
         ctx = self._ctx
-        clear = _rgba(getattr(self._shader, "backdrop", None), 0.08)
+        clear = ((0.0, 0.0, 0.0, 0.0) if self.transparent
+                 else _rgba(getattr(self._shader, "backdrop", None), 0.08))
         clear_arr = (ctypes.c_float * 4)(*clear)
         ctx.call(_IDX_CTX_CLEAR_RENDER_TARGET_VIEW, None,
                  [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)], self._rtv.addr, clear_arr)

@@ -1239,6 +1239,8 @@ class WindowsBackend(Backend):
                                  # render pass (see set_background).
             "background_shader": True,  # GPU (D3D11 + HLSL) fragment-shader
                                         # background; gated on HAVE_D3D_SHADER below.
+            "foreground_shader": True,  # a scene over everything (set_foreground);
+                                        # gated with the background's.
         }
     )
 
@@ -1248,7 +1250,8 @@ class WindowsBackend(Backend):
         # actually usable (d3dcompiler present); otherwise the app falls back to a
         # segment background or a solid color, same as the macOS Metal gate.
         if not HAVE_D3D_SHADER:
-            return CapabilityProfile({**self.PROFILE, "background_shader": False})
+            return CapabilityProfile({**self.PROFILE, "background_shader": False,
+                                      "foreground_shader": False})
         return self.PROFILE
 
     def __init__(
@@ -1539,6 +1542,18 @@ class WindowsBackend(Backend):
         self._bg_size_seen: tuple = ()
         self._bg_size_since = 0.0
         self._bg_opacity = 1.0
+        # The foreground (set_foreground): a scene over the UI and the post
+        # effect, rendered into a texture of its own cleared to transparent and
+        # composited last with premultiplied alpha. Its own renderer, motion and
+        # share of the GPU.
+        self._foreground: Any = None
+        self._fg_d3d: Any = None
+        self._fg_motion = SceneMotion()
+        self._fg_scale = ScaleCalibration()
+        self._fg_size_seen: tuple = ()
+        self._fg_size_since = 0.0
+        self._fg_opacity = 1.0
+        self._fg_tex: Any = None            # this frame's (_render)
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -1685,6 +1700,7 @@ class WindowsBackend(Backend):
         # background yet, so this no-ops). _release_render_resources dropped the
         # stale one, which pointed at the now-freed device.
         self._sync_shader_layer()
+        self._sync_foreground_renderer()   # likewise the foreground's
         # Secondary windows' swap chains live on the same device, so a
         # device-loss recreate has to rebuild theirs too (empty at first open).
         for handle in self._secondary_windows:
@@ -1709,6 +1725,9 @@ class WindowsBackend(Backend):
         if self._d3d_shader is not None:
             self._d3d_shader.close()
             self._d3d_shader = None
+        if self._fg_d3d is not None:
+            self._fg_d3d.close()
+            self._fg_d3d = None
         if self._gpu_timer is not None:
             self._gpu_timer.release()
             self._gpu_timer = None
@@ -2804,6 +2823,7 @@ class WindowsBackend(Backend):
         """Re-arm the ticker so the ramp (down or back up) runs now, and re-sync
         the roll band. Mirrors the macOS backend."""
         self._ensure_background_ticker()
+        self._ensure_foreground_ticker()
         self._sync_roll()
 
     @property
@@ -3364,6 +3384,11 @@ class WindowsBackend(Backend):
         shader_tex = None
         if isinstance(self._background, Shader) and self._d3d_shader is not None:
             shader_tex = self._render_shader_texture(now)
+        # The foreground likewise, before the batch opens; drawn last (_draw_frame,
+        # or after the post effect's composite).
+        self._fg_tex = None
+        if self._foreground is not None and self._fg_d3d is not None:
+            self._fg_tex = self._render_foreground_texture(now)
         # Both passes below (the UI bitmap and the frame itself) may draw shadows,
         # and neither may retarget the device context once its batch is open.
         self._prepare_shadows(front)
@@ -3403,6 +3428,7 @@ class WindowsBackend(Backend):
                 native.rt_begin_draw(rt)
                 native.rt_clear(rt, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 1.0))
                 self._composite_post_effect(frame_cl, now)
+                self._render_foreground_layer()     # over the effect too
                 hr = native.rt_end_draw(rt)
                 device_lost = (hr & 0xFFFFFFFF) == 0x8899000C
             except OSError:
@@ -3449,6 +3475,11 @@ class WindowsBackend(Backend):
             native.dc_draw_image(rt, ui_cl)
         else:
             self._render_display_list(now, front)
+        if self._frame_target is self._target_bitmap:
+            # No post effect: the foreground goes over the UI here. With one, the
+            # frame is captured for the effect and the foreground goes over the
+            # composite instead (_render).
+            self._render_foreground_layer()
 
     def _stats_begin_frame(self) -> list[float]:
         """PUIKIT_FPS: read back the GPU times of earlier frames and open this
@@ -4249,26 +4280,40 @@ class WindowsBackend(Backend):
         top-left part, so the fraction changes without steps or rebuilds.
         Returns the texture (None: the bare backdrop); self._bg_opacity is how
         much of it to show and the D3D object's ``drawn`` the part to show."""
-        d3d, bg, cal = self._d3d_shader, self._background, self._bg_scale
+        return self._render_scene_texture(now, self._d3d_shader, self._background,
+                                          self._bg_scale, self._bg_motion, "_bg", "background")
+
+    def _render_foreground_texture(self, now: float) -> Any:
+        """The foreground's frame (as the background's), into its own texture
+        cleared to transparent; self._fg_opacity is how much of it to show."""
+        return self._render_scene_texture(now, self._fg_d3d, self._foreground,
+                                          self._fg_scale, self._fg_motion, "_fg", "foreground")
+
+    def _render_scene_texture(self, now: float, d3d: Any, scene: Any, cal: Any,
+                              motion: Any, slot: str, what: str) -> Any:
+        """One scene's frame: measure it when it or the settled size is new, and
+        render it at the fraction measured. ``slot`` names its size and opacity
+        attributes (``_bg`` / ``_fg``)."""
         cw, ch = self._client_size_px()
-        base = bg.render_scale(self._dpi_scale)
+        base = scene.render_scale(self._dpi_scale)
         size = (cw, ch, self._dpi_scale)
-        if size != self._bg_size_seen:
-            self._bg_size_seen, self._bg_size_since = size, now
-        if now - self._bg_size_since >= _BG_SCALE_SETTLE and d3d.settled:
+        if size != getattr(self, slot + "_size_seen"):
+            setattr(self, slot + "_size_seen", size)
+            setattr(self, slot + "_size_since", now)
+        if now - getattr(self, slot + "_size_since") >= _BG_SCALE_SETTLE and d3d.settled:
             # A new scene fades in as it is measured; a new size keeps showing.
-            cal.begin((id(bg), size), fade_in=cal.pending or cal.key[0] != id(bg), now=now,
-                      adaptive=getattr(bg, "adaptive_scale", True))
-        self._bg_opacity = cal.opacity(now)
+            cal.begin((id(scene), size), fade_in=cal.pending or cal.key[0] != id(scene), now=now,
+                      adaptive=getattr(scene, "adaptive_scale", True))
+        setattr(self, slot + "_opacity", cal.opacity(now))
         if cal.pending:
-            return None                    # not measurable yet: the backdrop alone
+            return None                    # not measurable yet: nothing of it
         fraction = cal.fraction(now)
         w, h = max(1, int(cw * base)), max(1, int(ch * base))
-        args = (w, h, self._bg_clock, _smoothstep(self._bg_fade))
-        kwargs = dict(seed=self._bg_seeds.seed, seed_prev=self._bg_seeds.prev,
-                      seed_mix=self._bg_seeds.mix, pixel_scale=self._dpi_scale * base * fraction,
+        args = (w, h, motion.clock, _smoothstep(motion.fade))
+        kwargs = dict(seed=motion.seeds.seed, seed_prev=motion.seeds.prev,
+                      seed_mix=motion.seeds.mix, pixel_scale=self._dpi_scale * base * fraction,
                       fraction=fraction)
-        rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
+        rate = float(getattr(scene, "frame_rate", 0.0) or 0.0) or 60.0
         if not cal.measuring:
             return d3d.render_to_texture(*args, **kwargs)
         decided = False
@@ -4292,8 +4337,8 @@ class WindowsBackend(Backend):
             decided = cal.record(ms, rate, now)
         if decided:
             a, b = cal.model or (0.0, 0.0)
-            _logger.info("background scale %.2f of %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
-                         cal.factor, base, a, b, cal.allowed)
+            _logger.info("%s scale %.2f of %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
+                         what, cal.factor, base, a, b, cal.allowed)
         return tex
 
     def _render_shader_backdrop(self, shader_tex: Any) -> None:
@@ -4320,6 +4365,91 @@ class WindowsBackend(Backend):
             native.rt_draw_bitmap(self._render_target, bitmap, dest, self._bg_opacity, source)
         finally:
             bitmap.release()
+
+    # --- the foreground: a scene over everything ---------------------------------
+
+    def _render_foreground_layer(self) -> None:
+        """Composite this frame's foreground texture over what is drawn so far,
+        premultiplied, only the part the frame drew, stretched over the window."""
+        tex = self._fg_tex
+        if tex is None or self._fg_d3d is None:
+            return
+        bitmap = native.dc_wrap_texture_as_bitmap(self._render_target, tex.addr, premultiplied=True)
+        if bitmap is None:
+            return
+        try:
+            cw, ch = self._client_size_px()
+            dest = native.D2D1_RECT_F(0.0, 0.0, float(cw), float(ch))
+            dw, dh = self._fg_d3d.drawn
+            source = (native.D2D1_RECT_F(0.0, 0.0, max(0.5, dw - 0.5), max(0.5, dh - 0.5))
+                      if dw > 0 and dh > 0 else None)
+            native.rt_draw_bitmap(self._render_target, bitmap, dest, self._fg_opacity, source)
+        finally:
+            bitmap.release()
+
+    @_holds_render_lock
+    def set_foreground(self, scene: Any | None) -> None:
+        """See ``Backend.set_foreground``."""
+        scene = scene if isinstance(scene, Shader) and not scene.is_noop else None
+        self._foreground = scene
+        if scene is not None:
+            self._fg_motion.scene_set()
+            self._fg_scale.reset()
+        self._sync_foreground_renderer()
+        self._ensure_foreground_ticker()
+        if self._hwnd:
+            native.user32.InvalidateRect(self._hwnd, None, False)
+
+    @_holds_render_lock
+    def set_scene_budget(self, background: float = 0.25, foreground: float = 0.25) -> None:
+        """See ``Backend.set_scene_budget``."""
+        self._bg_scale.set_budget(background)
+        self._fg_scale.set_budget(foreground)
+
+    def _sync_foreground_renderer(self) -> None:
+        """Make (or drop) the foreground's renderer on the backend's D3D device,
+        cleared to transparent; compiled off this thread, as the background's."""
+        scene = self._foreground
+        if scene is None:
+            if self._fg_d3d is not None:
+                self._fg_d3d.close()
+                self._fg_d3d = None
+            return
+        if not HAVE_D3D_SHADER or self._d3d_device is None:
+            return
+        if self._fg_d3d is None:
+            self._fg_d3d = D3DShaderBackground(self._d3d_device.addr)
+            if not self._fg_d3d.available:
+                self._fg_d3d = None
+                return
+            self._fg_d3d.transparent = True
+            self._fg_d3d.on_ready = self._on_shader_ready
+        if not self._fg_d3d.set_shader(scene, wait=False):
+            sys.stderr.write(f"[puikit] foreground shader failed to compile: {self._fg_d3d.error}\n")
+
+    def _ensure_foreground_ticker(self) -> None:
+        if self._fg_motion.running or self._foreground is None:
+            return
+        self._fg_motion.arm(time.monotonic())
+        self.request_animation_ticks(self._foreground_tick)
+
+    def _foreground_tick(self) -> bool:
+        """Ease and advance the foreground's motion (the frame the tick asks for
+        renders it), and park once settled - as _background_tick."""
+        scene = self._foreground
+        if scene is None:
+            self._fg_motion.running = False
+            return False
+        now = time.monotonic()
+        motion = self._fg_motion
+        fade_target = motion.step(now, scene, self._bg_user_active(now), self.reduced_motion,
+                                  _BG_RAMP_UP, _BG_RAMP_DOWN)
+        if motion.settled(fade_target):
+            motion.park()
+            if self._hwnd:
+                native.user32.InvalidateRect(self._hwnd, None, False)
+            return False
+        return True
 
     def _render_round_rect(
         self, x: float, y: float, w: float, h: float, radius: float | None, style: Style, hints: dict[str, Any]
@@ -5592,6 +5722,7 @@ class WindowsBackend(Backend):
         if self._crt_roll is not None:
             self._ensure_roll_ticker()
         self._ensure_background_ticker()
+        self._ensure_foreground_ticker()
         if self._handler is not None:
             self._handler(event)
 
@@ -5934,6 +6065,7 @@ class WindowsBackend(Backend):
                 if self._crt_roll is not None:
                     self._ensure_roll_ticker()
                 self._ensure_background_ticker()
+                self._ensure_foreground_ticker()
             return 0
         if msg == _WM_CALL_ON_MAIN_THREAD:
             self._drain_main_thread_callbacks()
