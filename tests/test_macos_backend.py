@@ -1760,3 +1760,18 @@ def test_items_macos_adds_to_a_menu_are_taken_out():
     edit.menuNeedsUpdate_(edit)
     titles = [edit.itemAtIndex_(i).title() for i in range(edit.numberOfItems())]
     assert titles == ["Copy", "", "Paste"]
+
+
+def test_a_block_puts_on_the_display_list_what_its_calls_would():
+    from puikit.panel import _Block
+    from puikit.backend import Style
+    from puikit.backends.macos_backend import MacOSBackend
+    b = MacOSBackend()
+    b._back = []
+    block = _Block((("fill_rect", (0, 0, 10, 1, Style(bg=(1, 2, 3))), {}),
+                    ("draw_text", (1, 0, "ab", Style(fg=(9, 9, 9))), {}),
+                    ("fill_rect", (0, 0, 2, 1, Style(bg=(4, 5, 6))), {"opacity": 0.5})), (10, 1), ())
+    b.draw_block(block, 3.0, 4.0)
+    assert b._back == [("fill", 3.0, 4.0, 10, 1, Style(bg=(1, 2, 3))),
+                       ("text", 4.0, 4.0, "ab", Style(fg=(9, 9, 9))),
+                       ("fill", 3.0, 4.0, 2, 1, Style(bg=(4, 5, 6)), 0.5)]

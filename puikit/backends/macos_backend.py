@@ -3280,6 +3280,25 @@ class MacOSBackend(Backend):
     def draw_text(self, x: int, y: int, text: str, style: Style = DEFAULT_STYLE) -> None:
         self._back.append(("text", x, y, text, style))
 
+    def draw_block(self, block: Any, x: float, y: float) -> None:
+        """A recorded block (DrawContext.draw_block): its fills and text put on
+        the display list moved to (x, y) in one pass, as fill_rect and
+        draw_text would put them."""
+        ops = block.backend_data.get("mac")
+        if ops is None:
+            ops = []
+            for name, args, kwargs in block.ops:
+                if name == "fill_rect":
+                    dx, dy, w, h, style = args
+                    opacity = kwargs.get("opacity")
+                    ops.append(("fill", dx, dy, (w, h, style) if opacity is None
+                                else (w, h, style, opacity)))
+                elif name == "draw_text":
+                    dx, dy, text, style = args
+                    ops.append(("text", dx, dy, (text, style)))
+            block.backend_data["mac"] = ops
+        self._back.extend([(kind, x + dx, y + dy, *rest) for kind, dx, dy, rest in ops])
+
     def draw_box(
         self,
         x: int,
