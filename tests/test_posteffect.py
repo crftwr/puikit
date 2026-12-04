@@ -267,6 +267,28 @@ def test_macos_effect_layers_follow_the_effect():
         layer is not fx for layer in be._container.layer().sublayers())
 
 
+def test_macos_effect_layers_outlive_a_background_dropped():
+    """A shader background's layer dropped (a theme with none after one with
+    one) gave up the container's layer backing, and the effect's layers with
+    it: they stay."""
+    from Quartz import CALayer
+    mb, be = _fx_backend(200, 60, TINTED)
+    be._metal_layer = CALayer.layer()
+    be._container.layer().insertSublayer_atIndex_(be._metal_layer, 0)
+    be._drop_shader_layer()
+    assert be._container.layer() is not None
+    assert be._fx_layer.superlayer() is be._container.layer()
+
+
+def test_macos_effect_layers_are_rebuilt_in_a_new_container_layer():
+    mb, be = _fx_backend(200, 60, TINTED)
+    old = be._fx_layer
+    be._container.setWantsLayer_(False)            # something else gave it up
+    be._sync_effect_layers()
+    assert be._fx_layer is not old
+    assert be._fx_layer.superlayer() is be._container.layer()
+
+
 def test_macos_effect_layers_refit_on_resize():
     from Foundation import NSMakeSize
     mb, be = _fx_backend(200, 60, TINTED)

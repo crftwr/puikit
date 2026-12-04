@@ -4905,6 +4905,7 @@ class MacOSBackend(Backend):
             self._container.layer().setBackgroundColor_(
                 NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, 1.0).CGColor())
         self._fit_shader_layer()
+        self._sync_effect_layers()          # still over the UI, in the same layer
 
     def _drop_shader_layer(self) -> None:
         """Detach the GPU layer, so the frame paints its own opaque backdrop."""
@@ -4915,9 +4916,11 @@ class MacOSBackend(Backend):
         # Also give up layer backing. Hosting the GPU layer requires it,
         # but leaving it on afterwards makes every *other* background pay
         # whatever it costs for the rest of the session — and quietly
-        # skews any before/after comparison between kinds.
-        if self._container is not None:
+        # skews any before/after comparison between kinds. Kept while the
+        # effect's layers live in it (_sync_effect_layers).
+        if self._container is not None and self._fx_layer is None:
             self._container.setWantsLayer_(False)
+        self._sync_effect_layers()
 
     @property
     def _shader_stopped(self) -> bool:
@@ -5216,6 +5219,13 @@ class MacOSBackend(Backend):
         CATransaction.begin()
         CATransaction.setDisableActions_(True)
         try:
+            if self._fx_layer is not None and (
+                    container.layer() is None
+                    or self._fx_layer.superlayer() is not container.layer()):
+                # The container's layer was replaced (layer backing given up and
+                # taken again): build the effect's layers anew in the new one.
+                self._fx_layer.removeFromSuperlayer()
+                self._fx_layer, self._fx_parts = None, {}
             if self._fx_layer is None:
                 container.setWantsLayer_(True)
                 layer = CALayer.layer()
