@@ -26,9 +26,9 @@ from puikit.font import Font, FontWeight  # noqa: E402
 from puikit.backends._image_cache import MISS  # noqa: E402
 from puikit.image import source_key  # noqa: E402
 from puikit.backends.windows_backend import (  # noqa: E402
-    Animation, WindowsBackend, _drop_shadow_params, _glow_matrix,
-    _text_shadow_runs,
-    _roll_band_top, _roll_falloff, _tint_matrix,
+    Animation, WindowsBackend, _drop_shadow_params, _controls_matrix, _glow_controls,
+    _luma_matrix, _text_shadow_runs, _SRGB_DECODE, _SRGB_ENCODE,
+    _roll_band_top, _roll_falloff,
 )
 from puikit.backends import _win32_native as native  # noqa: E402
 from puikit.backends import windows_backend  # noqa: E402
@@ -1058,7 +1058,7 @@ def test_premultiply_bgra_matches_reference():
         assert result[i + 3] == a
 
 
-# --- CRT post-effect (see WindowsBackend.set_post_effect / _composite_post_effect) ---
+# --- CRT post-effect (see WindowsBackend.set_post_effect / _build_crt_chain) ---
 
 
 def test_profile_declares_post_effects():
@@ -1067,23 +1067,29 @@ def test_profile_declares_post_effects():
     assert WindowsBackend.PROFILE.supports("post_effects")
 
 
-def test_tint_matrix_maps_luminance_to_hue():
-    # A green tint: white maps to full green (its luma sums the Rec.601 weights),
-    # black stays black, and no input channel bleeds into red or blue outputs.
-    m = _tint_matrix((0, 255, 0))
-    assert m._12 == pytest.approx(0.299)   # R-in -> G-out (luma weight * tg=1)
-    assert m._22 == pytest.approx(0.587)   # G-in -> G-out
-    assert m._32 == pytest.approx(0.114)   # B-in -> G-out
-    assert (m._11, m._13) == (0.0, 0.0)    # nothing lands in R or B out
-    assert m._44 == pytest.approx(1.0)     # alpha passes through
+def test_luma_matrix_gives_every_channel_the_rec709_luminance():
+    m = _luma_matrix()
+    assert (m._11, m._21, m._31) == pytest.approx((0.2125, 0.7154, 0.0721))  # -> R out
+    assert (m._12, m._22, m._32) == pytest.approx((0.2125, 0.7154, 0.0721))  # -> G out
+    assert m._44 == pytest.approx(1.0) and m._54 == 0.0                      # alpha kept
 
 
-def test_glow_matrix_is_identity_at_zero_and_lifts_above():
-    ident = _glow_matrix(0.0)
-    assert ident._11 == pytest.approx(1.0) and ident._51 == pytest.approx(0.0)
-    lifted = _glow_matrix(1.0)
-    assert lifted._11 == pytest.approx(1.15)                       # contrast up
-    assert lifted._51 == pytest.approx((0.5 - 0.5 * 1.15) + 0.12)  # brightness lift
+def test_controls_matrix_is_identity_without_glow_and_keeps_grey_grey():
+    ident = _controls_matrix(1.0, 1.0, 0.0)
+    assert (ident._11, ident._12, ident._22, ident._51) == pytest.approx((1.0, 0.0, 1.0, 0.0))
+    c, sat, b = _glow_controls(0.5)
+    m = _controls_matrix(c, sat, b)
+    # A grey v stays grey: (v - 0.5) * c + 0.5 + b on every channel.
+    for v in (0.0, 0.3, 0.8):
+        out = [v * (getattr(m, f"_1{j}") + getattr(m, f"_2{j}") + getattr(m, f"_3{j}")) + getattr(m, f"_5{j}")
+               for j in (1, 2, 3)]
+        assert out == pytest.approx([(v - 0.5) * c + 0.5 + b] * 3)
+
+
+def test_srgb_tables_round_trip():
+    assert _SRGB_DECODE[0] == 0.0 and _SRGB_DECODE[-1] == pytest.approx(1.0)
+    assert _SRGB_DECODE[128] == pytest.approx(0.2158605, abs=1e-6)
+    assert _SRGB_ENCODE[55] == pytest.approx(0.5018, abs=1e-3)   # linear 0.2157 -> sRGB 0.502
 
 
 def test_roll_helpers_sweep_and_fall_off():
@@ -1161,9 +1167,8 @@ def test_dispatch_records_input_and_rearms_parked_roll():
 
 
 def test_render_with_crt_effect_composites():
-    """The full composite path against a real swap chain: the frame is captured
-    into a command list, run through the ColorMatrix/GaussianBlur/Opacity chain,
-    and the scanline/vignette overlays are painted. A wrong effect graph, matrix
+    """The full path against a real swap chain: the UI runs through the effect
+    graph into the effect bitmap, and the scanline/vignette overlays are painted. A wrong effect graph, matrix
     blob, or gradient-brush vtable slot would fault or fail EndDraw here."""
     backend = WindowsBackend(width=40, height=16, title="puikit-crt-test")
     backend.open()
@@ -1173,7 +1178,7 @@ def test_render_with_crt_effect_composites():
         backend.draw_text(1, 1, "phosphor")
         backend.draw_box(0, 0, 12, 6, hints={"fill": True}, style=Style(bg=(4, 15, 7)))
         backend.present()
-        backend._render()  # captures the frame + runs the effect composite
+        backend._render()  # the UI through the effect graph, then the overlays
     finally:
         backend.close()
 
@@ -1183,10 +1188,12 @@ def test_crt_chain_composition_matches_effect():
     backend.open()
     try:
         backend.set_post_effect(CRT)                       # no tint, glow + bloom
-        assert len(backend._crt["color_chain"]) == 1       # glow only
-        assert backend._crt["blur"] is not None            # bloom present
-        backend.set_post_effect(_TINTED)                   # tint + glow
-        assert len(backend._crt["color_chain"]) == 2
+        assert backend._crt["graded"] is not None
+        assert backend._crt["halo"] is not None            # bloom present
+        backend.set_post_effect(PostEffect(tint=(70, 240, 130)))
+        assert backend._crt["graded"] is not None and backend._crt["halo"] is None
+        backend.set_post_effect(PostEffect(scanline=0.4))  # overlays only: the UI as it is
+        assert backend._crt is not None and backend._crt["graded"] is None
         backend.set_post_effect(None)                      # cleared
         assert backend._crt is None
     finally:
@@ -1211,45 +1218,17 @@ def test_render_with_active_roll_band_draws():
         backend.close()
 
 
-def _crt_readback_bright_band(effect):
-    """Render a bright phosphor band through the real CRT composite into an
-    offscreen target, copy it to a CPU-readable bitmap, and return the mean green
-    value of the band. No window; needs only a D2D device (WARP-capable). Used to
-    assert the bloom composite *brightens* rather than darkens — a wrong composite
-    mode (e.g. DESTINATION_IN vs PLUS) silently crushes brightness ~3.5x and no
-    HRESULT check would catch it."""
-    import ctypes
-
-    from puikit.backends._win32_native import (
-        ComPtr, D2D1_COLOR_F, D2D1_RECT_F, D2D1_SIZE_U, D2D1_PIXEL_FORMAT,
-        D2D1_BITMAP_PROPERTIES1, hresult_ok, DXGI_FORMAT_B8G8R8A8_UNORM,
-        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET,
-    )
-
-    class _MappedRect(ctypes.Structure):
-        _fields_ = [("pitch", ctypes.c_uint32), ("bits", ctypes.POINTER(ctypes.c_uint8))]
-
-    w, h = 128, 96
+def _effect_readback(effect, w, h, paint):
+    """``paint(dc, brush)`` draws a UI image over transparency; return it
+    through the post effect's colour (_effect_ui) as BGRA bytes. No window;
+    needs only a D2D device (WARP-capable)."""
     try:
         factory = native.create_d2d_factory()
         d3d = native.create_d3d11_device()
         _, dc = native.create_d2d_device_context(factory, d3d)
     except OSError:
         pytest.skip("no D2D device available")
-
-    def make(options):
-        props = D2D1_BITMAP_PROPERTIES1(
-            D2D1_PIXEL_FORMAT(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0, 96.0, options, None)
-        out = ctypes.c_void_p()
-        hr = dc.call(57, ctypes.c_int32,
-                     [D2D1_SIZE_U, ctypes.c_void_p, ctypes.c_uint32,
-                      ctypes.POINTER(D2D1_BITMAP_PROPERTIES1), ctypes.POINTER(ctypes.c_void_p)],
-                     D2D1_SIZE_U(w, h), None, 0, ctypes.byref(props), ctypes.byref(out))
-        assert hresult_ok(hr), hex(hr & 0xFFFFFFFF)
-        return ComPtr(out.value or 0)
-
-    target, staging = make(D2D1_BITMAP_OPTIONS_TARGET), make(2 | 4)  # target; CANNOT_DRAW|CPU_READ
+    target = native.dc_create_target_bitmap(dc, w, h)
     be = WindowsBackend.__new__(WindowsBackend)
     for name, val in dict(
         _render_target=dc, _target_bitmap=target, _frame_target=target, _dpi_scale=1.0,
@@ -1257,50 +1236,84 @@ def _crt_readback_bright_band(effect):
         _animations={}, _anim_timer_running=False, _last_input_time=0.0, _window_active=True,
     ).items():
         setattr(be, name, val)
-    be._brush = native.rt_create_solid_color_brush(dc, D2D1_COLOR_F(1, 1, 1, 1))
+    be._brush = native.rt_create_solid_color_brush(dc, native.D2D1_COLOR_F(1, 1, 1, 1))
     be._client_size_px = lambda: (w, h)
     be.set_post_effect(effect)
-
-    native.dc_set_target(dc, target)
-    frame = native.dc_create_command_list(dc)
-    native.dc_set_target(dc, frame)
+    ui = native.dc_create_command_list(dc)
+    native.dc_set_target(dc, ui)
     native.rt_begin_draw(dc)
-    native.rt_clear(dc, D2D1_COLOR_F(4 / 255, 15 / 255, 7 / 255, 1.0))  # phosphor bg
-    native.brush_set_color(be._brush, D2D1_COLOR_F(51 / 255, 245 / 255, 121 / 255, 1.0))
-    native.rt_fill_rectangle(dc, D2D1_RECT_F(8, 30, w - 8, 66), be._brush)  # bright band
+    native.rt_clear(dc, native.D2D1_COLOR_F(0, 0, 0, 0))
+    paint(dc, be._brush)
     native.rt_end_draw(dc)
-    native.command_list_close(frame)
-
+    native.command_list_close(ui)
     native.dc_set_target(dc, target)
-    native.rt_begin_draw(dc)
-    native.rt_clear(dc, D2D1_COLOR_F(0, 0, 0, 1))
-    be._composite_post_effect(frame, 0.0)
-    assert hresult_ok(native.rt_end_draw(dc))
-    frame.release()
-
-    hr = staging.call(8, ctypes.c_int32, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], None, target.addr, None)
-    assert hresult_ok(hr), "CopyFromBitmap " + hex(hr & 0xFFFFFFFF)
-    mapped = _MappedRect()
-    hr = staging.call(14, ctypes.c_int32, [ctypes.c_uint32, ctypes.POINTER(_MappedRect)], 1, ctypes.byref(mapped))
-    assert hresult_ok(hr), "Map " + hex(hr & 0xFFFFFFFF)
-    buf = ctypes.cast(mapped.bits, ctypes.POINTER(ctypes.c_uint8 * (mapped.pitch * h)))[0]
-    tot = n = 0
-    for y in range(40, 56):          # inside the bright band
-        for x in range(16, w - 16):
-            tot += buf[y * mapped.pitch + x * 4 + 1]  # BGRA -> green
-            n += 1
-    staging.call(15, None, [])       # Unmap
-    return tot / n
+    out = be._effect_ui(ui)
+    assert out is be._fx_bitmap
+    pixels = _read_back(dc, out, w, h)
+    ui.release()
+    return pixels
 
 
-def test_crt_bloom_composite_is_additive_not_darkening():
-    # The bloom stage draws a blurred copy with PLUS (additive) compositing; a
-    # bright phosphor band (green 245) must stay bright, not get crushed. Guards
-    # the composite-mode enum value: DESTINATION_IN (3) instead of PLUS (9) here
-    # silently reads ~74 (=245*0.3) and the whole theme goes "too dark".
-    assert native.D2D1_COMPOSITE_MODE_PLUS == 9
-    bright = _crt_readback_bright_band(PostEffect(bloom=0.30))
-    assert bright > 220, f"bloom crushed the band to {bright:.0f} (expected it to stay bright)"
+# Core Image's CIColorMonochrome (tint (70, 240, 130)) then CIColorControls (glow
+# 0.5), rendered on macOS from these colours (xefm#1034).
+_CI_COLOURS = [(0, 0, 0), (32, 32, 32), (64, 64, 64), (96, 96, 96), (128, 128, 128), (160, 160, 160),
+               (192, 192, 192), (224, 224, 224), (255, 0, 0), (0, 255, 0), (0, 0, 255), (128, 64, 32),
+               (32, 64, 128), (200, 120, 60)]
+_CI_TINT_GLOW = [(41, 41, 41), (39, 64, 45), (34, 98, 55), (22, 138, 68), (0, 178, 83), (0, 220, 100),
+                 (42, 255, 129), (191, 255, 207), (0, 177, 82), (179, 255, 199), (31, 113, 59),
+                 (29, 120, 61), (34, 101, 55), (0, 193, 89)]
+
+
+def test_post_effect_colour_matches_core_image():
+    cell = 8
+    w, h = cell * len(_CI_COLOURS), cell
+
+    def paint(dc, brush):
+        for i, (r, g, b) in enumerate(_CI_COLOURS):
+            native.brush_set_color(brush, native.D2D1_COLOR_F(r / 255, g / 255, b / 255, 1.0))
+            native.rt_fill_rectangle(dc, native.D2D1_RECT_F(i * cell, 0, (i + 1) * cell, h), brush)
+
+    px = _effect_readback(PostEffect(tint=(70, 240, 130), glow=0.5), w, h, paint)
+    for i, want in enumerate(_CI_TINT_GLOW):
+        o = ((h // 2) * w + i * cell + cell // 2) * 4
+        got = (px[o + 2], px[o + 1], px[o])
+        assert px[o + 3] == 255
+        assert max(abs(a - b) for a, b in zip(got, want)) <= 2, (_CI_COLOURS[i], got, want)
+
+
+def test_post_effect_colour_leaves_transparency_transparent():
+    def paint(dc, brush):
+        native.brush_set_color(brush, native.D2D1_COLOR_F(1.0, 1.0, 1.0, 0.5))
+        native.rt_fill_rectangle(dc, native.D2D1_RECT_F(0, 0, 16, 16), brush)
+
+    px = _effect_readback(PostEffect(tint=(70, 240, 130), glow=0.5), 32, 16, paint)
+    assert abs(px[(8 * 32 + 8) * 4 + 3] - 128) <= 2        # a half-covered pixel keeps its alpha
+    assert px[(8 * 32 + 24) * 4 + 3] == 0                  # bare: nothing (the background shows)
+
+
+def test_bloom_halos_outside_the_ui_in_its_colour_and_keeps_it_bright():
+    # CIBloom: max(pixel, blur * strength). The band keeps its brightness, and
+    # beyond it the halo is the band's own colour at a falling alpha.
+    w, h = 64, 48
+    band = (51, 245, 121)
+
+    def paint(dc, brush):
+        native.brush_set_color(brush, native.D2D1_COLOR_F(*(c / 255 for c in band), 1.0))
+        native.rt_fill_rectangle(dc, native.D2D1_RECT_F(0, 16, w, 32), brush)
+
+    px = _effect_readback(PostEffect(bloom=0.5), w, h, paint)
+
+    def at(x, y):
+        o = (y * w + x) * 4
+        return px[o + 2], px[o + 1], px[o], px[o + 3]
+
+    r, g, b, a = at(32, 24)
+    assert a == 255 and abs(g - 245) <= 2                  # not dimmed
+    alphas = [at(32, 15 - d)[3] for d in range(0, 12, 3)]
+    assert alphas[0] > 40 and alphas == sorted(alphas, reverse=True) and alphas[-1] < alphas[0], alphas
+    r, g, b, a = at(32, 15)
+    straight = [c * 255 / a for c in (r, g, b)]            # the halo's colour is the band's
+    assert max(abs(s - t) for s, t in zip(straight, band)) <= 8, (straight, a)
 
 
 # --- text drop shadow (the Segment LCD look; see _drop_shadow_params / _render_text) ---

@@ -379,14 +379,15 @@ their MSL by `tools/generate_shader_glsl.py` and validated with
 `set_post_effect` composites a full-frame CRT look (`puikit.posteffect`) in a
 second WebGL pass (`post_effects` capability). A third canvas sits on top
 (`z-index: 2`, `pointer-events: none` so input still reaches the UI), samples
-the **UI canvas and the shader-background canvas as textures**, blends them, and
-applies bloom / scanlines / vignette / tint / glow / roll / flicker in one
-fragment shader. The UI texture is re-uploaded only when the UI actually
+the **UI canvas and the shader-background canvas as textures**, grades the UI,
+lays it over the background and draws scanlines / vignette / roll / flicker in
+one fragment shader. The UI texture is re-uploaded only when the UI actually
 re-renders (a dirty flag); the pass runs its own clock so the animated fields
 move. `reduced_motion` drops `roll`/`flicker` (the backend sends
-`PostEffect.without_motion()`), matching macOS/Windows. `bloom` is an
-approximation (a ring-sampled bright-pass halo, not the native Core Image /
-Direct2D blur) and `curvature` (barrel distortion) is not applied. The
+`PostEffect.without_motion()`), matching macOS/Windows. The colour is macOS's
+Core Image arithmetic on the UI alone ([`post_effects.md`](post_effects.md)
+§4); `bloom`'s blur is sampled (three rings of eight taps), and `curvature`
+(barrel distortion) is not applied. The
 text-only `drop_shadow` is a canvas shadow on the text ops (the macOS shadow's
 depth, blur and alpha), so an effect with nothing else opens no WebGL canvas.
 Roll and flicker stop while the page is idle, and the pass composites again

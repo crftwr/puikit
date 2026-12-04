@@ -593,23 +593,10 @@ are as they will be - reasons above that rest on measurements taken before:
   posts in the probe above. XeFM Pocket's views share one draw thread, so
   that wait holds up the other windows' frames. Find which windows draw
   while not shown, and whether they should.
-- macOS paints the post effect's scanlines, vignette and roll band into the
-  UI raster itself (AppKit's layer content filters drop custom CIFilters), so
-  every tick of a roll sweep rasterizes the whole UI again. Windows, the web
-  and Android composite the effect over a UI bitmap they keep, and a roll
-  re-runs only that composite. An overlay layer of its own under the same
-  content filters may give macOS the same shape.
-- How each backend realizes post effects at all: the web and Android run one
-  fragment shader over the kept UI surface and the background (Android's is
-  the web's, ported); Windows runs Direct2D's built-in effects over a command
-  list of the frame and paints scanlines, vignette and roll as fills on top;
-  macOS paints those into the UI raster and colors through layer content
-  filters (built-in CIFilters only). To be discussed together, weighing:
-  performance (a composite per tick of a roll or flicker; scanlines as one
-  fill per line), the look (whether all four match), and room for effects to
-  come - whether an effect reaches the background too, and whether a CRT's
-  curvature (a geometry warp, carried by the model but realized nowhere) can
-  be drawn at all.
+- Settled (xefm#1034): no backend draws the UI again for a post effect's
+  overlays - macOS and Android give them a layer of their own, Windows and
+  the web draw them over a UI bitmap they keep - and all four draw macOS's
+  look ([`post_effects.md`](post_effects.md) §4).
 
 - The Windows text shadow's heaviest frames are the ones that bring many new
   runs at once (XeFM's viewer opened the first time: 40 ms) and the one that
