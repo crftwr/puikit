@@ -43,6 +43,8 @@ PROFILE_ANDROID = CapabilityProfile(
         # one the web backend ships) on an OpenGL ES 3 surface behind the main
         # window. Textures and passes are not bound, as on the web.
         "background_shader": True,
+        # Not yet: XeFM Pocket's view has no foreground (set_foreground no-ops).
+        "foreground_shader": False,
         # set_post_effect: the app draws the main window into a texture and
         # composites the web client's CRT pass over it and the background.
         "post_effects": True,

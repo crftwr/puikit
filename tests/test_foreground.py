@@ -203,3 +203,53 @@ def test_windows_the_foreground_before_a_device_waits_for_it():
     assert be._bg_scale.budget == 0.1 and be._fg_scale.budget == 0.4
     be.set_foreground(None)
     assert be._foreground is None
+
+
+# --- web ----------------------------------------------------------------------
+
+GLSL = "vec4 puikit_bg_fragment(vec2 pos){ return vec4(0.2, 0.4, 0.6, 1.0) * 0.5; }"
+
+
+def _web():
+    import json
+    from puikit.backends.web_backend import WebBackend
+
+    class FakeServer:
+        def __init__(self):
+            self.msgs = []
+
+        def send(self, text):
+            self.msgs.append(json.loads(text))
+            return True
+
+    b = WebBackend()
+    b._server = FakeServer()
+    return b
+
+
+def test_web_sends_the_foreground_as_its_own_message():
+    b = _web()
+    assert b.capabilities.supports("foreground_shader")
+    b.set_foreground(Shader(source="msl", source_glsl=GLSL, frame_rate=30.0))
+    msg = b._server.msgs[-1]
+    assert msg["type"] == "foreground" and msg["kind"] == "shader"
+    assert msg["source"].startswith("#version 300 es") and msg["frame_rate"] == 30.0
+    assert not [m for m in b._server.msgs if m.get("type") == "background"]   # apart
+    b.set_foreground(None)
+    assert b._server.msgs[-1] == {"type": "foreground", "kind": "none"}
+
+
+def test_web_sends_the_budget_and_resends_both_on_a_reload():
+    b = _web()
+    b.set_scene_budget(background=0.1, foreground=0.4)
+    assert b._server.msgs[-1] == {"type": "budget", "background": 0.1, "foreground": 0.4}
+    b.set_foreground(Shader(source="msl", source_glsl=GLSL))
+    b._server.msgs.clear()
+    b._on_connect()
+    types = [m["type"] for m in b._server.msgs]
+    assert "foreground" in types and "budget" in types
+
+
+def test_android_does_not_claim_a_foreground_yet():
+    from puikit.backends.android_backend import PROFILE_ANDROID
+    assert not PROFILE_ANDROID.supports("foreground_shader")

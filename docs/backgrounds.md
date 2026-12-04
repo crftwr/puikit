@@ -492,7 +492,8 @@ of the UI). It is provisional in this release.
 |---|---|
 | macOS | A second `CAMetalLayer` at the top of the container (over the UI view and the post effect's layer), not opaque; its renderer clears to transparent (`MetalBackground.transparent`). Drawn with each UI frame and by its tick between them, as the background's. |
 | Windows | A second `D3DShaderBackground` on the backend's device, cleared to transparent (`transparent`), rendered before the frame's batch opens as the background's is, and drawn last with premultiplied alpha (`dc_wrap_texture_as_bitmap(premultiplied=True)`): over the UI, or over the post effect's composite and overlays when there is one. Its tick only advances its motion; the frame the tick asks for renders it. |
-| Web, Android | Not yet (the capability is off). |
+| Web | A canvas of its own over the UI (z 1) and the post effect (z 2), taking no pointer events; the client's scene module (`makeScene`, the background's too) with a premultiplied-alpha WebGL2 context that clears to transparent before each frame. A `foreground` message (the background's shape) carries the scene, a `budget` message the shares; both are sent again on a reload. |
+| Android | Not yet (`foreground_shader` off; XeFM Pocket's view has no foreground). |
 
 ## 8. Relationship to other systems
 

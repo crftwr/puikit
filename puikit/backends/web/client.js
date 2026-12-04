@@ -146,6 +146,14 @@
         if (msg.kind === "shader" || msg.kind === "graph") bg.setShader(msg);
         else bg.clear();
         break;
+      case "foreground":
+        if (msg.kind === "shader" || msg.kind === "graph") fg.setShader(msg);
+        else fg.clear();
+        break;
+      case "budget":
+        bg.setBudget(msg.background);
+        fg.setBudget(msg.foreground);
+        break;
       case "posteffect":
         setDropShadow(msg.on ? msg.drop_shadow || 0 : 0);
         if (msg.on && fx.composites(msg)) fx.setEffect(msg);
@@ -1047,10 +1055,16 @@
     return Math.max(RS.MIN, Math.min(1, Math.sqrt((allowed - a) / b)));
   }
   class ScaleCalibration {
-    constructor() { this.key = null; this.fadeIn = false; this.factor = 1; this.model = null;
+    constructor() { this.budget = RS.BUDGET; this.key = null; this.fadeIn = false; this.factor = 1; this.model = null;
       this.allowed = 0; this.cur = 1; this.measuring = false; this.frames = 0; this.samples = [];
       this.ease = null; this.doneAt = null; this.doneOpacity = 1; }
     reset() { this.key = null; this.measuring = false; this.ease = null; this.doneAt = null; }
+    setBudget(b) {
+      b = Math.max(0.01, Math.min(1, +b || RS.BUDGET));
+      if (b === this.budget) return;
+      this.budget = b;
+      if (this.key !== null) this.key = ":";     // no scene's key: measured again
+    }
     get pending() { return this.key === null; }
     begin(key, fadeIn, now, adaptive = true) {
       if (key === this.key) return;
@@ -1078,7 +1092,7 @@
     record(ms, rate, now, fraction) {
       if (!this.measuring) return false;
       this.frames += 1;
-      this.allowed = RS.BUDGET * 1000 / Math.max(1, rate);
+      this.allowed = this.budget * 1000 / Math.max(1, rate);
       if (ms === null || this.frames <= RS.WARM) {
         if (!this.samples.length && this.frames >= RS.GIVE_UP) return this.decide(this.cur, now);
         return false;
@@ -1127,7 +1141,10 @@
     }
   }
 
-  const bg = (function () {
+  // One scene on one canvas: the background (behind the UI) or the foreground
+  // (over everything, the post effect included: cleared to transparent, its
+  // premultiplied colour composited by the page, taking no pointer events).
+  function makeScene(canvas, transparent) {
     let gl = null, buf = null;
     let prog = null, loc = {}, graph = null;
     let current = null, rafId = 0;
@@ -1149,8 +1166,8 @@
       if (gl) return gl;
       // preserveDrawingBuffer so the post-effect pass can sample this canvas as
       // a texture (its content would otherwise be cleared after compositing).
-      gl = bgCanvas.getContext("webgl2", {
-        premultipliedAlpha: false, antialias: false, preserveDrawingBuffer: true,
+      gl = canvas.getContext("webgl2", {
+        premultipliedAlpha: transparent, antialias: false, preserveDrawingBuffer: true,
       });
       if (gl) {
         buf = gl.createBuffer();
@@ -1206,8 +1223,8 @@
       seed = Math.floor(Math.random() * 65536); seedPrev = seed; seedMix = 1; reseedOwed = false;
       current.id = (current.id || 0) + Math.random();
       scaleCal.reset();          // measured again, faded in
-      bgCanvas.style.opacity = "0";
-      bgCanvas.style.display = "block";
+      canvas.style.opacity = "0";
+      canvas.style.display = "block";
       activity.note();
       wake();
     }
@@ -1215,7 +1232,7 @@
     function clear() {
       current = null;
       if (gl) drop();
-      bgCanvas.style.display = "none";
+      canvas.style.display = "none";
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     }
 
@@ -1241,18 +1258,26 @@
     // same composite.
     function draw(f = 1) {
       const [w, h, scale] = canvasSize();
-      if (bgCanvas.width !== w || bgCanvas.height !== h) {
-        bgCanvas.width = w;
-        bgCanvas.height = h;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
       }
       const lw = w * f, lh = h * f;
       const px = Math.max(0.5, lw - (f < 1 ? 0.5 : 0)), py = Math.max(0.5, lh - (f < 1 ? 0.5 : 0));
       const cw = window.innerWidth * w / px, ch = window.innerHeight * h / py;
-      bgCanvas.style.width = cw + "px";
-      bgCanvas.style.height = ch + "px";
-      bgCanvas.style.top = (window.innerHeight - ch) + "px";
+      canvas.style.width = cw + "px";
+      canvas.style.height = ch + "px";
+      canvas.style.top = (window.innerHeight - ch) + "px";
       shownPart = [px / w, py / h];
       const opacity = current.opacity * smooth(fade);
+      if (transparent) {
+        // Nothing of the last frame stays: what the scene leaves (alpha 0, or
+        // discarded) shows what is under it.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, w, h);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
       if (graph) {
         graph.draw(w, h, {
           time: clock, opacity, ink: current.ink, seed, seedPrev,
@@ -1308,7 +1333,7 @@
              current.adaptive !== false);
       }
       const op = scaleCal.opacity(sec);
-      if (op !== shownOpacity) { shownOpacity = op; bgCanvas.style.opacity = String(op); }
+      if (op !== shownOpacity) { shownOpacity = op; canvas.style.opacity = String(op); }
       const f = scaleCal.fraction(sec);
       const changing = scaleCal.measuring || Math.abs(f - scaleCal.factor) > 1e-4;
       // Due once the interval less half a tick has passed: the tick nearest
@@ -1337,6 +1362,8 @@
 
     return {
       setShader, clear,
+      // Its share of the GPU (Backend.set_scene_budget): measured again.
+      setBudget(b) { scaleCal.setBudget(b); wake(); },
       // Whether the canvas changed since the last call (the post effect asks).
       takeDrawn() { const d = drew; drew = false; return d; },
       // The part of the canvas the scene is in (bottom left), and how much of
@@ -1344,7 +1371,18 @@
       get part() { return shownPart; },
       get opacity() { return shownOpacity; },
     };
-  })();
+  }
+
+  const bg = makeScene(bgCanvas, false);
+
+  // The foreground's canvas: over the UI (z 1) and the post effect (z 2).
+  const fgCanvas = document.createElement("canvas");
+  Object.assign(fgCanvas.style, {
+    position: "fixed", left: "0", top: "0", zIndex: "3", display: "none",
+    pointerEvents: "none",
+  });
+  document.body.appendChild(fgCanvas);
+  const fg = makeScene(fgCanvas, true);
 
   // --- WebGL post effect (CRT / phosphor) --------------------------------
   //
