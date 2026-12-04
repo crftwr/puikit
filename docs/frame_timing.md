@@ -472,6 +472,30 @@ to 8.1-8.4 ms. The window's own frames (macOS, Windows), the page (web) and
 the emulator's screen show the scene rising out of the backdrop over about
 0.4 s with no jump in placement or scale.
 
+### Rows as blocks (`DrawContext.draw_block`, December 2026)
+
+TerminalView replayed each row's recorded calls through the context, a call
+per run every frame, and on the web and Android every one of those calls was
+serialized again in `present`. With the rows drawn as blocks (`rendering_system.md`,
+*Blocks*), a terminal running a TUI editor, keys every 30 ms, per output (p50):
+
+| | before | blocks |
+|---|---|---|
+| Windows (VMware guest): the rows' drawing / output to shown | 5.5 / 18.9 ms | 1.7-1.8 / 15.3 ms |
+| macOS (Tart guest): the rows' drawing | 2.2-2.3 ms | 1.2-1.3 ms |
+| Android (emulator): `Panel.render` / `present` / output to shown | 10.1-10.4 / 4.0 / 30-31.5 ms | 4.4 / 1.3 / 22 ms |
+
+XeFM's file list (already replaying its rows) on the web: `Panel.render` 5.7
+-> 5.0-5.2 ms, a frame 3.5 -> 1.8 KB. Windows' render thread drew these frames
+in about 1 ms, so the design's atlas and replayed command lists for blocks are
+not built.
+
+Checking keys (`PUIKIT_BLOCK_CHECK=1`) over a scrolling terminal found rows
+drawn two ways depending on where they were: the fills memory kept the last
+256 fills, so the view's ground fill was pushed out by the rows' and text far
+down no longer knew it sat on it (a second coat behind it on a translucent
+surface). Large fills are now kept apart.
+
 ### Things that did not help
 
 - **Moving a scroll's pixels instead of drawing them.** Lines the old list

@@ -155,7 +155,7 @@ try:
 except ImportError:  # pragma: no cover - older/partial PyObjC
     CAMetalLayer = None
     CATransaction = None
-from ..backend import Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute, WindowHandle, WindowStyle, _run_tick_callbacks, is_transparent
+from ..backend import Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute, WindowHandle, WindowStyle, _block_commands, _moved_command, _run_tick_callbacks, is_transparent
 from ..capability import PROFILE_GUI_DESKTOP, CapabilityProfile
 from ..image import is_raster, source_key
 from ._image_cache import MISS, ImageCache
@@ -3279,6 +3279,16 @@ class MacOSBackend(Backend):
 
     def draw_text(self, x: int, y: int, text: str, style: Style = DEFAULT_STYLE) -> None:
         self._back.append(("text", x, y, text, style))
+
+    def draw_block(self, block: Any, x: float, y: float) -> None:
+        """A recorded block (DrawContext.draw_block): the display-list commands
+        its calls make, made once with the block at the origin (so they are
+        exactly what those calls put on the list, flow text joined and all),
+        then put on the list moved to (x, y) in one pass."""
+        cmds = block.backend_data.get("mac")
+        if cmds is None:
+            cmds = block.backend_data["mac"] = _block_commands(self, block)
+        self._back.extend([_moved_command(c, x, y) for c in cmds])
 
     def draw_box(
         self,

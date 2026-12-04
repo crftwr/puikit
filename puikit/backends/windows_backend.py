@@ -49,7 +49,7 @@ from ._bg_seed import SceneSeed
 from ._d3d_shader import HAVE_D3D_SHADER, D3DShaderBackground
 from ._render_scale import ScaleCalibration
 from ..background import Shader, Wallpaper
-from ..backend import (
+from ..backend import (_block_commands, _moved_command, 
     Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute,
     WindowHandle, WindowStyle, _run_tick_callbacks, is_transparent,
 )
@@ -2422,6 +2422,16 @@ class WindowsBackend(Backend):
                     self._back[-1] = ("text", px, py, ptext + text, pstyle)
                     return
         self._back.append(("text", x, y, text, style))
+
+    def draw_block(self, block: Any, x: float, y: float) -> None:
+        """A recorded block (DrawContext.draw_block): the display-list commands
+        its calls make, made once with the block at the origin (so they are
+        exactly what those calls put on the list, flow text joined and all),
+        then put on the list moved to (x, y) in one pass."""
+        cmds = block.backend_data.get("win")
+        if cmds is None:
+            cmds = block.backend_data["win"] = _block_commands(self, block)
+        self._back.extend([_moved_command(c, x, y) for c in cmds])
 
     def draw_box(
         self, x: int, y: int, w: int, h: int, style: Style = DEFAULT_STYLE, hints: dict[str, Any] | None = None
