@@ -47,6 +47,12 @@ while the thread is idle starts at once, so a single key press waits no
 longer than before; requests that arrive during a frame fold into one more
 frame of the newest list.
 
+Measured again in December 2026, with the rest of xefm#1034 in: the same as
+the UI thread when the frame is light, and well ahead when it is heavy (a
+terminal under a shadowed theme: update to render end p50 26 against 40 ms,
+no frame skipped against 7-10 %; [`frame_timing.md`](frame_timing.md) §3,
+*Where the pixels are made*).
+
 `PUIKIT_RENDER_THREAD=1` turns it on, `0` off. Unset, it is on only on a
 free-threaded Python, where the two threads really run at the same time; on
 a GIL build they would take turns at the interpreter. The choice is made
