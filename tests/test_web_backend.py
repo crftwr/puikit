@@ -6,6 +6,7 @@ is exercised both ways, headless.
 """
 
 import base64
+import dataclasses
 import hashlib
 import json
 import os
@@ -273,7 +274,10 @@ def test_shader_background_capability_and_message():
     assert msg["source"].startswith("#version 300 es")  # GLSL ES 3.00 prelude prepended
     assert msg["speed"] == 2.0
     assert msg["idle"] == "freeze"                       # Shader's default rest
+    assert msg["adaptive_scale"] is True                 # measured by default
     assert msg["ink"][0] == pytest.approx(90 / 255)
+    b.set_background(dataclasses.replace(sh, adaptive_scale=False))
+    assert [m for m in b._server.msgs if m.get("type") == "background"][-1]["adaptive_scale"] is False
     # A scene with no web (GLSL) translation clears — nothing to render on web.
     b.set_background(Shader(source="msl", source_hlsl="hlsl"))
     assert b.has_wallpaper is False

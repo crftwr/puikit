@@ -589,6 +589,12 @@ class Shader:
     pixel_density: float = 0.0
     #: The scene's name for diagnostics: a GPU failure report names it. Never drawn.
     label: str = ""
+    #: Whether the backend may render the scene at a fraction of its scale to
+    #: keep it within its share of the GPU (``_render_scale``: measured when it
+    #: is set, a quarter of the GPU's time). ``False`` for a scene that breaks
+    #: when softened - fine lines, text, a pixel pattern: it always renders at
+    #: its own ``resolution_scale`` / ``pixel_density``, whatever it costs.
+    adaptive_scale: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "frame_rate", max(0.0, float(self.frame_rate or 0.0)))

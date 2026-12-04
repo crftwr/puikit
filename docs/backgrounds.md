@@ -240,6 +240,18 @@ renderer also reuses its last texture whenever nothing the shader sees has
 changed (the clock, the fade, the seeds, the size) — so a key press or a scroll
 over a parked or capped background does not pay for a scene.
 
+### 3.3a Its share of the GPU, and `adaptive_scale`
+
+When a scene is set (at start, on a theme switch) and after the window settles
+at a new size, the backend measures it as it fades in and keeps the largest
+fraction of its scale whose frames, at the rate it is drawn, take at most a
+quarter of the GPU's time ([`frame_timing.md`](frame_timing.md) §3, "The
+background's scale"). The fraction changes without steps and nothing is
+rebuilt when it does. A scene that breaks when softened - fine lines, a pixel
+pattern, text - sets `adaptive_scale=False`: it is not measured and always
+renders at its own `resolution_scale` / `pixel_density`, shown at once,
+whatever it costs. A post effect is never part of this budget.
+
 ### 3.4 Compiling on Windows
 
 fxc (`d3dcompiler_47`) inlines every call, so a ray-marched scene takes it

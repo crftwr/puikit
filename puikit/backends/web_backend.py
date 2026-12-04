@@ -1242,6 +1242,9 @@ class WebBackend(Backend):
             # a client that parks the animation honours it.
             "idle": "fade" if bg.fades_when_idle else "freeze",
             "frame_rate": float(bg.frame_rate),
+            # Whether the client may render it at a fraction of its scale
+            # (Shader.adaptive_scale); a client that does not know it measures.
+            "adaptive_scale": bool(getattr(bg, "adaptive_scale", True)),
         }
 
     def _shader_program(self) -> str | None:
