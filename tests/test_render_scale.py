@@ -107,3 +107,32 @@ def test_restart_measures_again_from_the_start():
         t += 0.033
         cal.record(VM_PELAGIC(cal.fraction(t)), 30, t)
     assert abs(cal.factor - ((8.333 - 1.5) / 24.0) ** 0.5) < 0.01
+
+
+# --- Shader.adaptive_scale --------------------------------------------------
+
+def test_a_scene_that_is_not_adaptive_is_not_measured_and_shows_at_once():
+    cal = ScaleCalibration()
+    cal.reset()
+    cal.begin(("scene", 800, 600), fade_in=True, now=0.0, adaptive=False)
+    assert not cal.pending and not cal.measuring
+    assert cal.fraction(0.0) == 1.0 and cal.opacity(0.0) == 1.0
+    assert cal.record(25.0, 30, 0.1) is False          # nothing to decide
+    assert cal.fraction(0.1) == 1.0
+
+
+def test_an_adaptive_scene_after_one_that_is_not_is_measured_again():
+    cal = ScaleCalibration()
+    cal.begin(("fixed", 800, 600), fade_in=True, now=0.0, adaptive=False)
+    cal.begin(("soft", 800, 600), fade_in=True, now=1.0)
+    assert cal.measuring and cal.fraction(1.0) == MIN_FRACTION
+
+
+def test_the_shader_field_is_additive():
+    import dataclasses
+    from puikit.background import Shader
+    old = Shader("src", 0.6, 0.7, (1, 2, 3), (4, 5, 6), 0.5, "hlsl", "glsl")
+    assert old.adaptive_scale is True                   # old positional arity binds
+    assert Shader(**dataclasses.asdict(old)) == old
+    assert dataclasses.replace(old, speed=1.0).adaptive_scale is True
+    assert dataclasses.fields(Shader)[-1].name == "adaptive_scale"   # appended last

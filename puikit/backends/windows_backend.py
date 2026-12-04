@@ -4291,7 +4291,8 @@ class WindowsBackend(Backend):
             self._bg_size_seen, self._bg_size_since = size, now
         if now - self._bg_size_since >= _BG_SCALE_SETTLE and d3d.settled:
             # A new scene fades in as it is measured; a new size keeps showing.
-            cal.begin((id(bg), size), fade_in=cal.pending or cal.key[0] != id(bg), now=now)
+            cal.begin((id(bg), size), fade_in=cal.pending or cal.key[0] != id(bg), now=now,
+                      adaptive=getattr(bg, "adaptive_scale", True))
         self._bg_opacity = cal.opacity(now)
         if cal.pending:
             return None                    # not measurable yet: the backdrop alone

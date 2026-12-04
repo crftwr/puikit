@@ -101,9 +101,17 @@ class ScaleCalibration:
     def measuring(self) -> bool:
         return self._measuring
 
-    def begin(self, key: object, fade_in: bool, now: float) -> None:
-        """Measure again when ``key`` (the scene, the size) is new."""
+    def begin(self, key: object, fade_in: bool, now: float, adaptive: bool = True) -> None:
+        """Measure again when ``key`` (the scene, the size) is new. A scene that
+        is not ``adaptive`` (``Shader.adaptive_scale``) is not measured: it
+        renders whole, shown at once."""
         if key == self.key:
+            return
+        if not adaptive:
+            self.key, self.fade_in = key, False
+            self._measuring, self._ease, self._done_at = False, None, None
+            self.factor = self._current = 1.0
+            self.model = None
             return
         start = self.fraction(now)
         self.key, self.fade_in = key, fade_in
