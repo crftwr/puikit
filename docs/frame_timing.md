@@ -70,16 +70,25 @@ The same contract on every backend, each in its own means:
 
 **Where they differ, and why** - a difference without a reason is a bug:
 
-- **Which thread rasterizes.** macOS draws on the UI thread, in `present()`:
-  a render thread of its own was measured (section 3) and was slower - 18-22
-  ms update to raster against 15-16, and 46-69 against 23-24.5 under
-  Shinagawa. Windows
-  draws on a render thread of its own only in free-threaded builds: with the
-  GIL, two Python threads take turns, and the hand-over costs more than it
-  frees. The web page draws in the browser, another process by nature.
-  Android builds the list on a Python thread of its own (the main thread
-  must never wait for the GIL) and draws on a draw thread of its own into a
-  `SurfaceView` (XeFM Pocket's `PocketView`).
+- **Where the pixels are made.** On every backend the UI thread builds the
+  display list and the pixels are made somewhere else; what differs is where
+  the boundary lies (section 3, *Where the pixels are made*):
+  - macOS: the UI thread replays the list into the context AppKit hands
+    `drawRect_`, which records (`kCGContextTypeDisplayList`) and does not
+    paint; Core Animation turns the record into pixels on the GPU, on neither
+    the app's CPU nor WindowServer's. Painting it ourselves, on a render
+    thread or on the UI thread into an IOSurface, gives that up: 1.4-3.5
+    times the raster time.
+  - Windows: in free-threaded builds a render thread replays the list into
+    Direct2D, which hands it to the GPU; the UI thread only builds the list.
+    With the GIL the UI thread does both: two Python threads would take
+    turns.
+  - The web: the page draws in the browser, another process by nature; a
+    sender thread takes the frame off the UI thread.
+  - Android: the list is built on a Python thread of its own (the main
+    thread must never wait for the GIL) and drawn on a draw thread of its
+    own into a `SurfaceView` (XeFM Pocket's `PocketView`), whose GPU work is
+    Android's own render thread.
 - **When drawing starts.** At once everywhere, and a frame drawn before the
   next composite replaces the one before it: every backend draws
   speculatively, ahead of the display. The difference is how deep the queue
@@ -216,7 +225,8 @@ held, but the frame starts late.
 The render-thread variants (code kept on the local branch
 `mac-render-thread-experiment`) freed the UI thread completely (frames put
 off for input: 0-3 per run instead of 30-130), but a raster on the thread cost
-12-16 ms against 9-10 ms on the main thread. A bitmap handed to the layer is
+12-16 ms against 9-10 ms on the main thread (why, found later: section 3,
+*Where the pixels are made*). A bitmap handed to the layer is
 copied on the next draw (copy-on-write); IOSurfaces avoid the copy, but with
 two or three surfaces in turn the one being drawn is frames behind, so a
 scroll redraws it whole almost every frame (584 of 608). Worth another look
@@ -525,6 +535,53 @@ drawn two ways depending on where they were: the fills memory kept the last
 down no longer knew it sat on it (a second coat behind it on a translucent
 surface). Large fills are now kept apart.
 
+### Where the pixels are made (December 2026)
+
+Each backend's frame with and without a thread of its own for the pixels,
+once the rest of this work was in. Free-threaded 3.15t, a key every 30 ms,
+two runs each; the background's scale pinned at 0.4 and not measured, so the
+same work is drawn either way (measuring it waits for the GPU, on the UI
+thread where there is no render thread).
+
+**Windows** (VMware ARM64 guest; update to render end):
+
+| | render thread | UI thread |
+|---|---|---|
+| XeFM, no background | 6.3-6.6 / 7.7-14.6 ms | 5.9-6.1 / 7.4-9.8 ms |
+| XeFM, Shinagawa | 8.0-8.1 / 9.3-9.7 ms | 11.2 / 12.9-13.3 ms |
+| XeFM, Pelagic (still) | 7.9-8.0 / 9.1-9.8 ms | 11.7-13.8 / 13.8-21.5 ms |
+| terminal, no background | 15.7-17.7 / 17.8-24.4 ms | 14.8-14.9 / 18.6-19.0 ms |
+| terminal, Shinagawa (shader, shadow) | 26.2-26.4 / 32.8-32.9 ms, 0 % skipped | 37.5-42.0 / 58.9-62.3 ms, 7-10 % skipped |
+
+The same when the frame is light; when it is heavy (a shadow takes up to
+21-24 ms a frame) the UI thread drawing it holds input and output alike: it
+handled about 430 updates against 535. The render thread stays.
+
+**macOS** (Tart VM; key or update to raster end, and the raster):
+
+| | render thread, IOSurfaces | UI thread, IOSurfaces | UI thread, AppKit (shipped) |
+|---|---|---|---|
+| XeFM, no background | 11.0-11.8 ms; raster 6.2-6.8 | 10.5-11.2 ms; 6.1-6.4 | 9.0-10.0 ms; 3.8-4.2 |
+| XeFM, Shinagawa | 21.8-22.7 ms; 16.6-17.2 | 27.5-28.7 ms; 16.4-17.2 | 11.4-11.9 ms; 4.7 |
+| terminal, no background | 15.6-17.5 ms; 12.0-13.8 | 16.1-16.8 ms; 12.5-13.2 | 13.7-14.3 ms; 8.9-9.6 |
+| terminal, Shinagawa | 50-57 ms; 32.6-35.5 | 52.6-53.8 ms; 30.0-31.1 | 21-22 ms; 9.6-10.0 |
+
+The thread does not matter, the target does: an IOSurface (a
+`CGBitmapContext`) is painted on the CPU, while the context AppKit hands
+`drawRect_` is a `kCGContextTypeDisplayList` that only records. The IOSurface
+was as slow in sRGB, device RGB or the window's space, as RGBA or BGRA, and
+in memory CoreGraphics allocated itself (its own row alignment); at scale 1
+instead of 2 its raster halved (Shinagawa 17.7 -> 9.3 ms), so the cost is the
+pixels. WindowServer's CPU time over the 20 s of keys was the same either way
+(no background 0.89-0.98 s, Shinagawa 1.63-1.74, Pelagic 1.28-1.42) while the
+app's own differed by about 11 ms a frame (Shinagawa 9.2 against 15.5-15.9 s):
+the record becomes pixels on the GPU. So macOS already draws on another
+"thread" - the GPU, through Core Animation - and its boundary is AppKit's
+(the record is made in `drawRect_`, on the main thread). The experiment is on
+the local branch `mac-render-thread-remeasure` (`PUIKIT_MAC_RENDER_THREAD=1`
+or `sync`; `PUIKIT_MAC_RT_SPACE`, `_MEM`, `_FMT`, `_SCALE`;
+`PUIKIT_MAC_CTX_LOG` writes what each context is).
+
 ### Things that did not help
 
 - **Moving a scroll's pixels instead of drawing them.** Lines the old list
@@ -582,8 +639,6 @@ surface). Large fills are now kept apart.
 To be judged again at the end of this work (xefm#1034), when the backends
 are as they will be - reasons above that rest on measurements taken before:
 
-- Whether Windows' render thread still pays, against drawing on the UI
-  thread.
 - Android's one buffer a refresh, on a real device: there a frame's GPU work
   is cheap, and posting every frame as it arrives may show the newest one a
   little sooner (the paced one waits for the refresh to start drawing).
@@ -593,23 +648,26 @@ are as they will be - reasons above that rest on measurements taken before:
   posts in the probe above. XeFM Pocket's views share one draw thread, so
   that wait holds up the other windows' frames. Find which windows draw
   while not shown, and whether they should.
-- macOS paints the post effect's scanlines, vignette and roll band into the
-  UI raster itself (AppKit's layer content filters drop custom CIFilters), so
-  every tick of a roll sweep rasterizes the whole UI again. Windows, the web
-  and Android composite the effect over a UI bitmap they keep, and a roll
-  re-runs only that composite. An overlay layer of its own under the same
-  content filters may give macOS the same shape.
-- How each backend realizes post effects at all: the web and Android run one
-  fragment shader over the kept UI surface and the background (Android's is
-  the web's, ported); Windows runs Direct2D's built-in effects over a command
-  list of the frame and paints scanlines, vignette and roll as fills on top;
-  macOS paints those into the UI raster and colors through layer content
-  filters (built-in CIFilters only). To be discussed together, weighing:
-  performance (a composite per tick of a roll or flicker; scanlines as one
-  fill per line), the look (whether all four match), and room for effects to
-  come - whether an effect reaches the background too, and whether a CRT's
-  curvature (a geometry warp, carried by the model but realized nowhere) can
-  be drawn at all.
+- Post effects. Today the web and Android run one fragment shader over the
+  kept UI surface and the background (Android's is the web's, ported);
+  Windows runs Direct2D's built-in effects over a command list of the frame
+  and paints scanlines, vignette and roll as fills on top; macOS paints
+  those into the UI raster and colors through layer content filters
+  (built-in CIFilters only), so every tick of a roll records the whole UI
+  again and the GPU paints it again. Decided (December 2026):
+  - An effect never rewrites the UI's pixels: it is composited over them.
+  - The backends look as alike as they can; an effect can be made to reach
+    the UI alone, or the background too.
+  - Room for effects to come (a CRT's curvature, block noise), but not at a
+    cost in performance: where an effect would cost, its variety gives way.
+  - macOS: the UI's pixels are made by Core Animation on the GPU, out of the
+    app's reach (custom CIFilters are dropped there), and painting them
+    ourselves costs 1.4-3.5 times (section 3). So scanlines, vignette, roll
+    and flicker become layers of their own over the UI (a tiled stripe, a
+    gradient, a band moved and an opacity varied by Core Animation), and an
+    effect on the UI's own pixels (curvature, block noise) is drawn within
+    what CoreGraphics does while the UI is drawn, or with a built-in
+    CIFilter if one serves - not as a post effect.
 
 - The Windows text shadow's heaviest frames are the ones that bring many new
   runs at once (XeFM's viewer opened the first time: 40 ms) and the one that
@@ -626,6 +684,17 @@ are as they will be - reasons above that rest on measurements taken before:
   make most of the remaining skips.
 
 ## 5. Measuring: pitfalls met
+
+- **On macOS, `drawRect_`'s time is a record's, not a raster's.** AppKit's
+  context records (`kCGContextTypeDisplayList`); the pixels are made later on
+  the GPU. Compare it only with another path that records, or count CPU time
+  of the app and WindowServer around it.
+- **The Tart guest gives the bench no screen-recording permission**:
+  `CGDisplayStreamCreate` returns nothing. Polling the window's own pixels
+  (`CGWindowListCreateImage`, two one-pixel columns) took 9 ms a poll and
+  tripled WindowServer's CPU time - too coarse and too heavy to time a frame
+  to the screen. On real hardware, allow screen recording once and use the
+  display stream.
 
 - **Screen recording in the guest slows the frame it records** (Windows:
   raster 8.8 -> 12 ms with ffmpeg ddagrab). Measure from logs.
