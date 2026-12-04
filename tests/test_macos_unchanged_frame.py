@@ -55,7 +55,7 @@ def test_a_change_in_what_the_frame_is_painted_with_draws_it():
     assert b._frame_unchanged(old, list(old))       # and only once
 
 
-@pytest.mark.parametrize("state", ["first", "animation", "effect"])
+@pytest.mark.parametrize("state", ["first", "animation", "effect changed"])
 def test_what_is_not_in_the_list_draws_it(state):
     b = _backend()
     old = _screen(["a"])
@@ -65,5 +65,15 @@ def test_what_is_not_in_the_list_draws_it(state):
     elif state == "animation":
         b._animations = {1: object()}
     else:
-        b._post_effect = object()
+        b._post_effect = object()       # a new effect (its text shadow is painted)
     assert not b._frame_unchanged(old, list(old) or _screen(["a"]))
+
+
+def test_a_post_effect_on_does_not_redraw_an_unchanged_frame():
+    """Its moving parts (roll, scanlines) are in a layer of their own over the UI,
+    so an effect that stays the same does not make every frame draw."""
+    b = _backend()
+    b._post_effect = object()
+    old = _screen(["a"])
+    _settled(b, old)
+    assert b._frame_unchanged(old, list(old))
