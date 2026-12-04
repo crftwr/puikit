@@ -221,3 +221,57 @@ def test_while_text_arrives_the_block_is_built_and_after_it_is_replayed():
     panel.render()
     panel.render()
     assert backend.blocks >= 1 and w.builds == 3
+
+
+def test_the_check_finds_a_key_that_leaves_something_out(monkeypatch, caplog):
+    import puikit.panel as pm
+    monkeypatch.setattr(pm, "BLOCK_CHECK", 1)
+    monkeypatch.setattr(pm, "_block_check_reported", set())
+
+    class Forgetful(Widget):
+        colour = BLUE
+
+        def draw(self, ctx):
+            # The colour is left out of the key.
+            ctx.draw_block("row", 0, 0, (6, 1),
+                           lambda b: b.fill_rect(0, 0, 6, 1, Style(bg=self.colour)))
+    backend = Recording(width=20, height=8)
+    panel = Panel(backend)
+    w = Forgetful()
+    panel.add(w, x=0, y=0, w=10, h=3)
+    panel.render()
+    w.colour = RED
+    backend.calls.clear()
+    with caplog.at_level("WARNING", logger="puikit.panel"):
+        panel.render()
+    assert "leaves out something" in caplog.text and "Forgetful" in caplog.text
+    assert ("fill", 0, 0, 6, 1, RED) in backend.calls     # drawn right all the same
+
+
+def test_the_check_is_quiet_for_a_good_key(monkeypatch, caplog):
+    import puikit.panel as pm
+    monkeypatch.setattr(pm, "BLOCK_CHECK", 1)
+    monkeypatch.setattr(pm, "_block_check_reported", set())
+    backend, panel, w = _panel(ROWS)
+    with caplog.at_level("WARNING", logger="puikit.panel"):
+        for _ in range(3):
+            panel.render()
+    assert "leaves out" not in caplog.text
+
+
+def test_a_ground_fill_is_not_pushed_out_by_many_small_ones():
+    # A terminal fills its ground, then a fill per row: hundreds of them.
+    # Text far down is still known to sit on the ground (no second coat).
+    seen = []
+
+    class Ground(Widget):
+        def draw(self, ctx):
+            ctx.fill_rect(0, 0, 12, 6, Style(bg=BLUE))
+            for i in range(400):
+                ctx.fill_rect(0, (i % 6), 1, 1, Style(bg=RED))
+            seen.append(ctx._painted_under(5, 5, BLUE))
+    backend = Recording(width=20, height=8)
+    panel = Panel(backend)
+    panel.add(Ground(), x=0, y=0, w=12, h=6)
+    panel.render()
+    assert seen == [True]

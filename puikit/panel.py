@@ -7,7 +7,9 @@ chains so widget code never branches on TUI/GUI.
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -162,9 +164,21 @@ _STYLE_MEMO_MAX = 4096
 #: drawn over them (DrawContext._painted_under); a viewer's bars and a page of
 #: code rows fit, and a pathological widget only loses the automatic case.
 _FILL_MEMORY = 256
+#: Large fills (a quarter of the context or more) kept apart (_note_fill).
+_BIG_FILL_MEMORY = 16
 #: Blocks a Panel keeps recorded (DrawContext.draw_block), the least recently
 #: drawn dropped first: a few screens of rows.
 _BLOCK_MEMORY = 4096
+#: Checking blocks' keys (PUIKIT_BLOCK_CHECK=N): every Nth time a recorded
+#: block is drawn, its build runs again and what it draws is compared with the
+#: recording; 0 (the default) never. A difference means the key leaves out
+#: something the drawing depends on: it is logged once per widget class and
+#: the block recorded afresh. For development - each check costs a build.
+try:
+    BLOCK_CHECK = max(0, int(os.environ.get("PUIKIT_BLOCK_CHECK", "0") or 0))
+except ValueError:
+    BLOCK_CHECK = 0
+_block_check_reported: set = set()
 
 #: Least opacity a *mark* -- a selection, a search hit -- keeps over a scene
 #: (DrawContext.fill_mark). At the surface opacity the scene shows through a
@@ -192,6 +206,22 @@ def _auto_ink_target(attr: TextAttribute) -> float:
     if attr & TextAttribute.BOLD:
         return LC_LARGE
     return LC_BODY
+
+
+def _report_stale_block(widget: Any, key: Any, kept: "_Block", fresh: "_Block") -> None:
+    """A recorded block whose build now draws something else (BLOCK_CHECK):
+    say so once per widget class, with the first call that differs."""
+    name = type(widget).__name__ if widget is not None else "Panel"
+    if name in _block_check_reported:
+        return
+    _block_check_reported.add(name)
+    first = next(((a, b) for a, b in zip(kept.ops, fresh.ops) if a != b),
+                 (kept.ops[len(fresh.ops):len(fresh.ops) + 1] or None,
+                  fresh.ops[len(kept.ops):len(kept.ops) + 1] or None))
+    logging.getLogger(__name__).warning(
+        "draw_block: a block of %s drew differently from its recording - its key %r "
+        "leaves out something the drawing depends on (first difference: %r, now %r)",
+        name, key, first[0], first[1])
 
 
 def _widget_blocks(widget: Any, panel: "Panel") -> "dict | None":
@@ -379,6 +409,7 @@ class DrawContext:
         # its own units: a text run drawn over one of them with that same bg is
         # over_fill without the widget saying so (see draw_text).
         self._fills: list[tuple[float, float, float, float, Any]] = []
+        self._big_fills: list[tuple[float, float, float, float, Any]] = []
 
     def _text_style(self, style: Style, ink: bool = True, over_fill: bool = False) -> Style:
         """Resolve a Style for drawing/measuring *text*: the shared `_resolve`
@@ -458,15 +489,33 @@ class DrawContext:
         veil = self._ink_veil()
         return 1.0 if veil is None else veil[0]
 
+    def _note_fill(self, x0: float, y0: float, x1: float, y1: float, bg: Any) -> None:
+        """Remember a flat fill for _painted_under. A large one - a quarter of
+        the context or more: a page, a pane's ground - is kept apart, so the
+        many small fills after it (a terminal's rows) never push it out: a row
+        far down was else judged not on its ground, and its text drew a second
+        coat of the ground's colour behind it on a translucent surface."""
+        rect = self._rect
+        if (x1 - x0) * (y1 - y0) * 4 >= rect.w * rect.h > 0:
+            fills = self._big_fills
+            if len(fills) >= _BIG_FILL_MEMORY:
+                del fills[0]
+        else:
+            fills = self._fills
+            if len(fills) >= _FILL_MEMORY:
+                del fills[0]
+        fills.append((x0, y0, x1, y1, bg))
+
     def _painted_under(self, x: float, y: float, bg: Any) -> bool:
         """Whether a fill of ``bg`` this context painted lies under a text run
         starting at (x, y): a widget that fills a bar or a code row and then draws
         its text with the same bg (the common way to say "this text sits on
         that") need not also pass ``over_fill``."""
         cy = y + 0.5
-        for x0, y0, x1, y1, color in reversed(self._fills):
-            if color == bg and x0 <= x < x1 and y0 <= cy < y1:
-                return True
+        for fills in (self._fills, self._big_fills):
+            for x0, y0, x1, y1, color in reversed(fills):
+                if color == bg and x0 <= x < x1 and y0 <= cy < y1:
+                    return True
         return False
 
     def _ink_veil(self) -> "tuple[float, Color] | None":
@@ -1222,9 +1271,7 @@ class DrawContext:
         # the keyword (a test double, another app's) keeps working.
         resolved_bg = style.bg
         if resolved_bg is not None and not is_transparent(resolved_bg) and w > 0 and h > 0:
-            if len(self._fills) >= _FILL_MEMORY:
-                del self._fills[0]
-            self._fills.append((x, y, x + w, y + h, resolved_bg))
+            self._note_fill(x, y, x + w, y + h, resolved_bg)
         if opacity is None or getattr(self._backend, "surface_opacity", 1.0) >= 1.0:
             self._backend.fill_rect(
                 self._rect.x + x, self._rect.y + y, w, h, self._resolve(style)
@@ -1248,7 +1295,8 @@ class DrawContext:
         animation or a clip left open make it a block built every time. ``size`` is the
         block's extent. ``key`` names its content: two calls with equal keys
         (from this widget, under the same theme and sizes) must draw the same
-        thing, so everything the drawing depends on belongs in it. Colours,
+        thing, so everything the drawing depends on belongs in it (and it
+        must be hashable; one that is not is built every time). Colours,
         styles, fonts and sizes may mix freely within a block.
 
         What is drawn is always what ``build`` would draw there; a backend
@@ -1273,7 +1321,11 @@ class DrawContext:
             build(_BlockPen(self, x, y))
             return
         full = (self._background, self._translucent, key)
-        block = blocks.pop(full, None)
+        try:
+            block = blocks.pop(full, None)
+        except TypeError:                      # a key that cannot be one
+            build(_BlockPen(self, x, y))
+            return
         if block is not None and not block.replayable:
             blocks[full] = block
             build(_BlockPen(self, x, y))
@@ -1283,6 +1335,13 @@ class DrawContext:
             block = self._record_block(x, y, w, h, build)
             if len(blocks) >= _BLOCK_MEMORY:
                 del blocks[next(iter(blocks))]
+        elif BLOCK_CHECK:
+            panel._block_draws += 1
+            if panel._block_draws % BLOCK_CHECK == 0:
+                fresh = self._record_block(x, y, w, h, build)
+                if fresh.ops != block.ops:
+                    _report_stale_block(self._widget, key, block, fresh)
+                    block = fresh
         blocks[full] = block                   # the most recently drawn last
         ax, ay = rect.x + x, rect.y + y
         draw = getattr(self._backend, "draw_block", None)
@@ -1294,11 +1353,8 @@ class DrawContext:
             block.expand(self._backend, ax, ay)
         if recorded:
             return                             # its build noted its fills already
-        fills = self._fills
         for x0, y0, x1, y1, bg in block.fills:
-            if len(fills) >= _FILL_MEMORY:
-                del fills[0]
-            fills.append((x + x0, y + y0, x + x1, y + y1, bg))
+            self._note_fill(x + x0, y + y0, x + x1, y + y1, bg)
 
     def _record_block(self, x: float, y: float, w: float, h: float,
                       build: "Callable[[Any], None]") -> "_Block":
@@ -1306,14 +1362,16 @@ class DrawContext:
         the block's top-left (draw_block)."""
         real = self._backend
         capture = _BlockCapture(real, self._rect.x + x, self._rect.y + y)
-        fills_before = len(self._fills)
+        noted: list = []
+        note = self._note_fill
+        self._note_fill = lambda *f: (noted.append(f), note(*f))
         self._backend = capture
         try:
             build(_BlockPen(self, x, y))
         finally:
             self._backend = real
-        fills = tuple((x0 - x, y0 - y, x1 - x, y1 - y, bg)
-                      for x0, y0, x1, y1, bg in self._fills[fills_before:])
+            del self._note_fill
+        fills = tuple((x0 - x, y0 - y, x1 - x, y1 - y, bg) for x0, y0, x1, y1, bg in noted)
         # A clip left pushed (or popping one from outside) would reach past it.
         replayable = capture.replayable and capture.clips == 0
         return _Block(tuple(capture.ops), (w, h), fills, replayable)
@@ -2109,6 +2167,7 @@ class Panel:
         # (_block_stamp); a widget keeps its own, on itself (_widget_blocks).
         self._blocks_stamp: Any = None
         self._blocks_gen = 0
+        self._block_draws = 0                   # for BLOCK_CHECK
         # Content-level trigger, for a widget whose content ARRIVES while it
         # stays on screen (a log stream). Such a widget passes a monotonically
         # increasing ``anim_key`` per string; the Panel remembers the highest it

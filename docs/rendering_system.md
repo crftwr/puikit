@@ -190,6 +190,52 @@ where it should (`docs/interaction_states.md` §6).
 |--------|---------------------|
 | `draw_child(widget, x, y, w, h, hints)` | Draw a nested widget in this context's coordinates: its own clip, animation group, focus resolution, and pane background (`hints["bg"]` or a `hints["surface"]` role, else inherit). This is how a container widget nests children without touching a backend. |
 | `layout_context()` | Build a `LayoutContext` matching this backend's capabilities so the widget can resolve a nested `puikit.layout` `Split` against its own rect with the same unit-vs-pixel rules the Panel uses at the top level (`docs/layout_system.md` §9). |
+| `draw_block(key, x, y, size, build)` | Draw what `build` draws, recorded the first time and drawn as recorded after: for something drawn the same way again and again (a terminal's row, a list's row). See *Blocks* below. |
+
+### Blocks (`draw_block`)
+
+A widget that draws the same thing many times - the rows of a terminal or a
+file list, which a scroll only moves - can name it with a key and hand it to
+`draw_block` with a function that draws it:
+
+```python
+key = (look, row_content)                 # everything the drawing depends on
+ctx.draw_block(key, 0.0, y, (width, 1.0), lambda b: draw_row(b, row))
+```
+
+- **The first time**, `build(b)` runs through the context as usual - auto-ink,
+  the text effect, the fills memory and all - and the backend calls it makes
+  are recorded from the block's top-left. `b` is the context with its
+  coordinates from the block's top-left: every call that draws at (x, y)
+  (`fill_rect`, `draw_text`, `round_rect`, `draw_box`, `draw_icon`...) is
+  moved, anything else (measuring, the theme) is the context's own. A block
+  may mix colours, styles, fonts and sizes.
+- **After that** the backend gets the block in one call (`Backend.draw_block`)
+  and none of the context's per-call work runs again. What is drawn is always
+  what `build` would draw there: the default draws the recorded calls, and a
+  backend may do better with them (the web and Android send a block as one
+  piece the page keeps; Windows and macOS put its display-list commands on the
+  list in one pass) as long as the result is the same.
+- **The key is the widget's.** Equal keys from one widget must mean equal
+  drawing, so the key holds everything the widget decides that the drawing
+  depends on: the content, its colours and styles, positions inside the
+  block, selection and focus states. It must be hashable (one that is not
+  means the block is built every time). PuiKit keeps apart, on its own, what
+  the context decides: which widget, the background and translucency it draws
+  on, the theme, measuring (fonts), the unit size and the surface opacity.
+  `PUIKIT_BLOCK_CHECK=N` checks keys during development: every Nth time a
+  recorded block is drawn its build runs again, a difference is logged once
+  per widget class (the key leaves something out) and the block is recorded
+  afresh.
+- **Blocks may be dropped at any time** - the least recently drawn past 4096
+  per widget, all of them when the theme, measuring, the unit size or the
+  surface opacity change, a backend's own copy when it likes - and the widget
+  never needs to know: `build` runs again the next time.
+- **Built every time** (drawn exactly as `build` draws, nothing reused): while
+  the block is not wholly inside the context, while the arriving-text effect
+  runs on the widget, and for good when `build` drew something a block cannot
+  replay - a group, an animation (`flash_rect`), a block within a block, or a
+  clip left pushed.
 
 ---
 
@@ -345,7 +391,7 @@ DrawContext    text:      draw_text, draw_text_baseline,
                faces:     draw_check_mark, draw_radio_mark, draw_caret,
                           draw_chevron, draw_focus_brackets
                media:     draw_icon, draw_image, draw_scrollbar
-               compose:   draw_child, layout_context
+               compose:   draw_child, draw_block, layout_context
                state:     focused, hovered, hovered_in, pressed, caret_visible,
                           set_cursor, background, ink, theme,
                           size_units, base_size, width, height, screen_rect, panel
@@ -361,6 +407,7 @@ Panel layers   push_layer(widget, z, hints, reflow, interactive, parent),
 
 Backend        core:      clear, draw_text, draw_box, dim_rect, draw_scrollbar,
 (puikit.backend)          fill_rect, push_clip, pop_clip, present, + measurement
+               optional:  draw_block (default: the recorded calls)
                extended:  draw_round_rect, draw_check, draw_chevron (vector_shapes);
                           draw_icon (icons); draw_image (images);
                           draw_shadow (shadow); animate (animation); …
