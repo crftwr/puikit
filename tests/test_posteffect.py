@@ -209,9 +209,9 @@ def test_macos_dispatch_records_input_activity():
     assert be._last_input_time > 0.0
 
 
-# --- the foreground over the UI (scanlines, vignette, roll band) ----------
+# --- the post effect's layer over the UI (scanlines, vignette, roll band) ----------
 
-def _fg_backend(w, h, effect):
+def _fx_backend(w, h, effect):
     """A backend with a view and a container of w x h points (no window), the
     effect set: its layers are built as on screen."""
     mb = _macos()
@@ -252,57 +252,57 @@ def test_macos_effect_layers_follow_the_effect():
     """Scanlines, vignette and the roll band are layers over the UI view, built
     for the parts the effect has and dropped with it - the UI is never drawn
     again for them."""
-    mb, be = _fg_backend(200, 60, TINTED)
-    fx = be._fg_layer
+    mb, be = _fx_backend(200, 60, TINTED)
+    fx = be._fx_layer
     assert fx is not None and fx.superlayer() is be._container.layer()
     assert fx.zPosition() > be._view.layer().zPosition()       # over the UI
-    assert set(be._fg_parts) == {"scan", "vignette", "band"}
-    scan = be._fg_parts["scan"]
+    assert set(be._fx_parts) == {"scan", "vignette", "band"}
+    scan = be._fx_parts["scan"]
     assert scan.instanceCount() >= 60 / mb._SCANLINE_PERIOD    # rows down the window
     be.set_post_effect(PostEffect(vignette=0.5))
-    assert set(be._fg_parts) == {"vignette"}
+    assert set(be._fx_parts) == {"vignette"}
     be.set_post_effect(PostEffect(tint=(0, 255, 0)))           # colour filters only
-    assert be._fg_layer is None
+    assert be._fx_layer is None
     assert be._container.layer().sublayers() is None or all(
         layer is not fx for layer in be._container.layer().sublayers())
 
 
 def test_macos_effect_layers_outlive_a_background_dropped():
     """A shader background's layer dropped (a theme with none after one with
-    one) gave up the container's layer backing, and the foreground with
+    one) gave up the container's layer backing, and the effect's layer with
     it: they stay."""
     from Quartz import CALayer
-    mb, be = _fg_backend(200, 60, TINTED)
+    mb, be = _fx_backend(200, 60, TINTED)
     be._metal_layer = CALayer.layer()
     be._container.layer().insertSublayer_atIndex_(be._metal_layer, 0)
     be._drop_shader_layer()
     assert be._container.layer() is not None
-    assert be._fg_layer.superlayer() is be._container.layer()
+    assert be._fx_layer.superlayer() is be._container.layer()
 
 
 def test_macos_effect_layers_are_rebuilt_in_a_new_container_layer():
-    mb, be = _fg_backend(200, 60, TINTED)
-    old = be._fg_layer
+    mb, be = _fx_backend(200, 60, TINTED)
+    old = be._fx_layer
     be._container.setWantsLayer_(False)            # something else gave it up
-    be._sync_foreground()
-    assert be._fg_layer is not old
-    assert be._fg_layer.superlayer() is be._container.layer()
+    be._sync_effect_layer()
+    assert be._fx_layer is not old
+    assert be._fx_layer.superlayer() is be._container.layer()
 
 
 def test_macos_effect_layers_refit_on_resize():
     from Foundation import NSMakeSize
-    mb, be = _fg_backend(200, 60, TINTED)
+    mb, be = _fx_backend(200, 60, TINTED)
     be._container.setFrameSize_(NSMakeSize(300, 400))
     be._on_resize = be._on_resize  # the real handler
-    be._sync_foreground()
-    assert be._fg_layer.frame().size.height == 400
-    assert be._fg_parts["scan"].instanceCount() >= 400 / mb._SCANLINE_PERIOD
+    be._sync_effect_layer()
+    assert be._fx_layer.frame().size.height == 400
+    assert be._fx_parts["scan"].instanceCount() >= 400 / mb._SCANLINE_PERIOD
 
 
 def test_macos_a_post_effect_does_not_redraw_an_unchanged_frame():
     """With the moving parts in layers, an unchanged list is not drawn again
     because an effect is on (it was, every frame, while they were painted)."""
-    mb, be = _fg_backend(200, 60, TINTED)
+    mb, be = _fx_backend(200, 60, TINTED)
     be._paint_state = lambda: ()                   # what else is painted: unchanged
     frame = [("text", 0, 0, "x", None)]
     be._frame_unchanged([], frame)                 # the first frame is drawn
@@ -314,8 +314,8 @@ def test_macos_vignette_is_aspect_correct_on_a_wide_window():
     porthole, the bug CIVignette caused): the radial gradient's ellipse fits the
     layer."""
     w, h = 200, 60
-    mb, be = _fg_backend(w, h, PostEffect(vignette=0.85))
-    grey = _render_layer(be._fg_parts["vignette"], w, h, 1.0)
+    mb, be = _fx_backend(w, h, PostEffect(vignette=0.85))
+    grey = _render_layer(be._fx_parts["vignette"], w, h, 1.0)
     center = grey(0.5, 0.5)
     left, right = grey(0.01, 0.5), grey(0.99, 0.5)
     top, bottom = grey(0.5, 0.01), grey(0.5, 0.99)
@@ -330,10 +330,10 @@ def test_macos_roll_band_brightens_where_it_sits():
     """The band lifts the rows it covers, brightest toward its leading (lower)
     edge, and leaves the rest dark."""
     w, h = 16, 400
-    mb, be = _fg_backend(w, h, PostEffect(tint=TINTED.tint, roll=TINTED.roll))
-    band = be._fg_parts["band"]
+    mb, be = _fx_backend(w, h, PostEffect(tint=TINTED.tint, roll=TINTED.roll))
+    band = be._fx_parts["band"]
     band.setPosition_((w / 2.0, h / 2.0))          # mid-sweep (y grows up)
-    grey = _render_layer(be._fg_layer, w, h, 0.0)  # the parent places the band
+    grey = _render_layer(be._fx_layer, w, h, 0.0)  # the parent places the band
     rows = [grey(0.5, k / 100.0) for k in range(100)]
     peak = max(range(100), key=lambda k: rows[k])
     assert rows[peak] > 0.15, "band should brighten its rows"
@@ -344,12 +344,12 @@ def test_macos_roll_band_brightens_where_it_sits():
 
 def test_macos_a_roll_is_moved_by_core_animation():
     import time
-    mb, be = _fg_backend(200, 300, TINTED)
+    mb, be = _fx_backend(200, 300, TINTED)
     be._roll_user_active = lambda t: True
     be._crt_roll["next"] = time.monotonic() - 1     # due now
     be._crt_roll_tick()
     assert be._roll_active()
-    anim = be._fg_parts["band"].animationForKey_("roll")
+    anim = be._fx_parts["band"].animationForKey_("roll")
     assert anim is not None
     assert anim.fromValue() > 300 > 0 > anim.toValue()      # top to bottom, y up
 

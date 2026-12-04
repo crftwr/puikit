@@ -192,13 +192,13 @@ except ImportError:  # animation gracefully degrades to immediate switches
     _DEVICE_RGB = None
 
 #: Vignette falloff, in units of the rect's half-extent after an aspect-correct
-#: scale (see _fg_vignette): clear out to _INNER, fully dark by _OUTER.
+#: scale (see _fx_vignette): clear out to _INNER, fully dark by _OUTER.
 #: Edge midpoints sit at radius 1.0, corners at ~1.41 — so _OUTER just past the
 #: corners darkens them most while leaving the mid-edges only partly dimmed.
 _VIGNETTE_INNER = 0.55
 _VIGNETTE_OUTER = 1.45
 
-#: Rolling "vertical hold" band (see _fg_band / _crt_roll_tick). A roll
+#: Rolling "vertical hold" band (see _fx_band / _crt_roll_tick). A roll
 #: fires every _ROLL_GAP seconds (randomized in that range) and sweeps a band of
 #: height _ROLL_BAND_H points down the screen over _ROLL_DUR seconds.
 _ROLL_GAP = (5.0, 13.0)
@@ -244,7 +244,7 @@ try:
     # backend that never had it. NOTE scanlines are NOT a CIFilter — AppKit's
     # layer content filters only honor Apple's built-in CIFilters, silently
     # dropping a custom CIFilter/CIKernel subclass — so scanlines are a layer of
-    # the foreground's, over the UI, instead (see _sync_foreground).
+    # in a layer of their own over the UI instead (see _sync_effect_layer).
     from Quartz import CIColor, CIFilter
 
     _HAS_COREIMAGE = True
@@ -254,7 +254,7 @@ except ImportError:
 #: Scanline pitch in points (one dark + one light row). The CIBloom radius is
 #: capped against it when scanlines are on (see _build_ci_filters): it was what
 #: kept a bloom from washing out lines painted under it. The lines now lie over
-#: the bloom, in the foreground; the cap stays so the look does not change
+#: the bloom, in the effect's layer; the cap stays so the look does not change
 #: until the backends' looks are matched (docs/frame_timing.md section 4).
 _SCANLINE_PERIOD = 4.0
 
@@ -865,8 +865,8 @@ def _build_ci_filters(effect) -> "list[Any]":
 
     Covers the *color* side of the look: ``tint`` (CIColorMonochrome), ``glow``
     (CIColorControls), ``bloom`` (a tight CIBloom halo). ``scanline``,
-    ``vignette`` and ``roll`` are drawn in the foreground, over the UI
-    (_sync_foreground): scanlines because AppKit content filters ignore custom
+    ``vignette`` and ``roll`` are in a layer of their own over the UI
+    (_sync_effect_layer): scanlines because AppKit content filters ignore custom
     CIFilters, vignette because CIVignette's fixed circular falloff portholes a
     non-square window, and all three so the UI is not drawn again for them.
     ``curvature`` / ``flicker`` are carried by the model but need a geometry warp
@@ -2095,12 +2095,11 @@ class MacOSBackend(Backend):
         # Rolling-band ("vertical hold") animation state, or None when the active
         # effect has no roll. Keys: active(bool), start, duration, next(start time).
         self._crt_roll: dict | None = None
-        # The foreground: the layer over the UI, as the shader's layer is the
-        # background under it (_sync_foreground). It holds the effect's
+        # The post effect's layer, over the UI (_sync_effect_layer): its
         # scanlines, vignette and roll band, composited by Core Animation - the
-        # UI is never drawn again for them. None until something needs it.
-        self._fg_layer: Any | None = None
-        self._fg_parts: dict = {}
+        # UI is never drawn again for them. None until an effect needs it.
+        self._fx_layer: Any | None = None
+        self._fx_parts: dict = {}
         # Active background behind the UI (set_background): a Shader (GPU), a
         # Wallpaper (static image), or None (solid). A Shader drives a per-frame
         # tick and paints its own layer; a Wallpaper is drawn by the render pass.
@@ -3699,8 +3698,8 @@ class MacOSBackend(Backend):
                 NSRectClip(self._unit_rect(*command[1:]))
             elif kind == "clip_pop":
                 NSGraphicsContext.restoreGraphicsState()
-        # Scanlines, vignette and the roll band are in the foreground, over
-        # this one (_sync_foreground), not drawn here: a roll's every frame
+        # Scanlines, vignette and the roll band are in the effect's layer, over
+        # this one (_sync_effect_layer), not drawn here: a roll's every frame
         # would record the whole UI again and the GPU paint it again
         # (xefm#1034, docs/frame_timing.md section 4).
         if _BG_PROFILE:
@@ -4906,7 +4905,7 @@ class MacOSBackend(Backend):
             self._container.layer().setBackgroundColor_(
                 NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, 1.0).CGColor())
         self._fit_shader_layer()
-        self._sync_foreground()          # the foreground stays over the UI
+        self._sync_effect_layer()          # the effect's layer stays over the UI
 
     def _drop_shader_layer(self) -> None:
         """Detach the GPU layer, so the frame paints its own opaque backdrop."""
@@ -4918,10 +4917,10 @@ class MacOSBackend(Backend):
         # but leaving it on afterwards makes every *other* background pay
         # whatever it costs for the rest of the session — and quietly
         # skews any before/after comparison between kinds. Kept while the
-        # foreground lives in it (_sync_foreground).
-        if self._container is not None and self._fg_layer is None:
+        # effect's layer lives in it (_sync_effect_layer).
+        if self._container is not None and self._fx_layer is None:
             self._container.setWantsLayer_(False)
-        self._sync_foreground()
+        self._sync_effect_layer()
 
     @property
     def _shader_stopped(self) -> bool:
@@ -5193,77 +5192,78 @@ class MacOSBackend(Backend):
         self._view.setLayerUsesCoreImageFilters_(True)
         self._view.setContentFilters_(filters)
         self._view.setNeedsDisplay_(True)
-        self._sync_foreground()
+        self._sync_effect_layer()
 
-    # --- the foreground: the layer over the UI ----------------------------------
+    # --- the post effect's layer over the UI ------------------------------------
     #
-    # Three layers make the window: the background (the shader's layer), the UI
-    # (the view) and the foreground (the container's top sublayer). The
-    # foreground holds the effect's scanlines, vignette and roll band, so they
-    # darken or lift both layers below as they did when painted into the UI.
-    # The UI's colour filters (tint / glow / bloom) stay on the view: these lie
-    # over them, the order Windows draws in. Core Animation composites them; the
-    # UI is not drawn again when a band moves.
+    # The window, back to front: the background (the shader's layer), the UI
+    # (the view), the post effect, the foreground. A post effect belongs to the
+    # UI's side: each part is realized as cheaply as the backend can - the
+    # colour filters (tint / glow / bloom) on the view itself, the scanlines,
+    # vignette and roll band in this layer, over the UI and the background, as
+    # they were when painted into the UI and in the order Windows draws them.
+    # Core Animation composites it; the UI is not drawn again when a band
+    # moves. A foreground goes over it.
 
-    def _sync_foreground(self) -> None:
-        """Build, refit or drop the foreground to match the live effect and the
-        container's size. Cheap; called on effect changes, resizes and when the
-        background's layer comes or goes."""
+    def _sync_effect_layer(self) -> None:
+        """Build, refit or drop the effect's layer to match the live effect and
+        the container's size. Cheap; called on effect changes, resizes and when
+        the background's layer comes or goes."""
         effect = self._live_post_effect
         container = self._container
         wants = (effect is not None and container is not None and _HAS_QUARTZ
                  and (effect.scanline > 0 or effect.vignette > 0 or effect.roll > 0))
         if not wants:
-            if self._fg_layer is not None:
-                self._fg_layer.removeFromSuperlayer()
-            self._fg_layer, self._fg_parts = None, {}
+            if self._fx_layer is not None:
+                self._fx_layer.removeFromSuperlayer()
+            self._fx_layer, self._fx_parts = None, {}
             return
         from Quartz import CALayer
         CATransaction.begin()
         CATransaction.setDisableActions_(True)
         try:
-            if self._fg_layer is not None and (
+            if self._fx_layer is not None and (
                     container.layer() is None
-                    or self._fg_layer.superlayer() is not container.layer()):
+                    or self._fx_layer.superlayer() is not container.layer()):
                 # The container's layer was replaced (layer backing given up and
-                # taken again): build the foreground anew in the new one.
-                self._fg_layer.removeFromSuperlayer()
-                self._fg_layer, self._fg_parts = None, {}
-            if self._fg_layer is None:
+                # taken again): build the effect's layer anew in the new one.
+                self._fx_layer.removeFromSuperlayer()
+                self._fx_layer, self._fx_parts = None, {}
+            if self._fx_layer is None:
                 container.setWantsLayer_(True)
                 layer = CALayer.layer()
-                layer.setZPosition_(10.0)          # above the UI view's layer
+                layer.setZPosition_(10.0)          # above the UI view's layer (a foreground: higher)
                 container.layer().addSublayer_(layer)
-                self._fg_layer, self._fg_parts = layer, {}
+                self._fx_layer, self._fx_parts = layer, {}
             bounds = container.bounds()
-            self._fg_layer.setFrame_(bounds)
+            self._fx_layer.setFrame_(bounds)
             w, h = bounds.size.width, bounds.size.height
-            self._fg_scanlines(effect.scanline, w, h)
-            self._fg_vignette(effect.vignette, w, h)
-            self._fg_band(effect if effect.roll > 0 else None, w, h)
+            self._fx_scanlines(effect.scanline, w, h)
+            self._fx_vignette(effect.vignette, w, h)
+            self._fx_band(effect if effect.roll > 0 else None, w, h)
         finally:
             CATransaction.commit()
 
-    def _fg_part(self, name: str, make: Any) -> Any:
-        part = self._fg_parts.get(name)
+    def _fx_part(self, name: str, make: Any) -> Any:
+        part = self._fx_parts.get(name)
         if part is None:
-            part = self._fg_parts[name] = make()
-            self._fg_layer.addSublayer_(part)
+            part = self._fx_parts[name] = make()
+            self._fx_layer.addSublayer_(part)
         return part
 
-    def _fg_drop(self, name: str) -> None:
-        part = self._fg_parts.pop(name, None)
+    def _fx_drop(self, name: str) -> None:
+        part = self._fx_parts.pop(name, None)
         if part is not None:
             part.removeFromSuperlayer()
 
-    def _fg_scanlines(self, strength: float, w: float, h: float) -> None:
+    def _fx_scanlines(self, strength: float, w: float, h: float) -> None:
         """Dark rows every ``_SCANLINE_PERIOD`` points from the top, half the
         period tall, at ``strength`` (at most 0.7) opacity: one row repeated."""
         if strength <= 0:
-            self._fg_drop("scan")
+            self._fx_drop("scan")
             return
         from Quartz import CALayer, CAReplicatorLayer, CATransform3DMakeTranslation
-        rep_ = self._fg_part("scan", CAReplicatorLayer.layer)
+        rep_ = self._fx_part("scan", CAReplicatorLayer.layer)
         rep_.setFrame_(((0.0, 0.0), (w, h)))
         line_h = _SCANLINE_PERIOD / 2.0
         if not rep_.sublayers():
@@ -5274,15 +5274,15 @@ class MacOSBackend(Backend):
         rep_.setInstanceCount_(int(math.ceil(h / _SCANLINE_PERIOD)) + 1)
         rep_.setInstanceTransform_(CATransform3DMakeTranslation(0.0, -_SCANLINE_PERIOD, 0.0))
 
-    def _fg_vignette(self, strength: float, w: float, h: float) -> None:
+    def _fx_vignette(self, strength: float, w: float, h: float) -> None:
         """Darken toward the edges on an ellipse fitting the window: clear out to
         ``_VIGNETTE_INNER``, ``strength`` black by ``_VIGNETTE_OUTER`` (radii in
         half-extents, so every edge midpoint dims alike and the corners most)."""
         if strength <= 0:
-            self._fg_drop("vignette")
+            self._fx_drop("vignette")
             return
         from Quartz import CAGradientLayer
-        g = self._fg_part("vignette", CAGradientLayer.layer)
+        g = self._fx_part("vignette", CAGradientLayer.layer)
         g.setFrame_(((0.0, 0.0), (w, h)))
         g.setType_("radial")
         g.setStartPoint_((0.5, 0.5))
@@ -5291,15 +5291,15 @@ class MacOSBackend(Backend):
         g.setColors_([_cg_rgba(0.0, 0.0, 0.0, 0.0), _cg_rgba(0.0, 0.0, 0.0, min(strength, 1.0))])
         g.setLocations_([_VIGNETTE_INNER / _VIGNETTE_OUTER, 1.0])
 
-    def _fg_band(self, effect: Any, w: float, h: float) -> None:
+    def _fx_band(self, effect: Any, w: float, h: float) -> None:
         """The roll band: a gradient _ROLL_BAND_H points tall following the
         _roll_falloff profile, parked below the window between rolls; a roll
-        moves it with a Core Animation animation (_fg_roll)."""
+        moves it with a Core Animation animation (_fx_roll)."""
         if effect is None:
-            self._fg_drop("band")
+            self._fx_drop("band")
             return
         from Quartz import CAGradientLayer
-        g = self._fg_part("band", CAGradientLayer.layer)
+        g = self._fx_part("band", CAGradientLayer.layer)
         r, gr, b = (min(255, c + 110) / 255.0 for c in (effect.tint or (170, 255, 185))[:3])
         peak = effect.roll * 0.9
         g.setColors_([_cg_rgba(r, gr, b, 0.0), _cg_rgba(r, gr, b, peak), _cg_rgba(r, gr, b, 0.0)])
@@ -5309,10 +5309,10 @@ class MacOSBackend(Backend):
         g.setBounds_(((0.0, 0.0), (w, _ROLL_BAND_H)))
         g.setPosition_((w / 2.0, -_ROLL_BAND_H))           # parked out of sight
 
-    def _fg_roll(self, duration: float) -> None:
+    def _fx_roll(self, duration: float) -> None:
         """Sweep the band from just above the top to just below the bottom
         (_roll_band_top's path) over ``duration`` seconds, linearly."""
-        band = self._fg_parts.get("band")
+        band = self._fx_parts.get("band")
         if band is None or self._container is None:
             return
         from Quartz import CABasicAnimation
@@ -5376,7 +5376,7 @@ class MacOSBackend(Backend):
         if roll["active"]:
             # An in-flight roll always finishes its sweep, even if the user goes
             # idle or the window deactivates mid-roll.
-            # Core Animation moves the band (_fg_roll): nothing to redraw.
+            # Core Animation moves the band (_fx_roll): nothing to redraw.
             if now - roll["start"] >= roll["duration"]:
                 roll["active"] = False
                 roll["next"] = now + random.uniform(*_ROLL_GAP)
@@ -5387,7 +5387,7 @@ class MacOSBackend(Backend):
             roll["active"] = True
             roll["start"] = now
             roll["duration"] = random.uniform(*_ROLL_DUR)
-            self._fg_roll(roll["duration"])
+            self._fx_roll(roll["duration"])
         return True
 
     def _roll_active(self) -> bool:
@@ -5528,7 +5528,7 @@ class MacOSBackend(Backend):
         # CALayer, not a view), so it is refitted here — otherwise the shader would
         # keep rendering at the old resolution and stretch.
         self._fit_shader_layer()
-        self._sync_foreground()       # the foreground likewise
+        self._sync_effect_layer()       # the effect's layer likewise
         # And immediately draw a frame at the new size. The frame timer alone
         # leaves a beat between the window reaching a size and the shader next
         # painting it, and during a live resize that beat is exactly the blank
