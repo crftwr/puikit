@@ -171,7 +171,18 @@ def test_the_memory_is_bounded(monkeypatch):
     import puikit.panel as pm
     monkeypatch.setattr(pm, "_BLOCK_MEMORY", 4)
     backend, panel, w = _panel([(f"r{i}", BLUE) for i in range(6)])
-    assert len(panel._blocks) == 4
+    assert len(w._puikit_blocks[2]) == 4
+
+
+def test_blocks_belong_to_their_widget():
+    # Another widget with the same key never finds the first one's block.
+    backend = Recording(width=20, height=8)
+    panel = Panel(backend)
+    a, b = Rows([("alpha", BLUE)]), Rows([("alpha", BLUE)])
+    panel.add(a, x=0, y=0, w=12, h=3)
+    panel.add(b, x=0, y=4, w=12, h=3)
+    panel.render()
+    assert a.builds == 1 and b.builds == 1
 
 
 def test_while_text_arrives_the_block_is_built_and_after_it_is_replayed():

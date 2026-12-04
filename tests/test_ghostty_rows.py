@@ -124,7 +124,7 @@ def test_a_row_drawn_as_a_block_draws_what_drawing_it_afresh_does():
         view._term.write(b"\x1b[1;32mmore\x1b[0m \xe2\x94\x82 line\r\n" * 3)
         panel.render()
         replayed = list(backend.calls)
-        panel._blocks.clear()
+        view.__dict__.pop("_puikit_blocks", None)
         view._term._force_full()
         panel.render()
         assert backend.calls == replayed

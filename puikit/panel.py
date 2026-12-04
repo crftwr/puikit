@@ -194,6 +194,21 @@ def _auto_ink_target(attr: TextAttribute) -> float:
     return LC_BODY
 
 
+def _widget_blocks(widget: Any, panel: "Panel") -> "dict | None":
+    """``widget``'s recorded blocks (DrawContext.draw_block): kept on the
+    widget, so they go with it and no other widget ever finds them, and
+    started over when the Panel's stamp moved on (a theme, a size)."""
+    holder = widget if widget is not None else panel
+    store = getattr(holder, "__dict__", None)
+    if store is None:
+        return None
+    kept = store.get("_puikit_blocks")
+    if kept is None or kept[0] is not panel or kept[1] != panel._blocks_gen:
+        kept = (panel, panel._blocks_gen, {})
+        store["_puikit_blocks"] = kept
+    return kept[2]
+
+
 class _Block:
     """A recorded block (DrawContext.draw_block): the backend calls its build
     made, as ``(name, args, kwargs)`` with x and y from the block's top-left,
@@ -1215,9 +1230,12 @@ class DrawContext:
         stamp = panel._block_stamp(self)
         if stamp != panel._blocks_stamp:
             panel._blocks_stamp = stamp
-            panel._blocks.clear()
-        blocks = panel._blocks
-        full = (id(self._widget), self._background, self._translucent, key)
+            panel._blocks_gen += 1
+        blocks = _widget_blocks(self._widget, panel)
+        if blocks is None:                     # nowhere to keep them (__slots__)
+            build(_BlockPen(self, x, y))
+            return
+        full = (self._background, self._translucent, key)
         block = blocks.pop(full, None)
         if block is not None and not block.replayable:
             blocks[full] = block
@@ -2048,10 +2066,10 @@ class Panel:
         self._text_anims: dict[int, float] = {}
         self._text_drawn_prev: set[int] = set()
         self._text_drawn_now: set[int] = set()
-        # Recorded blocks (DrawContext.draw_block): key -> _Block, oldest first,
-        # and what they were recorded under (_block_stamp).
-        self._blocks: dict[Any, "_Block"] = {}
+        # What the recorded blocks (DrawContext.draw_block) were recorded under
+        # (_block_stamp); a widget keeps its own, on itself (_widget_blocks).
         self._blocks_stamp: Any = None
+        self._blocks_gen = 0
         # Content-level trigger, for a widget whose content ARRIVES while it
         # stays on screen (a log stream). Such a widget passes a monotonically
         # increasing ``anim_key`` per string; the Panel remembers the highest it
