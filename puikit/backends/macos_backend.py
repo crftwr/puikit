@@ -3805,7 +3805,8 @@ class MacOSBackend(Backend):
         if key != self._bg_size_seen:
             self._bg_size_seen, self._bg_size_since = key, now
         if now - self._bg_size_since >= _BG_SCALE_SETTLE and metal.settled:
-            cal.begin((id(bg), key), fade_in=cal.pending or cal.key[0] != id(bg), now=now)
+            cal.begin((id(bg), key), fade_in=cal.pending or cal.key[0] != id(bg), now=now,
+                      adaptive=getattr(bg, "adaptive_scale", True))
         rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
         timings = metal.gpu_watch.take_timings()
         metal.timed = cal.measuring

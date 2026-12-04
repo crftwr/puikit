@@ -1052,8 +1052,13 @@
       this.ease = null; this.doneAt = null; this.doneOpacity = 1; }
     reset() { this.key = null; this.measuring = false; this.ease = null; this.doneAt = null; }
     get pending() { return this.key === null; }
-    begin(key, fadeIn, now) {
+    begin(key, fadeIn, now, adaptive = true) {
       if (key === this.key) return;
+      if (!adaptive) {   // Shader.adaptive_scale off: not measured, whole, shown at once
+        this.key = key; this.fadeIn = false; this.measuring = false; this.ease = null;
+        this.doneAt = null; this.factor = this.cur = 1; this.model = null;
+        return;
+      }
       const start = this.fraction(now);
       this.key = key; this.fadeIn = fadeIn;
       this.measuring = true; this.frames = 0; this.samples = []; this.ease = null; this.doneAt = null;
@@ -1195,6 +1200,7 @@
         reducedMotion: !!msg.reduced_motion,
         fades: msg.idle === "fade",
         frameRate: msg.frame_rate > 0 ? msg.frame_rate : DEFAULT_FPS,
+        adaptive: msg.adaptive_scale !== false,
       };
       clock = 0; rate = 1; fade = 1; lastDrawn = 0;
       seed = Math.floor(Math.random() * 65536); seedPrev = seed; seedMix = 1; reseedOwed = false;
@@ -1298,7 +1304,8 @@
       if (sizeKey !== sizeSeen) { sizeSeen = sizeKey; sizeSince = now; }
       const sec = now / 1000;
       if (now - sizeSince >= 300 && (prog || (graph && graph.ready))) {
-        scaleCal.begin(current.id + ":" + sizeKey, scaleCal.pending || !scaleCal.key.startsWith(current.id + ":"), sec);
+        scaleCal.begin(current.id + ":" + sizeKey, scaleCal.pending || !scaleCal.key.startsWith(current.id + ":"), sec,
+             current.adaptive !== false);
       }
       const op = scaleCal.opacity(sec);
       if (op !== shownOpacity) { shownOpacity = op; bgCanvas.style.opacity = String(op); }
