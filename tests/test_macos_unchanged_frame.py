@@ -70,7 +70,7 @@ def test_what_is_not_in_the_list_draws_it(state):
 
 
 def test_a_post_effect_on_does_not_redraw_an_unchanged_frame():
-    """Its moving parts (roll, scanlines) are layers of their own over the UI,
+    """Its moving parts (roll, scanlines) are in the foreground, over the UI,
     so an effect that stays the same does not make every frame draw."""
     b = _backend()
     b._post_effect = object()

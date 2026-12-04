@@ -3050,7 +3050,7 @@ class WindowsBackend(Backend):
         scanline texture. ``strength`` (0..1) is used almost directly as the dark
         rows' opacity: on a near-black phosphor background a low opacity is
         invisible, so the line must genuinely dim the row for the banding to read.
-        macOS draws the same as a layer of its own (_fx_scanlines)."""
+        macOS draws the same as a layer of its own (_fg_scanlines)."""
         w, h = self._client_size_px()
         period = _SCANLINE_PERIOD * self._dpi_scale
         line_h = period / 2.0  # half dark, half light
@@ -3097,7 +3097,7 @@ class WindowsBackend(Backend):
         """Paint the rolling "vertical hold" band at its current sweep position: a
         smooth bright vertical gradient whose opacity follows the bottom-weighted
         ``_roll_falloff`` profile. Drawn source-over in a bright phosphor color so
-        it lifts the frame where it sits. macOS draws the same as a layer (_fx_band)."""
+        it lifts the frame where it sits. macOS draws the same as a layer (_fg_band)."""
         roll = self._crt_roll
         w, h = self._client_size_px()
         if w <= 0 or h <= 0:
