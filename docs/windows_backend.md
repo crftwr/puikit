@@ -691,7 +691,7 @@ into a busy loop.
 | `drag_and_drop` | `True` | drop-in: `IDropTarget` + `RegisterDragDrop` |
 | `os_drag_drop` | `True` | drag-out: `IDropSource` + `DoDragDrop` |
 | `ime` | `True` | mode-gated, inline preedit |
-| `post_effects` | `True` | Direct2D-effects CRT composite |
+| `post_effects` | `True` | a Direct2D effect graph over the UI bitmap, macOS's look ([`post_effects.md`](post_effects.md) §4) |
 | `background` | `True` | wallpaper image drawn under the UI |
 | `background_shader` | `True`\* | D3D11 + HLSL; \*gated on `HAVE_D3D_SHADER` at runtime |
 | `system_tray` | `True` | `set_tray`: `Shell_NotifyIconW` icon (from the host exe or a `.ico` path) + click menu |

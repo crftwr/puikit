@@ -1,5 +1,7 @@
 """The foreground: a scene over the UI and its post effect (set_foreground),
 and each scene's share of the GPU (set_scene_budget)."""
+import sys
+
 import pytest
 
 from puikit import Shader
@@ -143,3 +145,111 @@ def test_macos_each_scene_has_its_own_budget():
     be = mb.MacOSBackend()
     be.set_scene_budget(background=0.1, foreground=0.4)
     assert be._bg_scale.budget == 0.1 and be._fg_scale.budget == 0.4
+
+
+# --- Windows ----------------------------------------------------------------
+
+HALF_HLSL = """
+float4 puikit_bg_fragment(float4 pos : SV_Position) : SV_Target {
+    if (pos.x < resolution.x * 0.5) discard;
+    return float4(0.2, 0.4, 0.6, 1.0);
+}
+"""
+
+
+def _d3d():
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+    from puikit.backends._d3d_shader import HAVE_D3D_SHADER, D3DShaderBackground
+    if not HAVE_D3D_SHADER:
+        pytest.skip("D3D shader support unavailable")
+    return D3DShaderBackground
+
+
+def test_windows_a_transparent_renderer_clears_to_nothing():
+    D3D = _d3d()
+    scene = Shader(source="", source_hlsl=HALF_HLSL, backdrop=(200, 0, 0))
+    opaque, clear = D3D(), D3D()
+    clear.transparent = True
+    try:
+        for r in (opaque, clear):
+            assert r.set_shader(scene)
+        px = opaque.render_pixels(16, 8, 0.0)
+        assert (px[(4 * 16 + 2) * 4 + 2], px[(4 * 16 + 2) * 4 + 3]) == (200, 255)   # backdrop
+        px = clear.render_pixels(16, 8, 0.0)
+        assert bytes(px[(4 * 16 + 2) * 4:(4 * 16 + 2) * 4 + 4]) == b"\0\0\0\0"
+        assert px[(4 * 16 + 12) * 4 + 3] == 255                                   # the scene
+    finally:
+        opaque.close()
+        clear.close()
+
+
+def test_windows_declares_the_foreground_with_the_background():
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+    from puikit.backends.windows_backend import WindowsBackend
+    caps = WindowsBackend().capabilities
+    assert caps.supports("foreground_shader") == caps.supports("background_shader")
+
+
+def test_windows_the_foreground_before_a_device_waits_for_it():
+    if sys.platform != "win32":
+        pytest.skip("Windows only")
+    from puikit.backends.windows_backend import WindowsBackend
+    be = WindowsBackend()
+    be.set_foreground(Shader(source="", source_hlsl=HALF_HLSL))
+    assert be._foreground is not None and be._fg_d3d is None
+    be.set_scene_budget(background=0.1, foreground=0.4)
+    assert be._bg_scale.budget == 0.1 and be._fg_scale.budget == 0.4
+    be.set_foreground(None)
+    assert be._foreground is None
+
+
+# --- web ----------------------------------------------------------------------
+
+GLSL = "vec4 puikit_bg_fragment(vec2 pos){ return vec4(0.2, 0.4, 0.6, 1.0) * 0.5; }"
+
+
+def _web():
+    import json
+    from puikit.backends.web_backend import WebBackend
+
+    class FakeServer:
+        def __init__(self):
+            self.msgs = []
+
+        def send(self, text):
+            self.msgs.append(json.loads(text))
+            return True
+
+    b = WebBackend()
+    b._server = FakeServer()
+    return b
+
+
+def test_web_sends_the_foreground_as_its_own_message():
+    b = _web()
+    assert b.capabilities.supports("foreground_shader")
+    b.set_foreground(Shader(source="msl", source_glsl=GLSL, frame_rate=30.0))
+    msg = b._server.msgs[-1]
+    assert msg["type"] == "foreground" and msg["kind"] == "shader"
+    assert msg["source"].startswith("#version 300 es") and msg["frame_rate"] == 30.0
+    assert not [m for m in b._server.msgs if m.get("type") == "background"]   # apart
+    b.set_foreground(None)
+    assert b._server.msgs[-1] == {"type": "foreground", "kind": "none"}
+
+
+def test_web_sends_the_budget_and_resends_both_on_a_reload():
+    b = _web()
+    b.set_scene_budget(background=0.1, foreground=0.4)
+    assert b._server.msgs[-1] == {"type": "budget", "background": 0.1, "foreground": 0.4}
+    b.set_foreground(Shader(source="msl", source_glsl=GLSL))
+    b._server.msgs.clear()
+    b._on_connect()
+    types = [m["type"] for m in b._server.msgs]
+    assert "foreground" in types and "budget" in types
+
+
+def test_android_draws_a_foreground():
+    from puikit.backends.android_backend import PROFILE_ANDROID
+    assert PROFILE_ANDROID.supports("foreground_shader")

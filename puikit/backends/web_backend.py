@@ -87,6 +87,9 @@ PROFILE_WEB = CapabilityProfile(
         # A shader background is rendered in WebGL behind the UI canvas; surface
         # fills dissolve at set_surface_opacity so it shows through.
         "background_shader": True,
+        # set_foreground: a scene on a canvas of its own over everything, the
+        # post effect's included (client.js fg), cleared to transparent.
+        "foreground_shader": True,
         # A CRT/phosphor post effect is composited over the whole frame by a
         # WebGL pass in the client (see set_post_effect / client.js fx).
         "post_effects": True,
@@ -1227,6 +1230,45 @@ class WebBackend(Backend):
             **self._scene_settings(self._background),
         }))
 
+    # --- foreground (a scene over everything) --------------------------------
+
+    _foreground: Any = None
+    _budget: "tuple[float, float]" = (0.25, 0.25)
+
+    def set_foreground(self, scene: Any) -> None:
+        """See ``Backend.set_foreground``: the client draws it on a canvas of
+        its own over the UI and the post effect, cleared to transparent and
+        composited premultiplied; it takes no pointer events. The same message
+        as a background's, typed ``foreground``."""
+        from ..background import Shader
+        self._foreground = scene if isinstance(scene, Shader) and not scene.is_noop else None
+        self._send_foreground()
+
+    def set_scene_budget(self, background: float = 0.25, foreground: float = 0.25) -> None:
+        """See ``Backend.set_scene_budget``: the client measures each scene
+        against its share."""
+        clamp = lambda v: min(1.0, max(0.01, float(v)))       # noqa: E731
+        self._budget = (clamp(background), clamp(foreground))
+        self._send_budget()
+
+    def _send_foreground(self) -> None:
+        if self._server is None:
+            return
+        scene = self._foreground
+        message = self._build_graph_message(scene, "foreground") if scene is not None else None
+        if message is None:
+            prog = self._program_of(scene)
+            message = ({"type": "foreground", "kind": "shader", "source": prog,
+                        **self._scene_settings(scene)} if prog is not None
+                       else {"type": "foreground", "kind": "none"})
+        self._server.send(json.dumps(message))
+
+    def _send_budget(self) -> None:
+        if self._server is None:
+            return
+        self._server.send(json.dumps({"type": "budget", "background": self._budget[0],
+                                      "foreground": self._budget[1]}))
+
     def _scene_settings(self, bg: Any) -> dict:
         """What a client needs besides the program(s): the uniforms' values,
         the resolution and how the scene rests."""
@@ -1253,9 +1295,14 @@ class WebBackend(Backend):
         no-op, or a scene with textures or passes - that one goes as a graph)."""
         from ..background import Shader
 
-        bg = self._background
-        if isinstance(bg, Shader) and not bg.is_noop and not bg.textures and not bg.passes:
-            return bg.program_glsl
+        return self._program_of(self._background)
+
+    @staticmethod
+    def _program_of(scene: Any) -> "str | None":
+        """A scene's single GLSL program (see _shader_program), or None."""
+        from ..background import Shader
+        if isinstance(scene, Shader) and not scene.is_noop and not scene.textures and not scene.passes:
+            return scene.program_glsl
         return None
 
     _graph_cache: "tuple[Any, bool, dict | None] | None" = None
@@ -1271,7 +1318,7 @@ class WebBackend(Backend):
         self._graph_cache = (key[0], key[1], message)
         return message
 
-    def _build_graph_message(self) -> "dict | None":
+    def _build_graph_message(self, scene: Any = None, kind: str = "background") -> "dict | None":
         """The ``background`` message for a :class:`Shader` with passes or
         textures, in the GLSL pass form (``GLSL_PASS_PRELUDE``): every pass's
         program, the textures (:meth:`_texture_source`), the targets and the
@@ -1280,7 +1327,7 @@ class WebBackend(Backend):
         from ..background import Shader
         from ._bg_graph import plan
 
-        bg = self._background
+        bg = self._background if kind == "background" else scene
         if not (isinstance(bg, Shader) and not bg.is_noop and (bg.passes or bg.textures)):
             return None
         glsl = bg.source_glsl or (_translated(bg.source_hlsl) if bg.source_hlsl else None)
@@ -1308,7 +1355,7 @@ class WebBackend(Backend):
         once = [step(s) for s in resolved.once]
         frame = [step(s) for s in resolved.frame]
         return {
-            "type": "background", "kind": "graph",
+            "type": kind, "kind": "graph",
             "programs": programs, "once": once, "frame": frame,
             "textures": [{**self._texture_source(str(t.path)), "srgb": bool(t.srgb),
                           "wrap_u": t.wrap_u, "wrap_v": t.wrap_v, "mipmaps": bool(t.mipmaps)}
@@ -1342,6 +1389,7 @@ class WebBackend(Backend):
         # their motion (a shader's clock, the effect's roll/flicker).
         self._send_background()
         self._send_post_effect()
+        self._send_foreground()
 
     # --- post effect (CRT/phosphor look) -----------------------------------
 
@@ -1467,6 +1515,9 @@ class WebBackend(Backend):
         self._pointer_shape = None
         self._send_background()
         self._send_post_effect()
+        self._send_foreground()
+        if self._budget != (0.25, 0.25):
+            self._send_budget()
 
     def _on_message(self, text: str) -> None:
         try:

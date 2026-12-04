@@ -170,7 +170,7 @@ _SHADOW_Y_OFFSET = 8.0
 _SHADOW_BLUR_SIGMA = 8.0
 _SHADOW_ALPHA = 0.33
 
-# --- CRT post-effect (see set_post_effect / _composite_post_effect) -----------
+# --- CRT post-effect (see set_post_effect / _build_crt_chain) -----------------
 # The pixel-space constants below are quoted at 96 dpi (device scale 1.0) and
 # multiplied by self._dpi_scale at use, so the look holds its physical size on a
 # hi-dpi display. The mapping mirrors MacOSBackend's Core Image / render-pass
@@ -428,35 +428,78 @@ def _text_bg(style: Style) -> "tuple | None":
     return None if bg is None or is_transparent(bg) else bg
 
 
-def _tint_matrix(tint: tuple) -> "native.D2D1_MATRIX_5X4_F":
-    """A 5x4 color matrix remapping luminance onto ``tint`` (the D2D analogue of
-    macOS's CIColorMonochrome): every pixel becomes ``tint`` scaled by its own
-    Rec.601 luma, so black stays black and white becomes the full tint. Pure."""
-    tr, tg, tb = (c / 255.0 for c in tint[:3])
-    lr, lg, lb = 0.299, 0.587, 0.114  # Rec.601 luma weights
-    return native.D2D1_MATRIX_5X4_F(
-        lr * tr, lr * tg, lr * tb, 0.0,
-        lg * tr, lg * tg, lg * tb, 0.0,
-        lb * tr, lb * tg, lb * tb, 0.0,
-        0.0,     0.0,     0.0,     1.0,
-        0.0,     0.0,     0.0,     0.0,
-    )
+# The post effect's colour, as macOS's Core Image filters compute it (xefm#1034;
+# WindowsBackend._build_crt_chain): in linear light.
+_LUMA_709 = (0.2125, 0.7154, 0.0721)
 
 
-def _glow_matrix(glow: float) -> "native.D2D1_MATRIX_5X4_F":
-    """A 5x4 color matrix that lifts brightness and contrast (the D2D analogue of
-    macOS's CIColorControls glow stage), making the phosphor feel emissive.
-    ``glow`` 0..1 scales both. Contrast pivots around mid-gray. Pure."""
-    contrast = 1.0 + glow * 0.15
-    brightness = glow * 0.12
-    bias = (0.5 - 0.5 * contrast) + brightness  # keep the pivot at 0.5, then lift
-    return native.D2D1_MATRIX_5X4_F(
-        contrast, 0.0,      0.0,      0.0,
-        0.0,      contrast, 0.0,      0.0,
-        0.0,      0.0,      contrast, 0.0,
-        0.0,      0.0,      0.0,      1.0,
-        bias,     bias,     bias,     0.0,
-    )
+def _srgb_to_linear(v: float) -> float:
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _linear_to_srgb(v: float) -> float:
+    return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
+
+
+# The sRGB curve both ways, as table-transfer tables (interpolated between
+# entries; 256 of them land within rounding of the exact curve).
+_SRGB_DECODE = [_srgb_to_linear(i / 255.0) for i in range(256)]
+_SRGB_ENCODE = [_linear_to_srgb(i / 255.0) for i in range(256)]
+
+
+def _matrix(rows: list) -> "native.D2D1_MATRIX_5X4_F":
+    """A Direct2D 5x4 colour matrix from its rows: one per input channel (r, g,
+    b, a) and the bias, each listing what it gives the outputs (r, g, b, a)."""
+    return native.D2D1_MATRIX_5X4_F(*(v for row in rows for v in row))
+
+
+def _opaque_matrix() -> "native.D2D1_MATRIX_5X4_F":
+    """The colour as it is, alpha 1 (the colour matrix in premultiplied mode
+    divides it out first): the grading's input, its alpha put back at the end."""
+    return _matrix([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0], [0, 0, 0, 1]])
+
+
+def _luma_matrix() -> "native.D2D1_MATRIX_5X4_F":
+    """Every channel the Rec. 709 luminance (CIColorMonochrome's), alpha kept."""
+    lr, lg, lb = _LUMA_709
+    return _matrix([[lr, lr, lr, 0], [lg, lg, lg, 0], [lb, lb, lb, 0], [0, 0, 0, 1], [0, 0, 0, 0]])
+
+
+def _scale_matrix(k: float) -> "native.D2D1_MATRIX_5X4_F":
+    """Every channel, alpha too, times ``k``: the bloom's strength."""
+    return _matrix([[k, 0, 0, 0], [0, k, 0, 0], [0, 0, k, 0], [0, 0, 0, k], [0, 0, 0, 0]])
+
+
+def _glow_controls(glow: float) -> tuple:
+    """The CIColorControls macOS's glow asks for: contrast, saturation,
+    brightness."""
+    return 1.0 + glow * 0.15, 1.0 + glow * 0.4, glow * 0.12
+
+
+def _controls_matrix(contrast: float, saturation: float, brightness: float) -> "native.D2D1_MATRIX_5X4_F":
+    """CIColorControls on linear colour, as one matrix: contrast about 0.5, then
+    saturation about the Rec. 709 luminance, then brightness added. Pure."""
+    c, sat = contrast, saturation
+    rows = []
+    for i in range(3):
+        rows.append([c * (sat * (1.0 if i == j else 0.0) + (1.0 - sat) * _LUMA_709[i]) for j in range(3)] + [0.0])
+    bias = 0.5 * (1.0 - c) + brightness
+    rows += [[0.0, 0.0, 0.0, 1.0], [bias, bias, bias, 0.0]]
+    return _matrix(rows)
+
+
+def _linear_tint(tint: tuple) -> tuple:
+    """The tint's colour in linear light."""
+    return tuple(_srgb_to_linear(c / 255.0) for c in tint[:3])
+
+
+def _bloom_radius(effect: Any) -> float:
+    """CIBloom's radius macOS asks for, in points: it grows with the strength,
+    held to half a scanline when scanlines are drawn."""
+    radius = effect.bloom * 18.0
+    if effect.scanline > 0:
+        radius = min(radius, _SCANLINE_PERIOD * 0.5)
+    return radius
 
 # Icon names -> emoji glyphs, same MVP icon implementation as the macOS
 # backend (draw_icon just queues a "text" command for the glyph).
@@ -1239,6 +1282,8 @@ class WindowsBackend(Backend):
                                  # render pass (see set_background).
             "background_shader": True,  # GPU (D3D11 + HLSL) fragment-shader
                                         # background; gated on HAVE_D3D_SHADER below.
+            "foreground_shader": True,  # a scene over everything (set_foreground);
+                                        # gated with the background's.
         }
     )
 
@@ -1248,7 +1293,8 @@ class WindowsBackend(Backend):
         # actually usable (d3dcompiler present); otherwise the app falls back to a
         # segment background or a solid color, same as the macOS Metal gate.
         if not HAVE_D3D_SHADER:
-            return CapabilityProfile({**self.PROFILE, "background_shader": False})
+            return CapabilityProfile({**self.PROFILE, "background_shader": False,
+                                      "foreground_shader": False})
         return self.PROFILE
 
     def __init__(
@@ -1348,9 +1394,9 @@ class WindowsBackend(Backend):
         # across frames while the display list still draws them.
         self._shadow_casters: dict[tuple, Any] = {}
         # Active CRT post-processing effect (set_post_effect), or None. When set,
-        # _render routes the frame through a Direct2D-effects composite pass
-        # (_composite_post_effect); a terminal backend has no such pass and this
-        # stays None. See puikit.posteffect.PostEffect.
+        # _render draws the UI through a Direct2D-effects graph (_effect_ui) and
+        # the overlays over it (_render_crt_overlays). See
+        # puikit.posteffect.PostEffect.
         self._post_effect: Any | None = None
         # The persistent effect graph consuming it, (re)built by _build_crt_chain
         # whenever the effect or the render target changes; None while there's no
@@ -1370,8 +1416,8 @@ class WindowsBackend(Backend):
         # The text buffer's height in window heights (_grow_text_buffer).
         self._text_buffer_rows = 2.0
         self._shadow_plans: dict[int, tuple] = {}
-        # The current frame's render target: the swap-chain bitmap normally, or a
-        # command list while the CRT pass captures the frame for compositing.
+        # The current draw's render target: the swap-chain bitmap, the UI bitmap,
+        # or a command list recording the UI for a post effect (_record_display_list).
         self._frame_target: Any = None
         # The UI bitmap: the display list drawn into an offscreen bitmap, drawn
         # over the background on every frame until the list changes (see
@@ -1539,6 +1585,18 @@ class WindowsBackend(Backend):
         self._bg_size_seen: tuple = ()
         self._bg_size_since = 0.0
         self._bg_opacity = 1.0
+        # The foreground (set_foreground): a scene over the UI and the post
+        # effect, rendered into a texture of its own cleared to transparent and
+        # composited last with premultiplied alpha. Its own renderer, motion and
+        # share of the GPU.
+        self._foreground: Any = None
+        self._fg_d3d: Any = None
+        self._fg_motion = SceneMotion()
+        self._fg_scale = ScaleCalibration()
+        self._fg_size_seen: tuple = ()
+        self._fg_size_since = 0.0
+        self._fg_opacity = 1.0
+        self._fg_tex: Any = None            # this frame's (_render)
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -1685,6 +1743,7 @@ class WindowsBackend(Backend):
         # background yet, so this no-ops). _release_render_resources dropped the
         # stale one, which pointed at the now-freed device.
         self._sync_shader_layer()
+        self._sync_foreground_renderer()   # likewise the foreground's
         # Secondary windows' swap chains live on the same device, so a
         # device-loss recreate has to rebuild theirs too (empty at first open).
         for handle in self._secondary_windows:
@@ -1709,6 +1768,9 @@ class WindowsBackend(Backend):
         if self._d3d_shader is not None:
             self._d3d_shader.close()
             self._d3d_shader = None
+        if self._fg_d3d is not None:
+            self._fg_d3d.close()
+            self._fg_d3d = None
         if self._gpu_timer is not None:
             self._gpu_timer.release()
             self._gpu_timer = None
@@ -2804,6 +2866,7 @@ class WindowsBackend(Backend):
         """Re-arm the ticker so the ramp (down or back up) runs now, and re-sync
         the roll band. Mirrors the macOS backend."""
         self._ensure_background_ticker()
+        self._ensure_foreground_ticker()
         self._sync_roll()
 
     @property
@@ -2902,10 +2965,9 @@ class WindowsBackend(Backend):
 
     @staticmethod
     def _effect_needs_composite(effect: Any) -> bool:
-        """Whether ``effect`` needs the full-frame Direct2D composite pass — a
-        color stage (tint / glow / bloom) or a painted overlay (scanline /
-        vignette / roll). ``drop_shadow`` alone does not (it's drawn inline in
-        _render_text), so a drop-shadow-only theme skips the frame capture."""
+        """Whether ``effect`` needs the effect graph — a colour stage (tint /
+        glow / bloom) or a painted overlay (scanline / vignette / roll).
+        ``drop_shadow`` alone does not (it's drawn inline in _render_text)."""
         return bool(
             effect.tint is not None or effect.glow or effect.bloom
             or effect.scanline or effect.vignette or effect.roll
@@ -2915,87 +2977,151 @@ class WindowsBackend(Backend):
         """(Re)build the persistent Direct2D-effects graph for the active effect.
         Safe with no effect or no render target (both leave ``_crt`` None). The
         effect objects are device-bound, so this also runs after a device-loss
-        recreate (see _create_render_resources)."""
+        recreate (see _create_render_resources).
+
+        The colour - tint, glow, bloom - is macOS's Core Image filters' (xefm#1034),
+        computed on the UI's pixels only, as AppKit's content filters do, and in
+        linear light (the sRGB curve, as 256-entry tables: Direct2D has no
+        sRGB-conversion effect) as Core Image does:
+
+        - tint, CIColorMonochrome: the Rec. 709 luminance overlaid with the tint;
+        - glow, CIColorControls: contrast about mid-grey, then saturation, then
+          brightness added;
+        - bloom, CIBloom: the larger of a pixel and the image blurred (sigma =
+          radius) times the strength.
+
+        The scanlines, vignette and roll lie over it all (_render_crt_overlays),
+        as macOS's effect layer does."""
         self._release_crt_chain()
         effect = self._post_effect
         if effect is None or self._render_target is None:
             return
         # ``drop_shadow`` is painted inline per glyph (see _render_text), not
-        # composited; an effect that asks *only* for it needs no capture pass, so
-        # leave ``_crt`` None and let the frame go straight to the swap chain.
+        # composited; an effect that asks *only* for it needs nothing here.
         if not self._effect_needs_composite(effect):
             return
         rt = self._render_target
-        crt: dict[str, Any] = {"color_chain": [], "blur": None, "opacity": None, "vignette": None}
+        crt: dict[str, Any] = {"effects": [], "source": [], "graded": None, "halo": None, "vignette": None}
+        # "graded": the UI with the colour; "halo": the bloom's part of it.
+        self._crt = crt
+        self._fx_gen = -1
+        if not (effect.tint is not None or effect.glow > 0 or effect.bloom > 0):
+            return  # overlays only: the UI is drawn as it is
+
+        def make(clsid: Any, *inputs: Any) -> Any:
+            eff = native.dc_create_effect(rt, clsid)
+            crt["effects"].append(eff)
+            try:   # linear values in 8 bits would band the darks
+                native.effect_set_value_enum(eff, native.D2D1_PROPERTY_PRECISION,
+                                             native.D2D1_BUFFER_PRECISION_16BPC_FLOAT)
+            except OSError:
+                pass
+            for i, src in enumerate(inputs):
+                if src is None:
+                    crt["source"].append((eff, i))   # the UI image, set per use
+                else:
+                    out = native.effect_get_output(src)
+                    native.effect_set_input(eff, i, out)
+                    out.release()
+            return eff
+
+        def matrix(src: Any, m: Any, straight: bool = True, clamp: bool = False) -> Any:
+            eff = make(native.CLSID_D2D1ColorMatrix, src)
+            native.effect_set_value_matrix_5x4(eff, native.D2D1_COLORMATRIX_PROP_COLOR_MATRIX, m)
+            native.effect_set_value_enum(
+                eff, native.D2D1_COLORMATRIX_PROP_ALPHA_MODE,
+                native.D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT if straight
+                else native.D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED)
+            if clamp:
+                native.effect_set_value_bool(eff, native.D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, True)
+            return eff
+
+        def transfer(src: Any, table: list) -> Any:
+            eff = make(native.CLSID_D2D1TableTransfer, src)
+            for prop in (native.D2D1_TABLETRANSFER_PROP_RED_TABLE,
+                         native.D2D1_TABLETRANSFER_PROP_GREEN_TABLE,
+                         native.D2D1_TABLETRANSFER_PROP_BLUE_TABLE):
+                native.effect_set_value_floats(eff, prop, table)
+            return eff
+
+        # The UI's colour, opaque (its alpha comes back at the end) and linear.
+        cur = transfer(matrix(None, _opaque_matrix(), straight=False), _SRGB_DECODE)
         if effect.tint is not None:
-            tint = native.dc_create_effect(rt, native.CLSID_D2D1ColorMatrix)
-            native.effect_set_value_matrix_5x4(
-                tint, native.D2D1_COLORMATRIX_PROP_COLOR_MATRIX, _tint_matrix(effect.tint))
-            crt["color_chain"].append(tint)
+            luma = matrix(cur, _luma_matrix())
+            flood = make(native.CLSID_D2D1Flood)
+            native.effect_set_value_vector4(
+                flood, native.D2D1_FLOOD_PROP_COLOR, (*_linear_tint(effect.tint), 1.0))
+            cur = make(native.CLSID_D2D1Blend, luma, flood)   # dest luma, source tint
+            native.effect_set_value_enum(cur, native.D2D1_BLEND_PROP_MODE, native.D2D1_BLEND_MODE_OVERLAY)
         if effect.glow > 0:
-            glow = native.dc_create_effect(rt, native.CLSID_D2D1ColorMatrix)
-            native.effect_set_value_matrix_5x4(
-                glow, native.D2D1_COLORMATRIX_PROP_COLOR_MATRIX, _glow_matrix(effect.glow))
-            crt["color_chain"].append(glow)
+            cur = matrix(cur, _controls_matrix(*_glow_controls(effect.glow)), clamp=True)
+        cur = make(native.CLSID_D2D1AlphaMask, cur, None)   # the UI's alpha back: premultiplied
         if effect.bloom > 0:
-            blur = native.dc_create_effect(rt, native.CLSID_D2D1GaussianBlur)
-            # A TIGHT, DPI-scaled blur so the phosphor bloom hugs the glyph strokes
-            # and softens them into an emissive glow (matching macOS). A wide blur
-            # spreads a thin stroke's energy so thin it reads as a faint haze and
-            # the text stays crisp — the wrong look for mostly-text content. The
-            # bloom sees content only (scanlines are painted afterwards).
+            blur = make(native.CLSID_D2D1GaussianBlur, cur)
             native.effect_set_value_float(
                 blur, native.D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-                (2.0 + effect.bloom * 7.0) * self._dpi_scale)
-            opacity = native.dc_create_effect(rt, native.CLSID_D2D1Opacity)
-            # Strong additive intensity so the tight halo actually lifts the glyph
-            # edges; the preset's 0.30 lands near 0.9.
-            native.effect_set_value_float(
-                opacity, native.D2D1_OPACITY_PROP_OPACITY, min(1.0, 0.6 + effect.bloom))
-            crt["blur"], crt["opacity"] = blur, opacity
-        self._crt = crt
+                _bloom_radius(effect) * self._dpi_scale)
+            halo = matrix(blur, _scale_matrix(effect.bloom))
+            # The larger of the two: exact where the UI is opaque or bare (the
+            # halo over the background), nearly so where it is translucent
+            # (the blend's alpha is a union, not a maximum).
+            cur = make(native.CLSID_D2D1Blend, cur, halo)
+            native.effect_set_value_enum(cur, native.D2D1_BLEND_PROP_MODE, native.D2D1_BLEND_MODE_LIGHTEN)
+            crt["halo"] = halo
+        # The table transfer divides the alpha out and multiplies it back itself.
+        crt["graded"] = transfer(cur, _SRGB_ENCODE)
 
     def _release_crt_chain(self) -> None:
         if self._crt is None:
             return
-        for eff in self._crt["color_chain"]:
+        for eff in self._crt["effects"]:
             eff.release()
-        for key in ("blur", "opacity"):
-            if self._crt[key] is not None:
-                self._crt[key].release()
         cached = self._crt.get("vignette")
         if cached is not None:
             cached[1].release()  # (key, brush)
         self._crt = None
+        self._fx_gen = -1
 
-    def _composite_post_effect(self, frame_cl: Any, now: float) -> None:
-        """Draw the captured frame (``frame_cl``) to the swap-chain target through
-        the CRT chain — color stages + base, then the additive bloom halo — and
-        finally paint the scanline / vignette / roll overlays on top. Bloom blurs
-        the *content only* (the overlays aren't in ``frame_cl``), so the phosphor
-        glow reads as a clean halo and the scanlines stay crisp instead of being
-        washed out by the blur. Assumes an open BeginDraw on the swap-chain target;
-        transient effect-output handles are released here (the effect objects
-        themselves persist in ``_crt``)."""
-        rt = self._render_target
+    def _effect_ui(self, ui: Any) -> Any:
+        """The UI image ``ui`` (the UI bitmap, or a command list of the display
+        list) with the post effect's colour, in the effect bitmap: drawn again
+        only when the UI was (a background tick reuses it). ``ui`` itself when
+        the effect has no colour. Retargets the device context: call outside
+        the frame's draw batch."""
         crt = self._crt
-        outs = []  # GetOutput handles to release once drawn
-        colored = frame_cl
-        for eff in crt["color_chain"]:
-            native.effect_set_input(eff, 0, colored)
-            colored = native.effect_get_output(eff)
-            outs.append(colored)
-        native.dc_draw_image(rt, colored)  # base, source-over onto the cleared target
-        if crt["blur"] is not None:
-            native.effect_set_input(crt["blur"], 0, colored)
-            blurred = native.effect_get_output(crt["blur"])
-            native.effect_set_input(crt["opacity"], 0, blurred)
-            bloom = native.effect_get_output(crt["opacity"])
-            outs += [blurred, bloom]
-            native.dc_draw_image(rt, bloom, native.D2D1_COMPOSITE_MODE_PLUS)  # additive glow
-        for handle in outs:
-            handle.release()
-        self._render_crt_overlays(now)
+        if crt is None or crt["graded"] is None:
+            return ui
+        rt = self._render_target
+        size = self._client_size_px()
+        fresh = ui is self._ui_bitmap and self._fx_gen == self._ui_gen
+        if self._fx_bitmap is None or self._fx_size != size:
+            self._release_fx_bitmap()
+            self._fx_bitmap = native.dc_create_target_bitmap(rt, *size)
+            self._fx_size = size
+            fresh = False
+        if fresh:
+            return self._fx_bitmap
+        for eff, index in crt["source"]:
+            native.effect_set_input(eff, index, ui)
+        native.dc_set_target(rt, self._fx_bitmap)
+        native.rt_begin_draw(rt)
+        try:
+            native.rt_clear(rt, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 0.0))
+            graded = native.effect_get_output(crt["graded"])
+            native.dc_draw_image(rt, graded)
+            graded.release()
+        finally:
+            hr = native.rt_end_draw(rt)
+            native.dc_set_target(rt, self._target_bitmap)
+            # The effects hold the image; let the bitmap go with the next one.
+            empty = native.ComPtr(0)
+            for eff, index in crt["source"]:
+                native.effect_set_input(eff, index, empty)
+        if (hr & 0xFFFFFFFF) == 0x8899000C:  # D2DERR_RECREATE_TARGET
+            self._fx_gen = -1
+            return ui
+        self._fx_gen = self._ui_gen if ui is self._ui_bitmap else -1
+        return self._fx_bitmap
 
     def _render_crt_overlays(self, now: float) -> None:
         """Paint the scanline / vignette / roll overlays over the composited frame
@@ -3103,7 +3229,7 @@ class WindowsBackend(Backend):
             self._ensure_roll_ticker()
         else:
             # The tick callback unregisters itself once _crt_roll is None; clearing
-            # it also stops _composite_post_effect from drawing the band.
+            # it also stops _render_crt_overlays from drawing the band.
             self._crt_roll = None
 
     def _ensure_roll_ticker(self) -> None:
@@ -3220,6 +3346,12 @@ class WindowsBackend(Backend):
     _text_buffer_rows = 2.0
     _shadow_plans: Any = None
     _ui_bitmap_size: Any = None
+    #: Counts the UI bitmap's drawings: the effect bitmap (_fx_bitmap) holds
+    #: the post effect's colour of drawing _fx_gen, redone once they differ.
+    _ui_gen = 0
+    _fx_bitmap: Any = None
+    _fx_size: Any = None
+    _fx_gen = -1
     #: Per-colour brushes, and the brush made with the render target.
     _brushes: Any = None
     _brush_shared: Any = None
@@ -3323,6 +3455,7 @@ class WindowsBackend(Backend):
         self._ui_cache = layer
         self._ui_cache_front = front
         self._ui_pixels_front, self._ui_pixels_key = front, key
+        self._ui_gen += 1
         return layer
 
     def _ui_unchanged(self, front: list, key: tuple) -> bool:
@@ -3337,6 +3470,14 @@ class WindowsBackend(Backend):
             self._ui_bitmap.release()
             self._ui_bitmap = None
             self._ui_bitmap_size = None
+        self._release_fx_bitmap()
+
+    def _release_fx_bitmap(self) -> None:
+        if self._fx_bitmap is not None:
+            self._fx_bitmap.release()
+            self._fx_bitmap = None
+            self._fx_size = None
+        self._fx_gen = -1
 
     @_holds_render_lock
     def _render(self) -> None:
@@ -3352,10 +3493,9 @@ class WindowsBackend(Backend):
         # The list this frame draws, taken once: on the render thread the UI
         # thread presents the next one meanwhile (see _render_thread.py).
         front = self._front
-        # With a CRT effect active, the frame is drawn into a command list first
-        # so the composite pass (below) can run it through the Direct2D effect
-        # chain before it reaches the swap chain. Without one, the display list
-        # goes straight to the back buffer as before.
+        # A post effect's colour is the UI's alone (xefm#1034): the UI image goes
+        # through the effect graph into a bitmap of its own (_effect_ui), drawn
+        # over the background like the UI bitmap; its overlays lie over both.
         use_effect = self._post_effect is not None and self._crt is not None
         # A shader background renders on the shared D3D device into its own texture
         # *before* the D2D frame opens: D3D and D2D share this device's immediate
@@ -3364,6 +3504,11 @@ class WindowsBackend(Backend):
         shader_tex = None
         if isinstance(self._background, Shader) and self._d3d_shader is not None:
             shader_tex = self._render_shader_texture(now)
+        # The foreground likewise, before the batch opens; drawn last (_draw_frame,
+        # or after the post effect's composite).
+        self._fg_tex = None
+        if self._foreground is not None and self._fg_d3d is not None:
+            self._fg_tex = self._render_foreground_texture(now)
         # Both passes below (the UI bitmap and the frame itself) may draw shadows,
         # and neither may retarget the device context once its batch is open.
         self._prepare_shadows(front)
@@ -3377,13 +3522,16 @@ class WindowsBackend(Backend):
         # it retargets the device context, which is illegal inside an open draw
         # batch. None means this frame runs the Python pass inline.
         ui_cl = self._acquire_ui_cache(now, front)
-        frame_cl = None
-        if use_effect:
-            frame_cl = native.dc_create_command_list(rt)
-            native.dc_set_target(rt, frame_cl)
-            self._frame_target = frame_cl
-        else:
-            self._frame_target = self._target_bitmap
+        ui_list = None
+        if use_effect and self._crt["graded"] is not None:
+            if ui_cl is None:
+                # A transition draws the list into the frame: record it instead.
+                ui_list = ui_cl = self._record_display_list(now, front)
+            try:
+                ui_cl = self._effect_ui(ui_cl)
+            except OSError:
+                ui_cl = None   # a lost device; the frame below finds it too
+        self._frame_target = self._target_bitmap
         native.rt_begin_draw(rt)
         try:
             self._draw_frame(now, rt, ui_cl, shader_tex, front)
@@ -3395,25 +3543,8 @@ class WindowsBackend(Backend):
             raise
         hr = native.rt_end_draw(rt)
         device_lost = (hr & 0xFFFFFFFF) == 0x8899000C  # D2DERR_RECREATE_TARGET
-        if use_effect and not device_lost:
-            try:
-                native.command_list_close(frame_cl)
-                native.dc_set_target(rt, self._target_bitmap)
-                self._frame_target = self._target_bitmap
-                native.rt_begin_draw(rt)
-                native.rt_clear(rt, native.D2D1_COLOR_F(0.0, 0.0, 0.0, 1.0))
-                self._composite_post_effect(frame_cl, now)
-                hr = native.rt_end_draw(rt)
-                device_lost = (hr & 0xFFFFFFFF) == 0x8899000C
-            except OSError:
-                device_lost = True  # a lost device surfaces mid-composite; recreate below
-        if frame_cl is not None:
-            # Re-bind the swap-chain target and drop the command list before any
-            # recreate, so a device-loss frame doesn't leak it or leave the DC
-            # pointed at freed memory.
-            native.dc_set_target(rt, self._target_bitmap)
-            self._frame_target = self._target_bitmap
-            frame_cl.release()
+        if ui_list is not None:
+            ui_list.release()
         render_ms = (time.perf_counter() - started) * 1000.0
         if self._gpu_timer is not None:
             self._gpu_timer.end()
@@ -3449,6 +3580,29 @@ class WindowsBackend(Backend):
             native.dc_draw_image(rt, ui_cl)
         else:
             self._render_display_list(now, front)
+        # Back to front: background, UI, the post effect's overlays, foreground.
+        if self._post_effect is not None and self._crt is not None:
+            self._render_crt_overlays(now)
+        self._render_foreground_layer()
+
+    def _record_display_list(self, now: float, front: list) -> Any:
+        """``front`` drawn into a command list over transparency: the UI image a
+        post effect's colour reads while a transition keeps the UI bitmap out.
+        Outside the frame's draw batch (it retargets the device context)."""
+        rt = self._render_target
+        cl = native.dc_create_command_list(rt)
+        native.dc_set_target(rt, cl)
+        self._frame_target = cl
+        native.rt_begin_draw(rt)
+        try:
+            native.rt_set_antialias_mode(rt, native.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+            self._render_display_list(now, front)
+        finally:
+            native.rt_end_draw(rt)
+            native.command_list_close(cl)
+            native.dc_set_target(rt, self._target_bitmap)
+            self._frame_target = self._target_bitmap
+        return cl
 
     def _stats_begin_frame(self) -> list[float]:
         """PUIKIT_FPS: read back the GPU times of earlier frames and open this
@@ -4249,26 +4403,40 @@ class WindowsBackend(Backend):
         top-left part, so the fraction changes without steps or rebuilds.
         Returns the texture (None: the bare backdrop); self._bg_opacity is how
         much of it to show and the D3D object's ``drawn`` the part to show."""
-        d3d, bg, cal = self._d3d_shader, self._background, self._bg_scale
+        return self._render_scene_texture(now, self._d3d_shader, self._background,
+                                          self._bg_scale, self._bg_motion, "_bg", "background")
+
+    def _render_foreground_texture(self, now: float) -> Any:
+        """The foreground's frame (as the background's), into its own texture
+        cleared to transparent; self._fg_opacity is how much of it to show."""
+        return self._render_scene_texture(now, self._fg_d3d, self._foreground,
+                                          self._fg_scale, self._fg_motion, "_fg", "foreground")
+
+    def _render_scene_texture(self, now: float, d3d: Any, scene: Any, cal: Any,
+                              motion: Any, slot: str, what: str) -> Any:
+        """One scene's frame: measure it when it or the settled size is new, and
+        render it at the fraction measured. ``slot`` names its size and opacity
+        attributes (``_bg`` / ``_fg``)."""
         cw, ch = self._client_size_px()
-        base = bg.render_scale(self._dpi_scale)
+        base = scene.render_scale(self._dpi_scale)
         size = (cw, ch, self._dpi_scale)
-        if size != self._bg_size_seen:
-            self._bg_size_seen, self._bg_size_since = size, now
-        if now - self._bg_size_since >= _BG_SCALE_SETTLE and d3d.settled:
+        if size != getattr(self, slot + "_size_seen"):
+            setattr(self, slot + "_size_seen", size)
+            setattr(self, slot + "_size_since", now)
+        if now - getattr(self, slot + "_size_since") >= _BG_SCALE_SETTLE and d3d.settled:
             # A new scene fades in as it is measured; a new size keeps showing.
-            cal.begin((id(bg), size), fade_in=cal.pending or cal.key[0] != id(bg), now=now,
-                      adaptive=getattr(bg, "adaptive_scale", True))
-        self._bg_opacity = cal.opacity(now)
+            cal.begin((id(scene), size), fade_in=cal.pending or cal.key[0] != id(scene), now=now,
+                      adaptive=getattr(scene, "adaptive_scale", True))
+        setattr(self, slot + "_opacity", cal.opacity(now))
         if cal.pending:
-            return None                    # not measurable yet: the backdrop alone
+            return None                    # not measurable yet: nothing of it
         fraction = cal.fraction(now)
         w, h = max(1, int(cw * base)), max(1, int(ch * base))
-        args = (w, h, self._bg_clock, _smoothstep(self._bg_fade))
-        kwargs = dict(seed=self._bg_seeds.seed, seed_prev=self._bg_seeds.prev,
-                      seed_mix=self._bg_seeds.mix, pixel_scale=self._dpi_scale * base * fraction,
+        args = (w, h, motion.clock, _smoothstep(motion.fade))
+        kwargs = dict(seed=motion.seeds.seed, seed_prev=motion.seeds.prev,
+                      seed_mix=motion.seeds.mix, pixel_scale=self._dpi_scale * base * fraction,
                       fraction=fraction)
-        rate = float(getattr(bg, "frame_rate", 0.0) or 0.0) or 60.0
+        rate = float(getattr(scene, "frame_rate", 0.0) or 0.0) or 60.0
         if not cal.measuring:
             return d3d.render_to_texture(*args, **kwargs)
         decided = False
@@ -4292,8 +4460,8 @@ class WindowsBackend(Backend):
             decided = cal.record(ms, rate, now)
         if decided:
             a, b = cal.model or (0.0, 0.0)
-            _logger.info("background scale %.2f of %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
-                         cal.factor, base, a, b, cal.allowed)
+            _logger.info("%s scale %.2f of %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
+                         what, cal.factor, base, a, b, cal.allowed)
         return tex
 
     def _render_shader_backdrop(self, shader_tex: Any) -> None:
@@ -4320,6 +4488,91 @@ class WindowsBackend(Backend):
             native.rt_draw_bitmap(self._render_target, bitmap, dest, self._bg_opacity, source)
         finally:
             bitmap.release()
+
+    # --- the foreground: a scene over everything ---------------------------------
+
+    def _render_foreground_layer(self) -> None:
+        """Composite this frame's foreground texture over what is drawn so far,
+        premultiplied, only the part the frame drew, stretched over the window."""
+        tex = self._fg_tex
+        if tex is None or self._fg_d3d is None:
+            return
+        bitmap = native.dc_wrap_texture_as_bitmap(self._render_target, tex.addr, premultiplied=True)
+        if bitmap is None:
+            return
+        try:
+            cw, ch = self._client_size_px()
+            dest = native.D2D1_RECT_F(0.0, 0.0, float(cw), float(ch))
+            dw, dh = self._fg_d3d.drawn
+            source = (native.D2D1_RECT_F(0.0, 0.0, max(0.5, dw - 0.5), max(0.5, dh - 0.5))
+                      if dw > 0 and dh > 0 else None)
+            native.rt_draw_bitmap(self._render_target, bitmap, dest, self._fg_opacity, source)
+        finally:
+            bitmap.release()
+
+    @_holds_render_lock
+    def set_foreground(self, scene: Any | None) -> None:
+        """See ``Backend.set_foreground``."""
+        scene = scene if isinstance(scene, Shader) and not scene.is_noop else None
+        self._foreground = scene
+        if scene is not None:
+            self._fg_motion.scene_set()
+            self._fg_scale.reset()
+        self._sync_foreground_renderer()
+        self._ensure_foreground_ticker()
+        if self._hwnd:
+            native.user32.InvalidateRect(self._hwnd, None, False)
+
+    @_holds_render_lock
+    def set_scene_budget(self, background: float = 0.25, foreground: float = 0.25) -> None:
+        """See ``Backend.set_scene_budget``."""
+        self._bg_scale.set_budget(background)
+        self._fg_scale.set_budget(foreground)
+
+    def _sync_foreground_renderer(self) -> None:
+        """Make (or drop) the foreground's renderer on the backend's D3D device,
+        cleared to transparent; compiled off this thread, as the background's."""
+        scene = self._foreground
+        if scene is None:
+            if self._fg_d3d is not None:
+                self._fg_d3d.close()
+                self._fg_d3d = None
+            return
+        if not HAVE_D3D_SHADER or self._d3d_device is None:
+            return
+        if self._fg_d3d is None:
+            self._fg_d3d = D3DShaderBackground(self._d3d_device.addr)
+            if not self._fg_d3d.available:
+                self._fg_d3d = None
+                return
+            self._fg_d3d.transparent = True
+            self._fg_d3d.on_ready = self._on_shader_ready
+        if not self._fg_d3d.set_shader(scene, wait=False):
+            sys.stderr.write(f"[puikit] foreground shader failed to compile: {self._fg_d3d.error}\n")
+
+    def _ensure_foreground_ticker(self) -> None:
+        if self._fg_motion.running or self._foreground is None:
+            return
+        self._fg_motion.arm(time.monotonic())
+        self.request_animation_ticks(self._foreground_tick)
+
+    def _foreground_tick(self) -> bool:
+        """Ease and advance the foreground's motion (the frame the tick asks for
+        renders it), and park once settled - as _background_tick."""
+        scene = self._foreground
+        if scene is None:
+            self._fg_motion.running = False
+            return False
+        now = time.monotonic()
+        motion = self._fg_motion
+        fade_target = motion.step(now, scene, self._bg_user_active(now), self.reduced_motion,
+                                  _BG_RAMP_UP, _BG_RAMP_DOWN)
+        if motion.settled(fade_target):
+            motion.park()
+            if self._hwnd:
+                native.user32.InvalidateRect(self._hwnd, None, False)
+            return False
+        return True
 
     def _render_round_rect(
         self, x: float, y: float, w: float, h: float, radius: float | None, style: Style, hints: dict[str, Any]
@@ -5592,6 +5845,7 @@ class WindowsBackend(Backend):
         if self._crt_roll is not None:
             self._ensure_roll_ticker()
         self._ensure_background_ticker()
+        self._ensure_foreground_ticker()
         if self._handler is not None:
             self._handler(event)
 
@@ -5934,6 +6188,7 @@ class WindowsBackend(Backend):
                 if self._crt_roll is not None:
                     self._ensure_roll_ticker()
                 self._ensure_background_ticker()
+                self._ensure_foreground_ticker()
             return 0
         if msg == _WM_CALL_ON_MAIN_THREAD:
             self._drain_main_thread_callbacks()

@@ -648,13 +648,13 @@ are as they will be - reasons above that rest on measurements taken before:
   posts in the probe above. XeFM Pocket's views share one draw thread, so
   that wait holds up the other windows' frames. Find which windows draw
   while not shown, and whether they should.
-- Post effects. Today the web and Android run one fragment shader over the
+- Post effects. Before, the web and Android ran one fragment shader over the
   kept UI surface and the background (Android's is the web's, ported);
-  Windows runs Direct2D's built-in effects over a command list of the frame
-  and paints scanlines, vignette and roll as fills on top; macOS paints
+  Windows ran Direct2D's built-in effects over a command list of the frame
+  and painted scanlines, vignette and roll as fills on top; macOS painted
   those into the UI raster and colors through layer content filters
-  (built-in CIFilters only), so every tick of a roll records the whole UI
-  again and the GPU paints it again. Decided (December 2026):
+  (built-in CIFilters only), so every tick of a roll recorded the whole UI
+  again and the GPU painted it again. Decided (December 2026):
   - An effect never rewrites the UI's pixels: it is composited over them.
   - The backends look as alike as they can; an effect can be made to reach
     the UI alone, or the background too.
@@ -662,8 +662,8 @@ are as they will be - reasons above that rest on measurements taken before:
     cost in performance: where an effect would cost, its variety gives way.
   - macOS: the UI's pixels are made by Core Animation on the GPU, out of the
     app's reach (custom CIFilters are dropped there), and painting them
-    ourselves costs 1.4-3.5 times (section 3). So scanlines, vignette, roll
-    and flicker move to a layer of their own over the UI (below), and an effect on the UI's own
+    ourselves costs 1.4-3.5 times (section 3). So scanlines, vignette and
+    roll move to a layer of their own over the UI (below), and an effect on the UI's own
     pixels (curvature, block noise) is drawn within what CoreGraphics does
     while the UI is drawn, or with a built-in CIFilter if one serves - not as
     a post effect.
@@ -678,6 +678,11 @@ are as they will be - reasons above that rest on measurements taken before:
     crossing in front of the UI, as a scene); it goes over everything,
     post effect included. Its own API is designed apart (`set_foreground`,
     starting as preview); `PostEffect` stays as it is.
+  - Settled: no backend draws the UI again for a post effect's overlays -
+    macOS and Android give them a layer of their own, Windows and the web
+    draw them over a UI bitmap they keep - and all four draw macOS's look
+    ([`post_effects.md`](post_effects.md) §4). Flicker is drawn by none
+    (macOS never drew it).
 
 - The Windows text shadow's heaviest frames are the ones that bring many new
   runs at once (XeFM's viewer opened the first time: 40 ms) and the one that

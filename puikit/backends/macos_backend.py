@@ -255,8 +255,8 @@ except ImportError:
 #: Scanline pitch in points (one dark + one light row). The CIBloom radius is
 #: capped against it when scanlines are on (see _build_ci_filters): it was what
 #: kept a bloom from washing out lines painted under it. The lines now lie over
-#: the bloom, in the effect's layer; the cap stays so the look does not change
-#: until the backends' looks are matched (docs/frame_timing.md section 4).
+#: the bloom, in the effect's layer; the cap stays, part of the look every
+#: backend draws (docs/post_effects.md section 4).
 _SCANLINE_PERIOD = 4.0
 
 try:
