@@ -528,9 +528,20 @@ def test_ime_preedit_and_commit_events():
 
 def test_resize_fires_on_any_pixel_change():
     b = WebBackend(open_browser=False)
+    b._awaiting_connect = True                           # open() waiting
     b._on_message('{"type":"resize","w":800,"h":600}')  # first = connect, no event
+    b._awaiting_connect = False
     assert _drain_queue(b) == []
     b._on_message('{"type":"resize","w":801,"h":600}')  # sub-cell change still repaints
+    events = _drain_queue(b)
+    assert len(events) == 1 and events[0].type is EventType.RESIZE
+
+
+def test_a_first_size_after_open_gave_up_is_a_resize():
+    # open() renders for the seed size once it stops waiting (a page opened
+    # late, a View whose screen was off); the real size must then repaint.
+    b = WebBackend(open_browser=False)
+    b._on_message('{"type":"resize","w":800,"h":600}')
     events = _drain_queue(b)
     assert len(events) == 1 and events[0].type is EventType.RESIZE
 
