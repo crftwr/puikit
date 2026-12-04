@@ -663,19 +663,21 @@ are as they will be - reasons above that rest on measurements taken before:
   - macOS: the UI's pixels are made by Core Animation on the GPU, out of the
     app's reach (custom CIFilters are dropped there), and painting them
     ourselves costs 1.4-3.5 times (section 3). So scanlines, vignette, roll
-    and flicker move to the foreground (below), and an effect on the UI's own
+    and flicker move to a layer of their own over the UI (below), and an effect on the UI's own
     pixels (curvature, block noise) is drawn within what CoreGraphics does
     while the UI is drawn, or with a built-in CIFilter if one serves - not as
     a post effect.
-  - Three layers make the window: the **background** (a shader's scene, a
-    wallpaper), the **UI**, and the **foreground** over it. The foreground
-    pairs with the background: it holds the effect's moving parts first, and
-    is not limited to effects (something crossing in front of the UI, as a
-    scene). On macOS it is a layer over the UI view (Core Animation layers:
-    a repeated row, a gradient, a band moved by an animation); the others
-    composite it last, over their kept UI. Its own API is designed apart
-    (`set_foreground`, starting as preview); `PostEffect` stays as it is and
-    is drawn there.
+  - The window, back to front: the **background** (a shader's scene, a
+    wallpaper), the **UI**, the **post effect**, and the **foreground**. The
+    post effect belongs to the UI's side, so each part may be realized as
+    cheaply as a backend can - without a layer where that serves (macOS's
+    colour filters on the view, Windows' fills over its kept UI) - and on
+    macOS its moving parts are a layer over the UI (Core Animation layers: a
+    repeated row, a gradient, a band moved by an animation). The foreground
+    pairs with the background and is not limited to effects (something
+    crossing in front of the UI, as a scene); it goes over everything,
+    post effect included. Its own API is designed apart (`set_foreground`,
+    starting as preview); `PostEffect` stays as it is.
 
 - The Windows text shadow's heaviest frames are the ones that bring many new
   runs at once (XeFM's viewer opened the first time: 40 ms) and the one that
