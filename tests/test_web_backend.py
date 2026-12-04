@@ -979,3 +979,80 @@ def test_input_pending_sees_input_queued_or_left_in_the_batch():
     b._queue.put(Event(type=EventType.KEY, key="y"))
     b._drain(first, lambda e: seen.append(b.input_pending()))
     assert seen == [True, False]
+
+
+# --- blocks (DrawContext.draw_block) -----------------------------------------
+
+
+def _block_frames(blocks, frames=3):
+    from puikit import Panel, Style
+    from puikit.widgets import Widget
+
+    class Rows(Widget):
+        def __init__(self):
+            super().__init__()
+            self.shift = 0
+
+        def draw(self, ctx):
+            for i, text in enumerate(["alpha", "beta", "alpha", "gamma"]):
+                y = i + self.shift
+
+                def build(b, text=text):
+                    b.fill_rect(0, 0, 12, 1, Style(bg=(20, 40, 90)))
+                    b.draw_text(1, 0, text, Style(fg=(250, 200, 80), bg=(20, 40, 90)))
+                    b.draw_text(7, 0, "|", Style(fg=(120, 120, 120)))
+                if blocks:
+                    ctx.draw_block(text, 0, y, (12, 1), build)
+                else:
+                    class Pen:
+                        def fill_rect(s, x, yy, w, h, st, **k):
+                            ctx.fill_rect(x, y + yy, w, h, st, **k)
+
+                        def draw_text(s, x, yy, t, st, **k):
+                            ctx.draw_text(x, y + yy, t, st, **k)
+                    build(Pen())
+    b = _backend()
+    b._server = _FakeServer()
+    panel = Panel(b)
+    w = Rows()
+    panel.add(w, x=1, y=1, w=14, h=8)
+    out = []
+    for f in range(frames):
+        w.shift = f % 2
+        panel.render()
+        out.append(b._server.sent[-1]["ops"])
+    return out
+
+
+def test_a_block_reaches_the_page_as_the_calls_it_was_recorded_from():
+    assert _block_frames(blocks=True) == _block_frames(blocks=False)
+
+
+def test_a_block_is_one_piece_drawn_again_when_it_moves():
+    from puikit import Panel, Style
+    from puikit.widgets import Widget
+
+    class One(Widget):
+        y = 0
+
+        def draw(self, ctx):
+            ctx.draw_block("k", 0, self.y, (6, 1),
+                           lambda b: (b.fill_rect(0, 0, 6, 1, Style(bg=(1, 2, 3))),
+                                      b.draw_text(0, 0, "ab", Style(fg=(9, 9, 9)))))
+    b = _backend()
+    sent = []
+    b._server = type("S", (), {"send": lambda s, t: sent.append(json.loads(t)) or True})()
+    panel = Panel(b)
+    w = One()
+    panel.add(w, x=0, y=0, w=10, h=5)
+    panel.render()
+    w.y = 2
+    panel.render()
+    frames = [m for m in sent if m.get("type") == "frame"]
+    defs = [d for m in sent if m.get("type") == "defs" for d in m["defs"]]
+    # The block went down once; the second frame names it again, moved.
+    block_pieces = [d for d in defs if any(op[0] == "text" for op in d[1])]
+    assert len(block_pieces) == 1
+    pid = block_pieces[0][0]
+    assert pid in frames[0]["list"]
+    assert [pid, b._px_h(2)] in frames[1]["list"]

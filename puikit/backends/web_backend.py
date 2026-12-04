@@ -613,6 +613,29 @@ class WebBackend(Backend):
             alpha = max(alpha, min(1.0, opacity))  # a mark keeps its own floor
         self._back.append(("fill", x, y, w, h, style, alpha))
 
+    def draw_block(self, block: Any, x: float, y: float) -> None:
+        """A recorded block (DrawContext.draw_block) as one command: its row
+        taken out like any other, so in the frame it is one piece the page
+        keeps, and a block drawn again, or moved, is that piece again
+        (_frame_parts). The fills' opacity is taken now, as fill_rect would."""
+        self._back.append(("block", x, y, block,
+                           1.0 if self._reveal_exempt_depth > 0 else self.surface_opacity))
+
+    def _ser_block(self, cmd, ops):
+        """A block's ops: its recorded fills and text, from (x, y)."""
+        _, x, y, block, alpha = cmd
+        for name, args, kwargs in block.ops:
+            if name == "fill_rect":
+                dx, dy, w, h, style = args
+                a = alpha
+                opacity = kwargs.get("opacity")
+                if opacity is not None:
+                    a = max(a, min(1.0, opacity))
+                self._ser_fill(("fill", x + dx, y + dy, w, h, style, a), ops)
+            elif name == "draw_text":
+                dx, dy, text, style = args
+                self._ser_text(("text", x + dx, y + dy, text, style), ops)
+
     def draw_round_rect(
         self, x: float, y: float, w: float, h: float, radius: float | None,
         style: Style = DEFAULT_STYLE, hints: dict[str, Any] | None = None,
@@ -763,7 +786,7 @@ class WebBackend(Backend):
     #: Command kinds whose ops are kept at y = 0 and placed by the page with
     #: a vertical offset (_frame_parts): their second field is the row.
     _ROW_RELATIVE = frozenset({"fill", "box", "rrect", "check", "chevron", "dim", "flash",
-                               "shadow", "sbar", "text", "clip", "image"})
+                               "shadow", "sbar", "text", "clip", "image", "block"})
     _piece_ids = 0
     _piece_gen = 0
 
