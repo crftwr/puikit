@@ -106,23 +106,26 @@ are easy to rediscover the hard way:
 
 | Parameter | Where | Why |
 |---|---|---|
-| `tint` | `CIColorMonochrome`, content filter | |
+| `tint` | `CIColorMonochrome`, content filter on the UI view | |
 | `glow` | `CIColorControls` (saturation/brightness/contrast) | |
 | `bloom` | `CIBloom`, content filter | |
-| `scanline` | **render pass** (`_render_scanlines`) | AppKit's layer content filters honor only Apple's **built-in** CIFilters — a custom `CIFilter`/`CIKernel` subclass is **silently dropped**, no error. |
-| `vignette` | **render pass** (`_render_vignette`) | `CIVignette`'s fixed circular falloff portholes a non-square window; the render-pass version fits the live bounds. |
-| `roll` | render pass, drawn last | So the band sits on top of the scanlines and still passes through the color content filters. |
+| `scanline` | **the effect's layer** (`_fx_scanlines`: one row repeated by a `CAReplicatorLayer`) | AppKit's layer content filters honor only Apple's **built-in** CIFilters — a custom `CIFilter`/`CIKernel` subclass is **silently dropped**, no error. |
+| `vignette` | the effect's layer (`_fx_vignette`: a radial `CAGradientLayer`) | `CIVignette`'s fixed circular falloff portholes a non-square window; the gradient's ellipse fits the live bounds. |
+| `roll` | the effect's layer (`_fx_band`: a gradient moved by a `CABasicAnimation`) | Core Animation moves it; the UI is not drawn again for a roll. |
 
-`tint` deliberately stays a *content filter* even though scanlines and vignette
-moved: a content filter recolors the drawn scanlines and vignette too, which is
-what you want.
+The effect's layer sits in the container over the UI view and the shader's
+layer (`_sync_effect_layer`): back to front the window is background, UI, post
+effect, foreground. The UI's pixels are not rewritten for the effect - painted
+into the UI as they once were, every tick of a roll recorded the whole UI again
+and the GPU painted it again, and any effect made every frame draw
+([`frame_timing.md`](frame_timing.md) §4). The colour filters stay on the view,
+so the lines lie over them, the order Windows draws in.
 
-> **The bloom/scanline interaction.** Scanlines are painted in the render pass
-> and bloom composites over them as a content filter, so too small a scanline
-> pitch against too wide a bloom washes the lines out entirely. The bloom radius
-> (`bloom * 18.0`) is therefore capped at `_SCANLINE_PERIOD * 0.5` **only when
-> scanlines are drawn** — with no scanlines, a theme can still ask for a broad
-> glow.
+> **The bloom/scanline cap.** When the lines were painted under the bloom, too
+> small a pitch against too wide a bloom washed them out, so the bloom radius
+> (`bloom * 18.0`) is capped at `_SCANLINE_PERIOD * 0.5` **only when scanlines
+> are drawn**. The lines now lie over the bloom; the cap stays until the
+> backends' looks are matched.
 
 `_post_effect_filters()` is pure — it takes no view and touches no window — so
 the parameter→CIFilter mapping is unit-testable without opening a screen.

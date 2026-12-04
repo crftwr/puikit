@@ -130,37 +130,6 @@ def test_macos_bloom_radius_uncapped_without_scanlines():
     assert float(bloom.valueForKey_("inputRadius")) > mb._SCANLINE_PERIOD  # ~9px, not 2
 
 
-def test_macos_scanlines_darken_alternating_rows():
-    """The render-pass scanline overlay actually dims alternate rows."""
-    mb = _macos()
-    from AppKit import NSBitmapImageRep, NSColor, NSImage, NSRectFill
-    from Foundation import NSMakeRect
-
-    w, h = 8, 40
-    be = mb.MacOSBackend()
-    be._view = mb._PuiKitView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
-    img = NSImage.alloc().initWithSize_((w, h))
-    img.lockFocus()
-    try:
-        NSColor.whiteColor().setFill()
-        NSRectFill(((0, 0), (w, h)))
-        be._render_scanlines(0.9)
-        rep = NSBitmapImageRep.alloc().initWithFocusedViewRect_(((0, 0), (w, h)))
-    finally:
-        img.unlockFocus()
-    if rep is None:
-        import pytest
-        pytest.skip("no offscreen bitmap (headless without a window server)")
-
-    def lum(y):
-        c = rep.colorAtX_y_(w // 2, y).colorUsingColorSpaceName_("NSCalibratedRGBColorSpace")
-        return c.redComponent()  # grayscale content, so R == luminance
-
-    vals = [lum(y) for y in range(h)]
-    assert min(vals) < 0.7, "expected dark scanline rows"
-    assert max(vals) > 0.9, "expected light rows between scanlines"
-
-
 def test_macos_drop_shadow_is_a_text_render_not_a_content_filter():
     """drop_shadow is applied while the glyphs are drawn (an NSShadow attribute on
     the text) — scoped to the text/ink, not a whole-frame composite (that would
@@ -176,53 +145,6 @@ def test_macos_drop_shadow_is_a_text_render_not_a_content_filter():
     assert sh.shadowOffset().height < 0  # cast downward (negative y is down here)
     assert sh.shadowBlurRadius() > 0
     assert be._drop_shadow_ns() is sh  # cached (same object across calls)
-
-
-def test_macos_vignette_is_aspect_correct_on_a_wide_window():
-    """The render-pass vignette darkens all four edges equally on a wide/short
-    window (no porthole) — the bug CIVignette caused."""
-    mb = _macos()
-    if not mb._HAS_QUARTZ:
-        import pytest
-        pytest.skip("Quartz unavailable")
-    from AppKit import NSBitmapImageRep, NSColor, NSImage, NSRectFill
-    from Foundation import NSMakeRect
-
-    w, h = 200, 60  # deliberately wide, like the reported window
-    be = mb.MacOSBackend()
-    be._view = mb._PuiKitView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
-    img = NSImage.alloc().initWithSize_((w, h))
-    img.lockFocus()
-    try:
-        NSColor.whiteColor().setFill()
-        NSRectFill(((0, 0), (w, h)))
-        be._render_vignette(0.85)
-        rep = NSBitmapImageRep.alloc().initWithFocusedViewRect_(((0, 0), (w, h)))
-    finally:
-        img.unlockFocus()
-    if rep is None:
-        import pytest
-        pytest.skip("no offscreen bitmap (headless without a window server)")
-
-    pw, ph = rep.pixelsWide(), rep.pixelsHigh()  # 2x on Retina — sample in px space
-
-    def lum(fx, fy):
-        x = min(int(fx * pw), pw - 1)
-        y = min(int(fy * ph), ph - 1)
-        c = rep.colorAtX_y_(x, y).colorUsingColorSpaceName_("NSCalibratedRGBColorSpace")
-        return c.redComponent()
-
-    center = lum(0.5, 0.5)
-    left, right = lum(0.01, 0.5), lum(0.99, 0.5)
-    top, bottom = lum(0.5, 0.01), lum(0.5, 0.99)
-    corner = lum(0.01, 0.01)
-
-    assert center > 0.9, "center should stay clear"
-    assert corner < center - 0.3, "corners should darken"
-    # Aspect-correct: opposite edges match, and the wide (L/R) edges dim about the
-    # same as the short (T/B) edges rather than far more (the porthole symptom).
-    assert abs(left - right) < 0.05 and abs(top - bottom) < 0.05
-    assert abs(left - top) < 0.15, f"L/R vs T/B mismatch: {left:.2f} vs {top:.2f}"
 
 
 def test_macos_roll_band_top_sweeps_through():
@@ -287,45 +209,149 @@ def test_macos_dispatch_records_input_activity():
     assert be._last_input_time > 0.0
 
 
-def test_macos_roll_band_brightens_its_row():
-    """The rolling band lifts luminance where it sits and leaves elsewhere dark."""
+# --- the post effect's layer over the UI (scanlines, vignette, roll band) ----------
+
+def _fx_backend(w, h, effect):
+    """A backend with a view and a container of w x h points (no window), the
+    effect set: its layers are built as on screen."""
     mb = _macos()
-    from AppKit import NSBitmapImageRep, NSColor, NSImage, NSRectFill
+    if not mb._HAS_QUARTZ:
+        pytest.skip("Quartz unavailable")
+    from AppKit import NSView
     from Foundation import NSMakeRect
-
-    w, h = 16, 200
     be = mb.MacOSBackend()
+    be._container = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
     be._view = mb._PuiKitView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
-    be._crt_roll = {"active": True, "start": 99.5, "duration": 1.0, "next": 0.0}
-    img = NSImage.alloc().initWithSize_((w, h))
-    img.lockFocus()
-    try:
-        NSColor.blackColor().setFill()
-        NSRectFill(((0, 0), (w, h)))
-        be._render_roll_band(TINTED, 100.0)  # progress 0.5 -> band centered ~mid
-        rep = NSBitmapImageRep.alloc().initWithFocusedViewRect_(((0, 0), (w, h)))
-    finally:
-        img.unlockFocus()
-    if rep is None:
-        import pytest
-        pytest.skip("no offscreen bitmap (headless without a window server)")
+    be._container.addSubview_(be._view)
+    be.set_post_effect(effect)
+    return mb, be
 
-    pw, ph = rep.pixelsWide(), rep.pixelsHigh()
 
-    def lum(fy):  # brightest column sample at fractional height fy
-        y = min(int(fy * ph), ph - 1)
-        best = 0.0
-        for x in range(pw):
-            c = rep.colorAtX_y_(x, y).colorUsingColorSpaceName_("NSCalibratedRGBColorSpace")
-            best = max(best, c.greenComponent())
-        return best
+def _render_layer(layer, w, h, base):
+    """``layer`` composited over a ``base`` grey (0..1) in a w x h bitmap; a
+    function (fx, fy) -> grey (green channel) at fractions of the size, fy from
+    the top."""
+    import Quartz as Q
+    bpr = w * 4
+    data = bytearray(bpr * h)
+    ctx = Q.CGBitmapContextCreate(data, w, h, 8, bpr, Q.CGColorSpaceCreateDeviceRGB(),
+                                  Q.kCGImageAlphaPremultipliedLast)
+    Q.CGContextSetRGBFillColor(ctx, base, base, base, 1.0)
+    Q.CGContextFillRect(ctx, ((0, 0), (w, h)))
+    layer.renderInContext_(ctx)
+    Q.CGContextFlush(ctx)
 
-    # Sample densely across the band region (centered ~0.5) for its brightest row.
-    band = max(lum(fy / 100.0) for fy in range(38, 63))
-    outside = lum(0.05)                                # far above the band
-    assert band > 0.15, "band should brighten its rows"
-    assert band > outside + 0.1, "band should be clearly brighter than off-band"
-    assert outside < 0.05, "away from the band should stay dark"
+    def grey(fx, fy):
+        x = min(int(fx * w), w - 1)
+        y = min(int(fy * h), h - 1)            # memory row 0 is the top
+        return data[y * bpr + x * 4 + 1] / 255.0
+    return grey
+
+
+def test_macos_effect_layers_follow_the_effect():
+    """Scanlines, vignette and the roll band are layers over the UI view, built
+    for the parts the effect has and dropped with it - the UI is never drawn
+    again for them."""
+    mb, be = _fx_backend(200, 60, TINTED)
+    fx = be._fx_layer
+    assert fx is not None and fx.superlayer() is be._container.layer()
+    assert fx.zPosition() > be._view.layer().zPosition()       # over the UI
+    assert set(be._fx_parts) == {"scan", "vignette", "band"}
+    scan = be._fx_parts["scan"]
+    assert scan.instanceCount() >= 60 / mb._SCANLINE_PERIOD    # rows down the window
+    be.set_post_effect(PostEffect(vignette=0.5))
+    assert set(be._fx_parts) == {"vignette"}
+    be.set_post_effect(PostEffect(tint=(0, 255, 0)))           # colour filters only
+    assert be._fx_layer is None
+    assert be._container.layer().sublayers() is None or all(
+        layer is not fx for layer in be._container.layer().sublayers())
+
+
+def test_macos_effect_layers_outlive_a_background_dropped():
+    """A shader background's layer dropped (a theme with none after one with
+    one) gave up the container's layer backing, and the effect's layer with
+    it: they stay."""
+    from Quartz import CALayer
+    mb, be = _fx_backend(200, 60, TINTED)
+    be._metal_layer = CALayer.layer()
+    be._container.layer().insertSublayer_atIndex_(be._metal_layer, 0)
+    be._drop_shader_layer()
+    assert be._container.layer() is not None
+    assert be._fx_layer.superlayer() is be._container.layer()
+
+
+def test_macos_effect_layers_are_rebuilt_in_a_new_container_layer():
+    mb, be = _fx_backend(200, 60, TINTED)
+    old = be._fx_layer
+    be._container.setWantsLayer_(False)            # something else gave it up
+    be._sync_effect_layer()
+    assert be._fx_layer is not old
+    assert be._fx_layer.superlayer() is be._container.layer()
+
+
+def test_macos_effect_layers_refit_on_resize():
+    from Foundation import NSMakeSize
+    mb, be = _fx_backend(200, 60, TINTED)
+    be._container.setFrameSize_(NSMakeSize(300, 400))
+    be._on_resize = be._on_resize  # the real handler
+    be._sync_effect_layer()
+    assert be._fx_layer.frame().size.height == 400
+    assert be._fx_parts["scan"].instanceCount() >= 400 / mb._SCANLINE_PERIOD
+
+
+def test_macos_a_post_effect_does_not_redraw_an_unchanged_frame():
+    """With the moving parts in layers, an unchanged list is not drawn again
+    because an effect is on (it was, every frame, while they were painted)."""
+    mb, be = _fx_backend(200, 60, TINTED)
+    be._paint_state = lambda: ()                   # what else is painted: unchanged
+    frame = [("text", 0, 0, "x", None)]
+    be._frame_unchanged([], frame)                 # the first frame is drawn
+    assert be._frame_unchanged(frame, list(frame)) is True
+
+
+def test_macos_vignette_is_aspect_correct_on_a_wide_window():
+    """The vignette darkens all four edges alike on a wide, short window (no
+    porthole, the bug CIVignette caused): the radial gradient's ellipse fits the
+    layer."""
+    w, h = 200, 60
+    mb, be = _fx_backend(w, h, PostEffect(vignette=0.85))
+    grey = _render_layer(be._fx_parts["vignette"], w, h, 1.0)
+    center = grey(0.5, 0.5)
+    left, right = grey(0.01, 0.5), grey(0.99, 0.5)
+    top, bottom = grey(0.5, 0.01), grey(0.5, 0.99)
+    corner = grey(0.01, 0.01)
+    assert center > 0.9, "center should stay clear"
+    assert corner < center - 0.3, "corners should darken"
+    assert abs(left - right) < 0.05 and abs(top - bottom) < 0.05
+    assert abs(left - top) < 0.15, f"L/R vs T/B mismatch: {left:.2f} vs {top:.2f}"
+
+
+def test_macos_roll_band_brightens_where_it_sits():
+    """The band lifts the rows it covers, brightest toward its leading (lower)
+    edge, and leaves the rest dark."""
+    w, h = 16, 400
+    mb, be = _fx_backend(w, h, PostEffect(tint=TINTED.tint, roll=TINTED.roll))
+    band = be._fx_parts["band"]
+    band.setPosition_((w / 2.0, h / 2.0))          # mid-sweep (y grows up)
+    grey = _render_layer(be._fx_layer, w, h, 0.0)  # the parent places the band
+    rows = [grey(0.5, k / 100.0) for k in range(100)]
+    peak = max(range(100), key=lambda k: rows[k])
+    assert rows[peak] > 0.15, "band should brighten its rows"
+    assert rows[5] < 0.05 and rows[95] < 0.05, "away from the band stays dark"
+    # Brightest below the band's middle (its leading edge, moving down).
+    assert peak / 100.0 > 0.5
+
+
+def test_macos_a_roll_is_moved_by_core_animation():
+    import time
+    mb, be = _fx_backend(200, 300, TINTED)
+    be._roll_user_active = lambda t: True
+    be._crt_roll["next"] = time.monotonic() - 1     # due now
+    be._crt_roll_tick()
+    assert be._roll_active()
+    anim = be._fx_parts["band"].animationForKey_("roll")
+    assert anim is not None
+    assert anim.fromValue() > 300 > 0 > anim.toValue()      # top to bottom, y up
 
 
 def test_macos_roll_is_bottom_weighted():
