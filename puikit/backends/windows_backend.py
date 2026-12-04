@@ -2423,6 +2423,35 @@ class WindowsBackend(Backend):
                     return
         self._back.append(("text", x, y, text, style))
 
+    def draw_block(self, block: Any, x: float, y: float) -> None:
+        """A recorded block (DrawContext.draw_block): its fills and text put on
+        the display list moved to (x, y) in one pass, as fill_rect and
+        draw_text would put them - flow text a widget drew a character at a
+        time joined into runs once, when the block is first drawn, as
+        draw_text joins them. The render thread draws them as it draws any."""
+        ops = block.backend_data.get("win")
+        if ops is None:
+            ops = block.backend_data["win"] = self._block_ops(block)
+        self._back.extend([(kind, x + dx, y + dy, *rest) for kind, dx, dy, rest in ops])
+
+    def _block_ops(self, block: Any) -> list:
+        """``(kind, dx, dy, rest)`` of a block's display-list commands."""
+        out: list = []
+        for name, args, kwargs in block.ops:
+            if name == "fill_rect":
+                dx, dy, w, h, style = args
+                opacity = kwargs.get("opacity")
+                out.append(("fill", dx, dy, (w, h, style) if opacity is None else (w, h, style, opacity)))
+            elif name == "draw_text":
+                dx, dy, text, style = args
+                if style.font is not None and out and out[-1][0] == "text":
+                    _k, px, py, (ptext, pstyle) = out[-1]
+                    if pstyle == style and py == dy and abs(px + self.measure_text(ptext, pstyle) - dx) < 0.01:
+                        out[-1] = ("text", px, py, (ptext + text, pstyle))
+                        continue
+                out.append(("text", dx, dy, (text, style)))
+        return out
+
     def draw_box(
         self, x: int, y: int, w: int, h: int, style: Style = DEFAULT_STYLE, hints: dict[str, Any] | None = None
     ) -> None:

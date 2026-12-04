@@ -3064,3 +3064,20 @@ def test_a_shadow_buffer_its_runs_crowd_grows_twice_as_tall(monkeypatch):
         assert backend._text_buffer_rows >= 2.0
     finally:
         backend.close()
+
+
+def test_a_block_puts_on_the_display_list_what_its_calls_would():
+    from puikit.panel import _Block
+    from puikit.backend import Style
+    b = WindowsBackend.__new__(WindowsBackend)
+    b._back = []
+    b.measure_text = lambda text, style: float(len(text))
+    flow = Style(font=__import__("puikit").Font(size=12.0))
+    block = _Block((("fill_rect", (0, 0, 10, 1, Style(bg=(1, 2, 3))), {}),
+                    ("draw_text", (1, 0, "a", flow), {}),
+                    ("draw_text", (2, 0, "b", flow), {}),
+                    ("fill_rect", (0, 0, 2, 1, Style(bg=(4, 5, 6))), {"opacity": 0.5})), (10, 1), ())
+    b.draw_block(block, 3.0, 4.0)
+    assert b._back == [("fill", 3.0, 4.0, 10, 1, Style(bg=(1, 2, 3))),
+                       ("text", 4.0, 4.0, "ab", flow),
+                       ("fill", 3.0, 4.0, 2, 1, Style(bg=(4, 5, 6)), 0.5)]
