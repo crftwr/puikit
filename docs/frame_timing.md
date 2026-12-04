@@ -432,6 +432,46 @@ the web client and Android's `BackgroundView` the same rule): Android and the
 web 60 and 30, macOS Pelagic 28-32, the UI's numbers unchanged. Windows' VM
 could not show it (its GPU is the limit under Pelagic).
 
+### The background's scale, measured on the machine (December 2026)
+
+A scene's resolution costs what the GPU makes of it: Pelagic at its own scale
+took 23-30 ms a frame in the VMware guest, and 30 of them a second left the UI
+53-80 frames a second at 100 keys. Every backend now renders the scene at a
+*fraction* of its scale, measured once (`_render_scale`; the web client and
+Android's `ScaleCalibration` are ports of it):
+
+- **No steps, nothing rebuilt.** The drawable and the drawable-sized targets
+  keep the scene's own scale; a frame draws into their corner (a viewport per
+  pass; `PassUniforms.inputs[i].w` the fraction in use, which a pass reading
+  such a target multiplies its coordinates by - XeFM's lens does, through
+  `lens_fit`) and the part drawn is shown stretched: Direct2D's source rect,
+  the layer's `contentsRect` (macOS), the canvas's CSS box (web), a
+  `SurfaceControl` source crop (Android). Each lands with the frame it shows:
+  macOS presents inside the transaction that sets it while the fraction
+  changes, the web sets the box in the frame's own task, Android 14 puts the
+  transaction with the frame (`applyTransactionToFrame`).
+- **Measured as it appears.** A new background (start, theme switch) is
+  hidden until measurable, then fades in while the fraction rises from 0.3,
+  0.05 a frame, each frame timed to the GPU's end (an event query on Windows,
+  the command buffer's own GPU time on macOS, a one-pixel read in the page,
+  `glFinish` on Android's GL thread); past four samples the cost is fitted as
+  `a + b f^2` and the rise stops where the next step would pass a quarter of
+  the GPU's time at the scene's rate. After a resize the fraction in use is
+  timed and eased to the new fit. Otherwise it stays.
+
+Chosen fractions (Pelagic draws 30 a second, Shinagawa 60):
+
+| | Pelagic | Shinagawa |
+|---|---|---|
+| Windows (VMware guest) | 0.37-0.47 | 0.36-0.42 |
+| macOS (Tart guest) | 0.38-0.63 | 0.78 |
+| Android (emulator) | 0.68-0.70 | 0.86 |
+
+In the VMware guest at 100 keys, Pelagic's key to shown went from p50 19-33
+to 8.1-8.4 ms. The window's own frames (macOS, Windows), the page (web) and
+the emulator's screen show the scene rising out of the backdrop over about
+0.4 s with no jump in placement or scale.
+
 ### Things that did not help
 
 - **Moving a scroll's pixels instead of drawing them.** Lines the old list
