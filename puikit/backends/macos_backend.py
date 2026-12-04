@@ -5317,9 +5317,12 @@ class MacOSBackend(Backend):
         # Centre y in a y-up layer for a band top at t (y-down): h - t - band/2.
         start = h - _roll_band_top(0.0, h, _ROLL_BAND_H) - _ROLL_BAND_H / 2.0
         end = h - _roll_band_top(1.0, h, _ROLL_BAND_H) - _ROLL_BAND_H / 2.0
+        from Foundation import NSNumber
         anim = CABasicAnimation.animationWithKeyPath_("position.y")
-        anim.setFromValue_(start)
-        anim.setToValue_(end)
+        # NSNumbers, not Python floats: a bridged float is not something Core
+        # Animation interpolates - the band stayed where it was parked.
+        anim.setFromValue_(NSNumber.numberWithDouble_(start))
+        anim.setToValue_(NSNumber.numberWithDouble_(end))
         anim.setDuration_(duration)
         band.addAnimation_forKey_(anim, "roll")
 
