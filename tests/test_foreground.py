@@ -250,6 +250,6 @@ def test_web_sends_the_budget_and_resends_both_on_a_reload():
     assert "foreground" in types and "budget" in types
 
 
-def test_android_does_not_claim_a_foreground_yet():
+def test_android_draws_a_foreground():
     from puikit.backends.android_backend import PROFILE_ANDROID
-    assert not PROFILE_ANDROID.supports("foreground_shader")
+    assert PROFILE_ANDROID.supports("foreground_shader")

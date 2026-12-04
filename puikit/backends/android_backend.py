@@ -43,8 +43,9 @@ PROFILE_ANDROID = CapabilityProfile(
         # one the web backend ships) on an OpenGL ES 3 surface behind the main
         # window. Textures and passes are not bound, as on the web.
         "background_shader": True,
-        # Not yet: XeFM Pocket's view has no foreground (set_foreground no-ops).
-        "foreground_shader": False,
+        # set_foreground: the app draws the scene into the main window's top
+        # layer (XeFM Pocket's SceneLayer), over the UI and the post effect.
+        "foreground_shader": True,
         # set_post_effect: the app draws the main window into a texture and
         # composites the web client's CRT pass over it and the background.
         "post_effects": True,
@@ -616,6 +617,15 @@ class AndroidBackend(WebBackend):
         """The main window's, like the background (see _send_background)."""
         with self._window_scope(None):
             super()._send_post_effect()
+
+    def _send_foreground(self) -> None:
+        """The main window's, like the background (see _send_background)."""
+        with self._window_scope(None):
+            super()._send_foreground()
+
+    def _send_budget(self) -> None:
+        with self._window_scope(None):
+            super()._send_budget()
 
     def _texture_source(self, path: str) -> dict:
         # The app reads the file itself: it runs on the same device.
