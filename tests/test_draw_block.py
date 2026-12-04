@@ -167,7 +167,7 @@ def test_a_box_and_a_balanced_clip_are_replayed_moved():
     def body(b):
         b.fill_rect(0, 0, 4, 1, Style(bg=BLUE))
         b._ctx._backend.push_clip(1, 1, 3, 1)
-        b._ctx.draw_box(0, 1, 4, 2, Style(fg=RED))
+        b.draw_box(0, 1, 4, 2, Style(fg=RED))
         b._ctx._backend.pop_clip()
         b.draw_text(0, 0, "ab", Style(fg=RED))
     w, first, second = _twice(body)

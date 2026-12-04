@@ -290,10 +290,16 @@ class _BlockCapture:
 
 
 class _BlockPen:
-    """What a block's build draws with: the context's own calls, from the
-    block's top-left."""
+    """What a block's build draws with: the context itself, from the block's
+    top-left - a call that draws at (x, y), its first two arguments, moved by
+    the block's position; anything else (measuring, the theme) the context's
+    own."""
 
     __slots__ = ("_ctx", "_x", "_y")
+
+    #: DrawContext calls that draw at (x, y), their first two arguments.
+    _MOVED = ("draw_", "fill_")
+    _MOVED_TOO = frozenset(("round_rect", "dim_rect"))
 
     def __init__(self, ctx: "DrawContext", x: float, y: float) -> None:
         self._ctx, self._x, self._y = ctx, x, y
@@ -306,6 +312,17 @@ class _BlockPen:
 
     def measure_text(self, text, style=DEFAULT_STYLE) -> float:
         return self._ctx.measure_text(text, style)
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._ctx, name)
+        if callable(attr) and name != "draw_block" and (
+                name.startswith(self._MOVED) or name in self._MOVED_TOO):
+            ox, oy = self._x, self._y
+
+            def moved(x, y, *args, **kwargs):
+                return attr(ox + x, oy + y, *args, **kwargs)
+            return moved
+        return attr
 
 
 class DrawContext:
@@ -1224,9 +1241,11 @@ class DrawContext:
         first time and drawn as recorded after, for something a widget draws
         the same way again and again - a terminal's row, a list's row.
 
-        ``build(b)`` draws the block through ``b``, which takes ``fill_rect``,
-        ``draw_text`` (keywords and all) and ``measure_text`` as this context
-        does, its coordinates from the block's top-left. ``size`` is the
+        ``build(b)`` draws the block through ``b``, which is this context with
+        its coordinates from the block's top-left: every call that draws at
+        (x, y) (``fill_rect``, ``draw_text``, ``round_rect``, ``draw_box``...)
+        moved, anything else (measuring, the theme) as it is. A group, an
+        animation or a clip left open make it a block built every time. ``size`` is the
         block's extent. ``key`` names its content: two calls with equal keys
         (from this widget, under the same theme and sizes) must draw the same
         thing, so everything the drawing depends on belongs in it. Colours,
