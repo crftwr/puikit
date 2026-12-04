@@ -1232,6 +1232,10 @@
     function clear() {
       current = null;
       if (gl) drop();
+      // Nothing shown here any more: give the drawing buffer back (it is kept
+      // with preserveDrawingBuffer), not when a scene is set again.
+      canvas.width = 1;
+      canvas.height = 1;
       canvas.style.display = "none";
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     }
