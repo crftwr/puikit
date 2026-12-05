@@ -851,3 +851,50 @@ def test_popup_menu_top_keeps_a_menu_below_its_button_row(backend):
     sw, sh = backend.size_units
     assert slot.hints["y"] == 3
     assert slot.hints["y"] + slot.hints["h"] <= sh + 1e-6
+
+
+# --- a taller bar, entries with icons (a touch screen) -------------------------
+
+def test_menu_bar_height_is_settable_on_a_pixel_layout():
+    from puikit.widgets.base import CONTROL_HEIGHT
+    bar = MenuBar(_bar_menu([]))
+    gui = LayoutContext(base_w=8, base_h=16, snap=False)
+    assert bar.measure(gui, "y", 10).preferred == CONTROL_HEIGHT
+    bar.height = 2.25
+    assert bar.measure(gui, "y", 10).preferred == 2.25
+    # A character grid keeps its one row.
+    assert bar.measure(LayoutContext(base_w=1, base_h=1, snap=True), "y", 10).preferred == 1.0
+
+
+def test_menu_bar_draws_an_entry_icon_before_its_label():
+    backend = MemoryBackend(width=60, height=16, capabilities=PROFILE_GUI_DESKTOP)
+    panel = Panel(backend)
+    asked = []
+    picture = object()
+    menu = Menu(MenuItem("File", submenu=Menu(MenuItem("New")),
+                         icon=lambda color: asked.append(color) or picture),
+                MenuItem("Edit", submenu=Menu(MenuItem("Copy"))))
+    bar = MenuBar(menu, height=2.0)
+    panel.add(bar, x=0, y=0, w=60, h=2)
+    panel.render()
+    [(x, _y, source, hints)] = backend.image_calls
+    assert source is picture and len(asked[0]) == 3      # tinted to the label's color
+    file_x0, file_x1, _ = bar._entry_x[0]
+    plain = MenuBar(Menu(MenuItem("File", submenu=Menu(MenuItem("New")))))
+    panel2 = Panel(MemoryBackend(width=60, height=16, capabilities=PROFILE_GUI_DESKTOP))
+    panel2.add(plain, x=0, y=0, w=60, h=2)
+    panel2.render()
+    # The icon widens the entry, so a tap on it opens the menu.
+    assert file_x1 - file_x0 > plain._entry_x[0][1] - plain._entry_x[0][0]
+    assert file_x0 < x < file_x1
+
+
+def test_menu_bar_icons_stay_off_a_character_grid():
+    backend = MemoryBackend(width=40, height=16, capabilities=PROFILE_TUI)
+    panel = Panel(backend)
+    menu = Menu(MenuItem("File", submenu=Menu(MenuItem("New")), icon=object()))
+    bar = MenuBar(menu)
+    panel.add(bar, x=0, y=0, w=40, h=1)
+    panel.render()
+    assert backend.image_calls == []
+    assert "File" in backend.snapshot()[0]

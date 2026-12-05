@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Union
+from typing import Any, Union
 
 
 class MenuSeparator:
@@ -65,6 +65,12 @@ class MenuItem:
     #: The letter that picks this item from the keyboard. ``None`` means the
     #: label's first letter, which is what an English label wants.
     mnemonic: str | None = None
+    #: A picture drawn before the label on an in-window ``MenuBar`` entry,
+    #: where the backend draws images on a pixel layout (elsewhere, and in
+    #: pulldowns and OS menu bars, the label alone). An image ``draw_image``
+    #: takes, or a callable given the label's color (an RGB tuple) that
+    #: returns one - for a monochrome icon tinted to the theme - or None.
+    icon: Any = None
 
     def mnemonic_letter(self) -> str:
         """The lowercase letter that picks this item: ``mnemonic`` when given,

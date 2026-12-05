@@ -54,6 +54,8 @@ _PAD = 1
 # together on GUI. One whole base unit each side reads as one cell on a grid and
 # the same gap on GUI, so the bar stays evenly spaced on both.
 _TITLE_PAD = 1.0
+#: Between a bar entry's icon and its label, in base units.
+_ICON_GAP = 0.4
 
 
 def popup_geometry(
@@ -620,11 +622,16 @@ class MenuBar(Widget):
     Alt+letter walk the bar and plain letters pick items (``MenuPopup``,
     which receives this bar as its ``bar``)."""
 
-    def __init__(self, menu: Menu, style: Style = DEFAULT_STYLE):
+    def __init__(self, menu: Menu, style: Style = DEFAULT_STYLE, height: float | None = None):
         # A Menu whose items each carry a submenu (their labels are the bar
         # entries). Plain items without a submenu still work (they fire on click).
         self.menu = menu
         self.style = style
+        #: The bar's height in base units on a pixel layout (``None``: a
+        #: control's, ``CONTROL_HEIGHT``) - taller for a finger on a touch
+        #: screen. A character grid keeps its one row. Settable; the next
+        #: layout takes it.
+        self.height = height
         self._panel = None
         self._installed_native = False
         self._abs: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
@@ -656,7 +663,7 @@ class MenuBar(Widget):
         if axis == "y":
             if ctx.native_menus:
                 return SizeRequest(min=0.0, preferred=0.0, max=0.0)
-            h = 1.0 if ctx.snap else CONTROL_HEIGHT
+            h = 1.0 if ctx.snap else (self.height or CONTROL_HEIGHT)
             return SizeRequest(min=h, preferred=h, max=h)
         return SizeRequest()
 
@@ -682,20 +689,33 @@ class MenuBar(Widget):
         entries = self._entries()
         self._entry_x = []
         x = float(_PAD)
+        # Icons are an ornament worth drawing only as pictures on a pixel
+        # layout: a grid row would show each as its alt glyph.
+        pictures = ctx.images and ctx.pixel_layout
+        icon_h = min(1.4, max(0.0, hu - 0.4))
+        base_w, base_h = ctx.base_pixel_size
+        icon_w = icon_h * (base_h / base_w if base_w else 1.0)
         for i, item in enumerate(entries):
-            # Pad with real base units, not surrounding spaces (which collapse to
-            # a thin gap under a proportional font); the span the title occupies
-            # is the padding plus the measured label.
-            w = ctx.measure_text(item.mnemonic_label())
-            span = _TITLE_PAD + w + _TITLE_PAD
             # The title reads as selected exactly while its pulldown is open —
             # never from focus, which the bar does not take (xefm#304).
             open_here = self._open and i == self._index
-            if open_here:
-                ctx.fill_rect(x, 0, span, hu, Style(bg=theme.selection_bg))
             bg = theme.selection_bg if open_here else theme.popup_bg
             fg = _label_fg(ctx, theme, bg, item.is_enabled())
-            ctx.draw_text(x + _TITLE_PAD, ty, item.mnemonic_label(), Style(fg=fg, bg=bg), ink=False)
+            icon = item.icon
+            if callable(icon):
+                icon = icon(tuple(fg)[:3])
+            lead = icon_w + _ICON_GAP if pictures and icon is not None else 0.0
+            # Pad with real base units, not surrounding spaces (which collapse to
+            # a thin gap under a proportional font); the span the title occupies
+            # is the padding plus the icon and the measured label.
+            w = ctx.measure_text(item.mnemonic_label())
+            span = _TITLE_PAD + lead + w + _TITLE_PAD
+            if open_here:
+                ctx.fill_rect(x, 0, span, hu, Style(bg=theme.selection_bg))
+            if lead:
+                ctx.draw_image(x + _TITLE_PAD, (hu - icon_h) / 2.0, icon,
+                               hints={"w": icon_w, "h": icon_h, "fit": "contain", "alt": ""})
+            ctx.draw_text(x + _TITLE_PAD + lead, ty, item.mnemonic_label(), Style(fg=fg, bg=bg), ink=False)
             self._entry_x.append((x, x + span, item))
             x += span
 
