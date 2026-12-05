@@ -26,7 +26,8 @@ def test_message_box_pushes_modal_layer_and_renders(backend):
     assert any("OK" in row for row in backend.snapshot())
 
 
-def test_message_box_enter_returns_focused_button(backend):
+@pytest.mark.parametrize("key", ["enter", "confirm"])   # confirm: a gamepad's A
+def test_message_box_enter_returns_focused_button(backend, key):
     results = []
     panel = Panel(backend)
     show_message_box(
@@ -34,7 +35,7 @@ def test_message_box_enter_returns_focused_button(backend):
         buttons=("Save", "Discard", "Cancel"), default=0, on_result=results.append,
     )
     panel.render()
-    panel.dispatch_event(_key("enter"))
+    panel.dispatch_event(_key(key))
     assert results == ["Save"]
     assert panel._layers == []
 
@@ -52,14 +53,15 @@ def test_message_box_arrows_move_focus(backend):
     assert results == ["C"]
 
 
-def test_message_box_escape_picks_cancel(backend):
+@pytest.mark.parametrize("key", ["escape", "cancel"])   # cancel: a gamepad's B
+def test_message_box_escape_picks_cancel(backend, key):
     results = []
     panel = Panel(backend)
     show_message_box(
         panel, "Quit?", buttons=("Yes", "No"), on_result=results.append,
     )
     panel.render()
-    panel.dispatch_event(_key("escape"))  # cancel defaults to the last button
+    panel.dispatch_event(_key(key))  # cancel defaults to the last button
     assert results == ["No"]
     assert panel._layers == []
 

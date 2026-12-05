@@ -285,7 +285,7 @@ class MessageBox:
                 self.focused = 0 if self.focused is None else (self.focused - 1) % n
             elif event.key in ("right", "down", "tab"):
                 self.focused = n - 1 if self.focused is None else (self.focused + 1) % n
-            elif event.key == "escape":
+            elif event.means("escape"):
                 if self.dismissable:
                     self._close(self.cancel)
             elif self.focused is not None:

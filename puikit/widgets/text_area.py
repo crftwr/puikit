@@ -517,7 +517,7 @@ class TextArea(Widget):
         extend = "shift" in mods
         if key not in ("up", "down", "pageup", "pagedown"):
             self._goal_x = None
-        if key == "enter":
+        if event.means("enter"):
             return self._enter(event)
         if key == "j" and "ctrl" in mods and not mods & {"cmd", "alt"}:
             self.insert_text("\n")  # a GUI's Ctrl+J; a terminal sends it as Enter

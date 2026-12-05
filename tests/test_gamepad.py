@@ -22,8 +22,8 @@ def test_combinations_name_modifiers_first_in_a_fixed_order():
 
 def test_confirm_cancel_and_arrows_by_default():
     gmap = GamepadMap()
-    assert gmap.press("a") == ("enter", frozenset())
-    assert gmap.press("b") == ("escape", frozenset())
+    assert gmap.press("a") == ("confirm", frozenset())
+    assert gmap.press("b") == ("cancel", frozenset())
     assert gmap.press("dpad_up") == ("up", frozenset())
     assert gmap.press("y") == ("north", frozenset())
     assert gmap.press("start") == ("start", frozenset())
@@ -43,7 +43,7 @@ def test_modifiers_are_held_until_released():
 
 def test_the_layout_is_only_the_face_letters():
     gmap = GamepadMap({"a": EAST, "b": SOUTH, "x": NORTH, "y": WEST})
-    assert gmap.press("a") == ("escape", frozenset())
+    assert gmap.press("a") == ("cancel", frozenset())
     assert gmap.press("l2") == ("l2", frozenset())     # fixed buttons unaffected
 
 
@@ -100,3 +100,16 @@ def test_set_gamepad_on_any_backend():
     assert backend.gamepad.modifiers == ("l2", "r2")
     backend.set_gamepad()
     assert backend.gamepad.modifiers == ("l1", "r1")
+
+
+def test_confirm_and_cancel_mean_enter_and_escape():
+    from puikit.event import Event, EventType
+
+    confirm = Event(EventType.KEY, key="confirm")
+    cancel = Event(EventType.KEY, key="cancel")
+    assert confirm.means("enter") and not confirm.means("escape")
+    assert cancel.means("escape") and not cancel.means("enter")
+    assert (confirm.keyboard_key, cancel.keyboard_key) == ("enter", "escape")
+    enter = Event(EventType.KEY, key="enter")
+    assert enter.means("enter") and not enter.means("confirm")
+    assert enter.keyboard_key == "enter"

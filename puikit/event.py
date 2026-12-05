@@ -52,7 +52,9 @@ class EventType(str, Enum):
 @dataclass(frozen=True)
 class Event:
     type: EventType
-    # KEY: symbolic key name ("up", "enter", "escape", "a", ...)
+    # KEY: symbolic key name ("up", "enter", "escape", "a", ...). A gamepad's
+    # confirm and cancel buttons are keys of their own, "confirm" and "cancel"
+    # (:data:`KEY_EQUIVALENTS`): test for what a key does with :meth:`means`.
     key: str | None = None
     # KEY: printable character, if any
     char: str | None = None
@@ -78,6 +80,22 @@ class Event:
     # far outside itself a drag has gone (edge auto-scroll) reads it; everything
     # else ignores it and sees the clamped, in-bounds coordinate as before.
     hints: dict[str, Any] = field(default_factory=dict)
+
+    def means(self, key: str) -> bool:
+        """Whether this KEY event does what keyboard ``key`` does: it is that
+        key, or a key that stands for it (:data:`KEY_EQUIVALENTS` - the
+        gamepad's ``confirm`` means ``enter``, its ``cancel`` ``escape``).
+        A widget that closes on Escape tests ``event.means("escape")``, so the
+        cancel button closes it too, while an app can still bind ``cancel``
+        apart from Escape."""
+        return self.key == key or KEY_EQUIVALENTS.get(self.key or "") == key
+
+    @property
+    def keyboard_key(self) -> str | None:
+        """The keyboard key this KEY event stands for: ``enter`` for the
+        gamepad's ``confirm``, ``escape`` for its ``cancel``, else ``key``
+        itself. What a terminal sends to the program in it."""
+        return KEY_EQUIVALENTS.get(self.key or "", self.key)
 
     def translated(self, dx: float, dy: float) -> "Event":
         """A copy with mouse coordinates shifted by (dx, dy).
@@ -112,6 +130,17 @@ class Event:
             modifiers=self.modifiers,
             hints=hints,
         )
+
+
+#: Keys that are not on a keyboard but do what a keyboard key does: a
+#: gamepad's confirm button (A on most pads) and cancel button (B) arrive as
+#: ``confirm`` and ``cancel`` (``puikit.gamepad``), so an app can give them a
+#: meaning of their own - the file list's cancel going up a level - while every
+#: widget that answers Enter or Escape answers them too (:meth:`Event.means`).
+KEY_EQUIVALENTS: dict[str, str] = {
+    "confirm": "enter",
+    "cancel": "escape",
+}
 
 
 #: Control characters that name a contract key, shared by every backend that

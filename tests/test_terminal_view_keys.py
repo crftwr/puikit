@@ -12,6 +12,22 @@ def test_a_bare_control_character_is_sent_as_is():
     assert view._encode(event) == b"\x03"
 
 
+class _KeyTerm:
+    def encode_key(self, key, mods, text="", unshifted=0):
+        return ("key", key, mods)
+
+
+def test_a_gamepads_confirm_and_cancel_reach_the_program_as_enter_and_escape():
+    from puikit import _ghostty as G
+
+    view = TerminalView(["true"])
+    view._term = _KeyTerm()
+    confirm = Event(EventType.KEY, key="confirm")
+    cancel = Event(EventType.KEY, key="cancel")
+    assert view._encode(confirm) == ("key", G.KEYS["enter"], 0)
+    assert view._encode(cancel) == ("key", G.KEYS["escape"], 0)
+
+
 class _Term:
     def __init__(self):
         self.scrolled = []

@@ -635,7 +635,7 @@ class TextEdit(Widget):
             return self._delete(forward=False, word=word)
         if key == "delete":
             return self._delete(forward=True, word=word)
-        if key == "enter":
+        if event.means("enter"):
             if self.on_submit is not None:
                 self.on_submit(self.text)
             return self.on_submit is not None

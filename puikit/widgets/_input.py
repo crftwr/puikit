@@ -197,11 +197,11 @@ class EdgeAutoScroll:
 
 
 def is_activate(event: Event) -> bool:
-    """True for the keys that activate a control: enter or space. Space arrives
+    """True for the keys that activate a control: enter (or confirm) or space. Space arrives
     as a printable char on some backends and a symbolic name on others, so
     accept both spellings."""
     return event.type is EventType.KEY and (
-        event.key in ("enter", "space") or event.char == " "
+        event.means("enter") or event.key == "space" or event.char == " "
     )
 
 

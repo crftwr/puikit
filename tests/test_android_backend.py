@@ -112,9 +112,9 @@ def test_gamepad_buttons_go_through_layout_then_the_key_table():
             _pad(backend, button)
         backend.deliver(json.dumps({"type": "key", "key": "ArrowDown", "mods": {"ctrl": True}}))
         events = _drain(backend)
-    # A sits south = Enter, B east = Escape, the D-pad the arrows; the rest by position
+    # A sits south = confirm, B east = cancel, the D-pad the arrows; the rest by position
     assert [(e.key, e.hints.get("gamepad")) for e in events[:5]] == [
-        ("enter", "south"), ("escape", "east"), ("north", "north"), ("l2", "l2"),
+        ("confirm", "south"), ("cancel", "east"), ("north", "north"), ("l2", "l2"),
         ("down", "dpad_down")]
     assert (events[5].key, events[5].modifiers) == ("down", frozenset({"ctrl"}))
 
@@ -141,7 +141,7 @@ def test_another_layout_is_another_table():
         _pad(backend, "a")
         _pad(backend, "b")
         a, b = _drain(backend)
-    assert (a.key, b.key) == ("escape", "enter")   # A sits on the right there
+    assert (a.key, b.key) == ("cancel", "confirm")   # A sits on the right there
 
 
 def test_set_gamepad_makes_the_triggers_the_modifiers():

@@ -277,10 +277,10 @@ class _ComboPopup(Widget):
                 if combo._filtered:
                     combo.cursor = min(len(combo._filtered) - 1, combo.cursor + 1)
                 return True
-            if key == "escape":
+            if event.means("escape"):
                 combo._cancel()
                 return True
-            if key == "enter":
+            if event.means("enter"):
                 if combo._filtered:
                     combo._commit(combo.cursor)
                 else:

@@ -508,7 +508,7 @@ class MenuPopup(Widget):
                 self._step_cursor(-1)
             elif key == "down":
                 self._step_cursor(1)
-            elif key == "enter" or event.char == " ":
+            elif event.means("enter") or event.char == " ":
                 if in_range:
                     self._activate(self.cursor)
             elif key == "right":
@@ -525,7 +525,7 @@ class MenuPopup(Widget):
                 # hops to the previous menu instead of closing outright.
                 if self.parent is not None or not self._navigate_bar(-1):
                     self._back()
-            elif key == "escape":
+            elif event.means("escape"):
                 self._back()
             elif key in ("f10", "alt"):
                 # The menu-activation key toggles: pressed with the menu

@@ -1,4 +1,4 @@
-"""Gamepad buttons: where a button is, then what keyboard key it stands for.
+"""Gamepad buttons: where a button is, then what key it stands for.
 
 A platform names its face buttons after letters (Android's
 ``KEYCODE_BUTTON_A``), but which physical button carries which letter is not
@@ -9,11 +9,13 @@ plain table:
 1. **Layout** - face-button letter -> physical position (``"a"`` ->
    ``"south"``). Only the four face buttons vary; the shoulders, triggers,
    START / SELECT, the stick clicks and the D-pad are named for where they are.
-2. **Keys** - a position, with the gamepad modifiers held, -> the keyboard key
-   it stands for. Widgets understand keyboard keys only, so this is what makes
-   a dialog answer the confirm button: ``"south"`` -> ``"enter"``,
-   ``"east"`` -> ``"escape"``, the D-pad -> the arrows, ``"l1-dpad_down"`` ->
-   ``"pagedown"``. A combination the table does not list arrives as itself -
+2. **Keys** - a position, with the gamepad modifiers held, -> the key it
+   delivers. The confirm and cancel buttons are keys of their own,
+   ``"south"`` -> ``"confirm"`` and ``"east"`` -> ``"cancel"``, which stand for
+   Enter and Escape (``event.KEY_EQUIVALENTS``): every widget that answers
+   those answers them (``Event.means``), and an app can still bind them apart
+   from the keyboard. The rest become keyboard keys: the D-pad -> the arrows,
+   ``"l1-dpad_down"`` -> ``"pagedown"``. A combination the table does not list arrives as itself -
    the position as the event's key, the held gamepad modifiers in its
    modifiers - for the app's own bindings (XeFM writes it ``L1-DPAD_LEFT``,
    like ``Alt-LEFT``).
@@ -82,15 +84,15 @@ FIXED_BUTTONS: dict[str, str] = {
     "thumbl": THUMB_L, "thumbr": THUMB_R,
 }
 
-# --- keys: (modifiers-)position -> keyboard key ----------------------------------
+# --- keys: (modifiers-)position -> key ------------------------------------------
 
 def default_keys(modifiers=MODIFIERS) -> dict[str, str]:
-    """What a widget needs to be driven by a pad alone: confirm and cancel,
-    the arrows, and paging with the first of ``modifiers`` held (L1 by
+    """What a widget needs to be driven by a pad alone: confirm and cancel
+    (``confirm`` / ``cancel``, standing for Enter and Escape), the arrows, and paging with the first of ``modifiers`` held (L1 by
     default)."""
     keys = {
-        SOUTH: "enter",
-        EAST: "escape",
+        SOUTH: "confirm",
+        EAST: "cancel",
         DPAD_UP: "up",
         DPAD_DOWN: "down",
         DPAD_LEFT: "left",
@@ -142,7 +144,7 @@ class GamepadMap:
     def press(self, button: str) -> tuple[str, frozenset[str]] | None:
         """A button went down: ``(key, gamepad modifiers)`` to deliver, or
         None (a modifier, or a button the layout does not know). A listed
-        combination becomes its keyboard key with no gamepad modifiers left; an
+        combination becomes its key with no gamepad modifiers left; an
         unlisted one is the position itself, the held modifiers beside it."""
         position = self.position(button)
         if position is None:

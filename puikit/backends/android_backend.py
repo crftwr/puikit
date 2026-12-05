@@ -639,8 +639,9 @@ class AndroidBackend(WebBackend):
 
         A gamepad button goes through :attr:`gamepad`: layout, then the key
         table, with its modifiers (L1 / R1 unless ``set_gamepad`` chose
-        others) held as gamepad modifiers. What comes out is a
-        keyboard key (``enter``, ``pagedown``) or, for a combination the table
+        others) held as gamepad modifiers. What comes out is
+        ``confirm`` / ``cancel`` (standing for Enter / Escape), a keyboard key
+        (``pagedown``) or, for a combination the table
         does not list, the position itself with the held gamepad modifiers in
         ``modifiers`` beside any keyboard ones (``dpad_left`` + ``l1``). Its
         position rides in ``hints["gamepad"]``."""
