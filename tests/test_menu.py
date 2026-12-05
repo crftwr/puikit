@@ -792,3 +792,62 @@ def test_popup_that_fits_does_not_scroll(backend):
     assert (slot.hints["w"], slot.hints["h"]) == (w, h)
     panel.render()
     assert not slot.widget._scrolls
+
+
+# --- a bar pulldown never covers the bar ----------------------------------------
+
+
+def _bar_with(submenu):
+    return Menu(MenuItem("Long", submenu=submenu), MenuItem("Other", on_select=lambda: None))
+
+
+def _open_bar(backend, menu):
+    panel = Panel(backend)
+    bar = MenuBar(menu)
+    panel.add(bar, x=0, y=0, w=40, h=1)
+    panel.render()
+    bar.open_menu(0)
+    return panel, bar
+
+
+def test_bar_pulldown_taller_than_the_window_stays_below_the_bar(backend):
+    panel, bar = _open_bar(backend, _bar_with(_long_menu([])))
+    slot = panel._layers[-1]
+    _rx, ry, _rw, rh = bar._abs
+    sw, sh = backend.size_units
+    assert slot.hints["y"] >= ry + rh  # the bar's row stays visible
+    assert slot.hints["y"] + slot.hints["h"] <= sh + 1e-6
+    panel.render()
+    assert slot.widget._scrolls
+
+
+def test_bar_pulldown_that_fits_below_the_bar_hangs_from_it(backend):
+    panel, bar = _open_bar(backend, _bar_with(_long_menu([], n=4)))
+    _rx, ry, _rw, rh = bar._abs
+    assert panel._layers[-1].hints["y"] == ry + rh
+
+
+def test_bar_submenu_taller_than_the_window_stays_below_the_bar(backend):
+    menu = Menu(MenuItem("More", submenu=_long_menu([])))
+    panel, bar = _open_bar(backend, _bar_with(menu))
+    panel.render()
+    panel.dispatch_event(_key("right"))  # enter "More"
+    slot = panel._layers[-1]
+    _rx, ry, _rw, rh = bar._abs
+    assert slot.widget.parent is not None
+    assert slot.hints["y"] >= ry + rh
+
+
+def test_context_menu_may_still_use_the_whole_height(backend):
+    panel = Panel(backend)
+    panel.popup_menu(_long_menu([]), 2, 5)
+    assert panel._layers[-1].hints["y"] == 0.0
+
+
+def test_popup_menu_top_keeps_a_menu_below_its_button_row(backend):
+    panel = Panel(backend)
+    panel.popup_menu(_long_menu([]), 2, 3, top=3)
+    slot = panel._layers[-1]
+    sw, sh = backend.size_units
+    assert slot.hints["y"] == 3
+    assert slot.hints["y"] + slot.hints["h"] <= sh + 1e-6
