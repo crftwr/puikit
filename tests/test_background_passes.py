@@ -321,6 +321,19 @@ class TestMetalBake:
         # Two frames of backdrop; the third bakes the last slices and draws.
         assert frames[:2] == [_BACKDROP] * 2 and frames[2] != _BACKDROP
 
+    def test_asking_whether_it_settled_moves_the_bake_along(self):
+        # The backend waits for ``settled`` before it measures a scene, and
+        # draws no frame of it until then: were the bake moved only by frames,
+        # a scene with once passes would never appear (xefm's Crystal did not).
+        r = MetalBackground()
+        depth = _bg_graph.BAKE_SLICES_PER_FRAME * 3
+        assert r.set_shader(Shader(**_volume(depth)))
+        asked = 1
+        while not r.settled:
+            asked += 1
+            assert asked <= 10
+        assert asked == 3 and r._bake_next == len(r._bake_work)
+
     def test_reapplying_the_same_shader_does_not_rebake(self):
         r = MetalBackground()
         assert r.set_shader(Shader(**_volume()))

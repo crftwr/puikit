@@ -469,9 +469,20 @@ class MetalBackground:
     @property
     def settled(self) -> bool:
         """Compiled, textures on the GPU, once passes baked: a frame now is a
-        frame of the scene, worth timing (the bake itself runs in frames)."""
-        return (self._plan is not None and self.available and self._textures_ready(False)
-                and self._bake_next >= len(self._bake_work))
+        frame of the scene, worth timing. Asking moves that along as a frame
+        would (a decoded texture uploaded, a few bake slices), drawing nothing,
+        as the Direct3D twin's does: the backend waits for this before it
+        measures the scene, and draws no frame of it until it has, so a scene
+        with once passes (xefm's Crystal) otherwise never baked and never
+        appeared."""
+        if self._plan is None or not self.available or not self._textures_ready(False):
+            return False
+        if self._bake_next >= len(self._bake_work):
+            return True
+        command = self.gpu_watch.command_buffer(self._queue, "bake")
+        done = self._bake(command, self._uniforms(1.0, 1.0, 0.0), False)
+        command.commit()
+        return done
 
     # --- passes ----------------------------------------------------------------
 
