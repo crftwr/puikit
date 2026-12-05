@@ -332,6 +332,26 @@ when it decides to.
 - `main_window_close="hide"` is unchanged: a hidden window is not a request
   to quit. `None` restores the default.
 
+## Going to the background: `Panel.set_background_handler(handler)`
+
+Android does not ask an app to quit. Back at the root, Home or another app
+stops the activity, and the platform may later kill the process without
+another word, so neither the quit handler nor `backend.quit()` ever runs. An
+app that saves state on the way out also sets a background handler, and saves
+there:
+
+```python
+panel.set_quit_handler(on_quit)             # desktop: asked before quitting
+panel.set_background_handler(save_state)    # Android: may be killed after this
+```
+
+- **Android.** Called on the UI thread each time the activity stops. The
+  process keeps running and may come back to the foreground, so save, don't
+  tear down.
+- **Everywhere else**, the handler is only recorded: those platforms ask
+  before ending the app. A handler that raises is logged, not propagated.
+  `None` clears it.
+
 ## Light and dark: `set_appearance` / `effective_appearance`
 
 **Status: shipped on macOS and Windows; a no-op elsewhere.**

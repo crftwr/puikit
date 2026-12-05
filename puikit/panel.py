@@ -3880,6 +3880,14 @@ class Panel:
         :meth:`Backend.set_quit_handler`."""
         self.backend.set_quit_handler(handler, shortcut)
 
+    def set_background_handler(self, handler: Callable[[], None] | None) -> None:
+        """Call ``handler`` when the app goes to the background on a platform
+        that may end it there without a quit request (Android): the place to
+        save state. Only recorded on a backend that always asks before
+        quitting, so the app never branches on the platform. See
+        :meth:`Backend.set_background_handler`."""
+        self.backend.set_background_handler(handler)
+
     # --- menus ----------------------------------------------------------------
 
     def set_menu_bar(self, menu: Any | None, owner: Any = None) -> None:

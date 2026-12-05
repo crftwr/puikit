@@ -357,6 +357,19 @@ def test_hiding_the_main_window_sends_the_task_back_and_visibility_follows():
         assert backend.main_window.is_visible()
 
 
+def test_stopping_the_activity_runs_the_background_handler_on_the_ui_thread():
+    bridge, backend = make()
+    calls = []
+    with backend:
+        backend.set_background_handler(lambda: calls.append(threading.current_thread()))
+        backend.deliver(json.dumps({"type": "visibility", "visible": True}))
+        backend.main_window.hide()          # Back at the root: the flag drops first
+        backend.deliver(json.dumps({"type": "visibility", "visible": False}))
+        assert calls == []                  # queued, not run on the input thread
+        run_briefly(backend)
+    assert calls == [threading.current_thread()]
+
+
 def test_screens_and_a_docked_window_resize():
     bridge, backend = make()
     with backend:

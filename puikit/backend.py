@@ -1346,6 +1346,32 @@ class Backend(ABC):
         handler()
         return True
 
+    # --- going to the background --------------------------------------------
+
+    def set_background_handler(self, handler: Callable[[], None] | None) -> None:
+        """Call ``handler`` when the app goes to the background on a platform
+        that may then end the process without asking it to quit: Android, when
+        the activity stops (Back at the root, Home, another app on top). Save
+        state there - no quit request (:meth:`set_quit_handler`) or
+        :meth:`quit` follows a process the platform kills.
+
+        It runs on the UI thread, once each time the app leaves the
+        foreground. A backend whose platform always asks before ending the
+        app (desktops, terminals) only records the handler, so the app sets
+        it unconditionally. ``None`` clears it."""
+        self._background_handler = handler
+
+    def _went_to_background(self) -> None:
+        """Run the app's background handler, if it set one. UI thread only;
+        a failing handler is logged, never raised into the event loop."""
+        handler = getattr(self, "_background_handler", None)
+        if handler is None:
+            return
+        try:
+            handler()
+        except Exception:
+            logging.getLogger(__name__).exception("background handler failed")
+
     # --- multi-window (capability "multi_window") -----------------------------
 
     def set_tray(self, title: str | None = None, menu: Any = None,
