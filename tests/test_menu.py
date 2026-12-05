@@ -730,3 +730,65 @@ def test_a_click_on_a_disabled_item_is_ignored(backend):
     panel.dispatch_event(_click(rx + 1, ry + 2 * root._row_h + 0.1))  # "Paste", off
     panel.dispatch_event(_click(rx + 1, ry + 1 * root._row_h + 0.1))  # the separator
     assert root in [s.widget for s in panel._layers] and fired == []
+
+
+# --- a menu taller than the window scrolls -------------------------------------
+
+
+def _long_menu(fired, n=40):
+    return Menu(*[
+        MenuItem(f"Item {i}", on_select=lambda i=i: fired.append(i)) for i in range(n)
+    ])
+
+
+def test_popup_taller_than_the_window_is_cut_to_fit_and_scrolls(backend):
+    panel = Panel(backend)
+    fired = []
+    panel.popup_menu(_long_menu(fired), 2, 5)
+    slot = panel._layers[-1]
+    popup = slot.widget
+    sw, sh = backend.size_units
+    assert slot.hints["y"] == 0.0
+    assert slot.hints["h"] <= sh  # on screen, not running off the bottom
+    panel.render()
+    assert popup._scrolls and popup.offset == 0.0
+    # The cursor walking past the bottom edge scrolls the list to keep it seen.
+    rows = int(slot.hints["h"] / popup._row_h)
+    for _ in range(rows + 2):
+        panel.dispatch_event(_key("down"))
+    assert popup.cursor == rows + 2
+    assert popup.offset > 0
+    top = popup.cursor * popup._row_h - popup.offset
+    assert 0 <= top and top + popup._row_h <= slot.hints["h"] + 1e-6
+    # A click lands on the row shown there, offset applied.
+    panel.render()
+    panel.dispatch_event(_click(slot.hints["x"] + 3, slot.hints["y"] + top + 0.1))
+    assert fired == [popup.cursor]
+
+
+def test_popup_scroll_wheel_slides_the_list_within_bounds(backend):
+    panel = Panel(backend)
+    panel.popup_menu(_long_menu([]), 2, 2)
+    popup = panel._layers[-1].widget
+    panel.render()
+    wheel = lambda n: Event(type=EventType.MOUSE_SCROLL, x=3, y=3, scroll=n)
+    panel.dispatch_event(wheel(-3))  # down
+    assert popup.offset == 3 * popup._row_h
+    assert popup.cursor == 0  # scrolling leaves the cursor alone
+    for _ in range(100):
+        panel.dispatch_event(wheel(-3))
+    assert popup.offset == popup._max_offset()
+    for _ in range(100):
+        panel.dispatch_event(wheel(3))
+    assert popup.offset == 0.0
+
+
+def test_popup_that_fits_does_not_scroll(backend):
+    panel = Panel(backend)
+    panel.popup_menu(_long_menu([], n=4), 2, 2)
+    slot = panel._layers[-1]
+    w, h, _ = popup_geometry(slot.widget.menu, backend.measure_text,
+                             backend.capabilities.supports("vector_shapes"))
+    assert (slot.hints["w"], slot.hints["h"]) == (w, h)
+    panel.render()
+    assert not slot.widget._scrolls

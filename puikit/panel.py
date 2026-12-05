@@ -3973,7 +3973,7 @@ class Panel:
         if self.backend.capabilities.supports("native_menus"):
             self.backend.popup_menu(menu, x, y, on_done)
             return
-        from .widgets.menu import MenuPopup, popup_geometry
+        from .widgets.menu import MenuPopup, fit_popup, popup_geometry
 
         vector = self.backend.capabilities.supports("vector_shapes")
         w, h, row_h = popup_geometry(menu, self.backend.measure_text, vector)
@@ -3988,10 +3988,10 @@ class Panel:
                 on_done()
 
         popup.on_close = close
-        # Keep the popup on-screen: nudge it left/up if it would overflow.
-        sw, sh = self.backend.size_units
-        x = max(0.0, min(x, sw - w))
-        y = max(0.0, min(y, sh - h))
+        # Keep the popup on-screen: nudge it left/up if it would overflow, and
+        # cut a list taller than the window to a scrolling one.
+        x, y, w, h = fit_popup(
+            x, y, w, h, row_h, self.backend.size_units, self.backend.scrollbar_units)
         # Above whatever is on top: a popup opened from a modal dialog (a
         # chip's values, a field's history) must not open beneath it, where
         # it could neither be seen nor closed. 60 stays the floor, so a menu
