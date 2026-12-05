@@ -301,3 +301,31 @@ def test_drag_out_of_the_content_keeps_reaching_it(backend):
     _settle_animations(panel)
     assert seen[:2] == ["MOUSE_DOWN", "MOUSE_DRAG"]
     assert len(panel._layers) == 1
+
+
+def test_a_reflowed_layer_lands_on_whole_cells_on_a_grid():
+    # A reflow that centers its layer gives a half cell on a window an odd
+    # number of cells wide. A grid draws each glyph from that origin and rounds
+    # it on its own, so a one-glyph-at-a-time text field typed "abcde" showed
+    # "[ c e": one glyph over its neighbour, the next a column further on
+    # (xefm screens list). The reflowed rect is snapped as a placed one is.
+    from puikit.panel import Rect
+    backend = MemoryBackend(width=61, height=21, capabilities=PROFILE_TUI)
+    panel = Panel(backend)
+    panel.push_layer(Label("x"), hints={"w": 20, "h": 6},
+                     reflow=lambda sw, sh: Rect((sw - 20) / 2, (sh - 6) / 2, 20, 6))
+    panel.render()
+    rect = panel._layers[0].rect
+    assert all(float(v).is_integer() for v in (rect.x, rect.y, rect.w, rect.h))
+
+
+def test_a_reflowed_layer_keeps_its_fraction_on_pixel_layout():
+    from puikit.panel import Rect
+    backend = MemoryBackend(width=61, height=21, capabilities=PROFILE_GUI_DESKTOP)
+    if not backend.capabilities.supports("pixel_layout"):
+        pytest.skip("the memory backend masks pixel_layout off here")
+    panel = Panel(backend)
+    panel.push_layer(Label("x"), hints={"w": 20, "h": 6},
+                     reflow=lambda sw, sh: Rect((sw - 20) / 2, (sh - 6) / 2, 20, 6))
+    panel.render()
+    assert panel._layers[0].rect.x == 20.5
