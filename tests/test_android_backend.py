@@ -650,3 +650,26 @@ def test_a_main_window_opened_with_the_screen_off_is_resized_when_its_size_comes
         backend.deliver(json.dumps({"type": "resize", "w": 768.0, "h": 432.0}))
         run_briefly(backend, events.append)
     assert [e.type for e in events] == [EventType.RESIZE]
+
+
+def test_set_base_font_resizes_every_surface_and_moves_the_measure_epoch():
+    """View > Font Size in XeFM Pocket: a new base font changes the unit,
+    and the main surface and each secondary one get a RESIZE."""
+    from puikit import Font
+    bridge, backend = make()
+    with backend:
+        window = backend.create_window(40, 10)
+        _drain(backend)
+        w0, h0 = backend.base_pixel_size
+        epoch = backend._measure_epoch
+        units = backend.size_units
+        backend.set_base_font(Font(size=24.0, monospace=True))
+        w1, h1 = backend.base_pixel_size
+        assert w1 > w0 and h1 > h0
+        assert backend._measure_epoch == epoch + 1
+        assert backend.size_units[0] < units[0]
+        events = _drain(backend)
+    kinds = [(e[0] is window, e[1].type) if isinstance(e, tuple) else (False, e.type)
+             for e in events]
+    assert (False, EventType.RESIZE) in kinds
+    assert (True, EventType.RESIZE) in kinds
