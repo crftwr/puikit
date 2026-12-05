@@ -79,6 +79,26 @@ def popup_geometry(
     return (width, height, row_h)
 
 
+def fit_popup(
+    x: float, y: float, w: float, h: float, row_h: float,
+    screen: tuple[float, float], bar_w: float,
+) -> tuple[float, float, float, float]:
+    """Place a ``w`` x ``h`` popup whose top-left wants to be (x, y) on a
+    ``screen`` (width, height): nudged left/up to stay on it, and - when the
+    whole list is taller than the screen - cut to the rows that fit and widened
+    by ``bar_w`` for the scrollbar the popup then draws (MenuPopup scrolls).
+    A list taller than the room below ``y`` but not the screen moves up rather
+    than scrolls, as before. Returns (x, y, w, h)."""
+    sw, sh = screen
+    if h > sh:
+        rows = max(1, int(sh / row_h)) if row_h > 0 else 1
+        h = rows * row_h
+        w += bar_w
+    x = max(0.0, min(x, sw - w))
+    y = max(0.0, min(y, sh - h))
+    return (x, y, w, h)
+
+
 class MenuPopup(Widget):
     """A floating menu list pushed as a modal Panel layer.
 
@@ -119,6 +139,12 @@ class MenuPopup(Widget):
         self._child: "MenuPopup | None" = None
         self._child_row = -1      # the row whose submenu is open
         self._hover_cancel: Callable[[], None] | None = None  # pending submenu open
+        # Scroll offset in base units, for a list taller than the screen: the
+        # Panel cuts the layer to what fits (fit_popup) and the rows slide
+        # under it. _view_h is the layer's height from the last draw.
+        self.offset = 0.0
+        self._view_h = 0.0
+        self._scrolls = False
         self.cursor = self._first_selectable()
 
     # --- selection helpers ----------------------------------------------------
@@ -142,7 +168,46 @@ class MenuPopup(Widget):
             i = (i + direction) % n
             if self._selectable(i):
                 self.cursor = i
+                self._reveal(i)
                 return
+
+    # --- scrolling -------------------------------------------------------------
+
+    def _content_h(self) -> float:
+        return len(self.menu.items) * self._row_h
+
+    def _max_offset(self) -> float:
+        return max(0.0, self._content_h() - self._view_h)
+
+    def _clamp_offset(self) -> None:
+        self.offset = max(0.0, min(self.offset, self._max_offset()))
+
+    def _reveal(self, index: int) -> None:
+        """Scroll just enough that row ``index`` is wholly in view - what the
+        keyboard does when the cursor walks past an edge."""
+        if self._view_h <= 0:
+            return
+        top = index * self._row_h
+        if top < self.offset:
+            self.offset = top
+        elif top + self._row_h > self.offset + self._view_h:
+            self.offset = top + self._row_h - self._view_h
+        self._clamp_offset()
+
+    def _row_at(self, local_y: float) -> int:
+        """The item index under a y in this popup's own coordinates (scroll
+        applied), or -1 outside the list."""
+        if not (0 <= local_y < (self._view_h or self._content_h())):
+            return -1
+        row = int((local_y + self.offset) / self._row_h)
+        return row if 0 <= row < len(self.menu.items) else -1
+
+    def _content_w(self) -> float:
+        """The rows' width: the layer's, less the scrollbar column when the
+        list scrolls."""
+        if self._scrolls and self._panel is not None:
+            return max(0.0, self._width - self._panel.backend.scrollbar_units)
+        return self._width
 
     # --- drawing -------------------------------------------------------------
 
@@ -152,10 +217,10 @@ class MenuPopup(Widget):
             return None
         px, py = pointer
         rx, ry, rw, rh = ctx.screen_rect
-        if not (rx <= px < rx + rw and ry <= py < ry + rh):
+        if not (rx <= px < rx + self._content_w() and ry <= py < ry + rh):
             return None
-        row = int((py - ry) / self._row_h)
-        return row if 0 <= row < len(self.menu.items) else None
+        row = self._row_at(py - ry)
+        return row if row >= 0 else None
 
     def draw(self, ctx: DrawContext) -> None:
         self._panel = ctx.panel
@@ -170,7 +235,13 @@ class MenuPopup(Widget):
         theme = ctx.theme or DEFAULT_THEME
         wu, hu = ctx.size_units
         self._width = wu
+        self._view_h = hu
         row_h = self._row_h
+        self._scrolls = self._content_h() > hu + 1e-6
+        self._clamp_offset()
+        full_w = wu
+        if self._scrolls:
+            wu = max(0.0, wu - ctx.panel.backend.scrollbar_units)
         text_dy = (row_h - 1.0) / 2.0
         ctx.fill_rect(0, 0, wu, hu, Style(bg=theme.popup_bg))
         hover = self._hover_row(ctx)
@@ -182,7 +253,9 @@ class MenuPopup(Widget):
                 ctx.set_cursor("pointer")
 
         for i, entry in enumerate(self.menu.items):
-            top = i * row_h
+            top = i * row_h - self.offset
+            if top + row_h <= 0:
+                continue
             if top >= hu:
                 break
             if isinstance(entry, MenuSeparator):
@@ -222,8 +295,14 @@ class MenuPopup(Widget):
                 # disabled one's takes the label's dimmed colour as it is.
                 ctx.draw_text(sx, top + text_dy, entry.shortcut, hint, ink=enabled)
 
+        if self._scrolls:
+            ratio = hu / self._content_h()
+            span = self._max_offset()
+            pos = self.offset / span if span > 0 else 0.0
+            ctx.draw_scrollbar(wu, 0, hu, max(0.0, min(1.0, pos)), ratio)
+
         if ctx.vector_shapes:
-            ctx.round_rect(0, 0, wu, hu, Style(fg=theme.popup_border), radius=5.0)
+            ctx.round_rect(0, 0, full_w, hu, Style(fg=theme.popup_border), radius=5.0)
 
     # --- chain teardown -------------------------------------------------------
 
@@ -257,14 +336,16 @@ class MenuPopup(Widget):
             return
         rx, ry, rw, _rh = self._abs
         vector = self._panel.backend.capabilities.supports("vector_shapes")
-        w, h, row_h = popup_geometry(entry.submenu, self._panel.backend.measure_text, vector)
+        backend = self._panel.backend
+        w, h, row_h = popup_geometry(entry.submenu, backend.measure_text, vector)
         child = MenuPopup(entry.submenu, row_h=row_h, parent=self)
         self._child = child
         self._child_row = index
-        # Open to the right of this row; the Panel nudges it on-screen.
-        sw, sh = self._panel.backend.size_units
-        x = min(rx + rw, max(0.0, sw - w))
-        y = min(ry + index * self._row_h, max(0.0, sh - h))
+        # Open to the right of this row, nudged on-screen (and cut to a
+        # scrolling list when taller than the screen).
+        x, y, w, h = fit_popup(
+            rx + rw, ry + index * self._row_h - self.offset, w, h, row_h,
+            backend.size_units, backend.scrollbar_units)
         # One above this popup's own layer, wherever that is: a popup opened
         # over a modal dialog sits above 60, and its submenu must follow it.
         own = next((slot.z for slot in self._panel._layers if slot.widget is self), 60)
@@ -316,10 +397,12 @@ class MenuPopup(Widget):
             return
         if len(matches) == 1:
             self.cursor = matches[0]
+            self._reveal(self.cursor)
             self._activate(matches[0])
             return
         after = [i for i in matches if i > self.cursor]
         self.cursor = after[0] if after else matches[0]
+        self._reveal(self.cursor)
 
     # --- hover (motion with no button held) ------------------------------------
 
@@ -351,7 +434,9 @@ class MenuPopup(Widget):
         for popup in self._chain():
             rx, ry, rw, rh = popup._abs
             if rx <= sx < rx + rw and ry <= sy < ry + rh:
-                return popup._hover_row_at(int((sy - ry) / popup._row_h))
+                if sx >= rx + popup._content_w():
+                    return False  # the scrollbar column: no row there
+                return popup._hover_row_at(popup._row_at(sy - ry))
         return False
 
     def _hover_row_at(self, row: int) -> bool:
@@ -453,10 +538,29 @@ class MenuPopup(Widget):
                 elif not mods & {"ctrl", "cmd", "alt"}:
                     self._jump_mnemonic(key)
             return True
+        if event.type is EventType.MOUSE_SCROLL:
+            # A wheel notch or a touch swipe slides the list when it is cut to
+            # the screen; the cursor stays where it is. Swallowed either way.
+            if self._scrolls:
+                amount = event.hints.get("scroll_units")
+                if amount is None:
+                    amount = float(event.scroll or 0) * self._row_h
+                self.offset -= amount
+                self._clamp_offset()
+                self._close_children()
+            return True
         if event.type is EventType.MOUSE_CLICK:
-            row = int(event.y / self._row_h) if event.y is not None else -1
+            on_bar = (self._scrolls and event.x is not None and event.y is not None
+                      and self._content_w() <= event.x < self._width
+                      and 0 <= event.y < self._view_h)
+            if on_bar:
+                # A click on the scrollbar jumps the list to that point.
+                self.offset = (event.y / self._view_h) * self._max_offset() if self._view_h else 0.0
+                self._clamp_offset()
+                return True
+            row = self._row_at(event.y) if event.y is not None else -1
             inside_x = event.x is not None and 0 <= event.x < self._width
-            inside = inside_x and 0 <= row < len(self.menu.items)
+            inside = inside_x and row >= 0
             if inside and self._selectable(row):
                 self.cursor = row
                 self._activate(row)
@@ -480,7 +584,7 @@ class MenuPopup(Widget):
         while popup is not None:
             px, py, pw, ph = popup._abs
             if px <= sx < px + pw and py <= sy < py + ph:
-                row = int((sy - py) / popup._row_h)
+                row = popup._row_at(sy - py)
                 if row == popup._child_row and popup._child is not None:
                     return True  # its row: the submenu it opened stays
                 popup._close_children()
