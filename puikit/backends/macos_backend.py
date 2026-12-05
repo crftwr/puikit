@@ -5697,19 +5697,26 @@ class MacOSBackend(Backend):
         # keep rendering at the old resolution and stretch.
         self._fit_shader_layer()
         self._sync_effect_layer()       # the effect's layer likewise
-        # And immediately draw a frame at the new size. The frame timer alone
-        # leaves a beat between the window reaching a size and the shader next
-        # painting it, and during a live resize that beat is exactly the blank
-        # band at the dragged edge. windowDidResize fires per step of the drag,
-        # so rendering here keeps the scene glued to the edge; the clock is not
-        # advanced (the tick owns that), this is the same frame at the new size.
-        if isinstance(self._background, Shader) and self._metal_layer is not None:
-            self._render_shader(self._background, time.monotonic())
         self._fit_foreground_layer()
-        if self._fg_layer is not None:
-            self._render_foreground(time.monotonic())
+        started = time.monotonic()
         w, h = self.size
         self._dispatch(Event(type=EventType.RESIZE, hints={"w": w, "h": h}))
+        # And a scene frame at the new size within this step. The frame timer
+        # alone leaves a beat between the window reaching a size and the shader
+        # next painting it, and during a live resize that beat is exactly the
+        # blank band at the dragged edge. windowDidResize fires per step of the
+        # drag, so a frame each step keeps the scene glued to the edge; the
+        # clock is not advanced (the tick owns that). The app's own frame for
+        # the new size usually drew it already, with the UI (present ->
+        # _background_with_ui): a second one here waited for the GPU again -
+        # presented with the transaction while the window resizes - and made
+        # each step of the drag take twice the GPU wait. So only a step whose
+        # UI frame did not draw a scene draws it here.
+        if (isinstance(self._background, Shader) and self._metal_layer is not None
+                and self._bg_ui_drawn_at < started):
+            self._render_shader(self._background, time.monotonic())
+        if self._fg_layer is not None and self._fg_ui_drawn_at < started:
+            self._render_foreground(time.monotonic())
 
     def _on_live_resize(self, active: bool) -> None:
         """Bracket a live window resize (delegate will-start / did-end).
