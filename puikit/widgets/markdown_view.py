@@ -3378,7 +3378,7 @@ class MarkdownView(Widget):
                 if event.key == "a":
                     self._select_all()
                     return True
-            if event.key == "enter" and self.activate_focused_link():
+            if event.means("enter") and self.activate_focused_link():
                 return True
             return self._handle_key(event.key)
         return False

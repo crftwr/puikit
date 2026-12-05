@@ -221,7 +221,7 @@ class Drawer(FocusContainer, Widget):
         if self._closing:
             return True  # sliding out: swallow input, the layer is leaving
         if event.type is EventType.KEY:
-            if event.key == "escape":
+            if event.means("escape"):
                 self.close()
                 return True
             if event.key == "tab":

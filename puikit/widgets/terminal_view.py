@@ -802,7 +802,7 @@ class TerminalView(Widget):
         if event.type is not EventType.KEY:
             return False
         if self._exited is not False:
-            if event.key == "enter":
+            if event.means("enter"):
                 self.restart()
                 return True
             return False
@@ -1021,7 +1021,7 @@ class TerminalView(Widget):
             self._proc.write(data)
 
     def _encode(self, event: Event) -> bytes:
-        key, char = event.key, event.char
+        key, char = event.keyboard_key, event.char  # a pad's confirm sends Enter
         mods = 0
         for name, bit in _MODS.items():
             if name in event.modifiers:

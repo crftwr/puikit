@@ -251,7 +251,7 @@ class _DropDownPopup(Widget):
                 self.cursor = min(len(self.options) - 1, self.cursor + 1)
             elif is_activate(event):
                 self.on_commit(self.cursor)
-            elif event.key == "escape":
+            elif event.means("escape"):
                 self.on_cancel()
             return True
         if event.type is EventType.MOUSE_CLICK:

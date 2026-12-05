@@ -39,6 +39,14 @@ detected.
 > `Shift-SPACE` is distinguishable from `SPACE` — the same way `Shift-A` differs
 > from `a` under §2.
 
+> **CONFIRM / CANCEL** are the gamepad's confirm and cancel buttons (A and B
+> where A sits at the bottom; `puikit.gamepad`), delivered as keys of their own,
+> `key="confirm"` and `key="cancel"`, so an app can bind them apart from the
+> keyboard. They stand for `enter` and `escape` (`event.KEY_EQUIVALENTS`): a
+> widget tests `event.means("escape")` rather than `event.key == "escape"`, so
+> the cancel button closes whatever Escape closes, and a terminal sends the
+> program `event.keyboard_key` — Enter for confirm, Escape for cancel.
+
 > **ALT tap** — the Windows console (VT backend) additionally delivers
 > `key="alt"` for a *bare Alt tap*: Alt pressed and released with no other key
 > or mouse press in between — the OS's own menu-activation gesture, intended
