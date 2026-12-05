@@ -3028,8 +3028,13 @@ class Panel:
             # A size-anchored layer (an edge Drawer) recomputes its rect from the
             # current backend size, so it follows window resizes instead of
             # staying frozen at the geometry it was pushed with.
+            # Snapped as a placed layer is: a centered reflow lands on a half
+            # cell when the window is an odd number of cells, and the glyphs
+            # drawn from that origin then round each their own way - one
+            # overwrites its neighbour, the next leaves a gap.
             sw, sh = self.backend.size_units
-            slot.rect = slot.reflow(sw, sh)
+            r = slot.reflow(sw, sh)
+            slot.rect = self._snap_layer_rect(r.x, r.y, r.w, r.h)
         elif slot.sized_for is not None and slot.sized_for != self._layer_extent():
             self._refit_layer(slot)
         if slot.hints.get("dim_below"):
