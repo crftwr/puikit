@@ -4465,7 +4465,7 @@ class WindowsBackend(Backend):
             decided = cal.record(ms, rate, now)
         if decided:
             a, b = cal.model or (0.0, 0.0)
-            _logger.info("%s scale %.2f of %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
+            _logger.debug("%s scale %.2f of %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
                          what, cal.factor, base, a, b, cal.allowed)
         return tex
 

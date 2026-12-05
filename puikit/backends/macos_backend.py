@@ -3841,7 +3841,7 @@ class MacOSBackend(Backend):
                 decided = cal.record(None, rate, now)
             if decided:
                 a, b = cal.model or (0.0, 0.0)
-                logging.getLogger(__name__).info(
+                logging.getLogger(__name__).debug(
                     "background scale %.2f (%.1f + %.1f f^2 ms a frame, %.1f ms allowed)",
                              cal.factor, a, b, cal.allowed)
         opacity = cal.opacity(now)
@@ -5256,7 +5256,7 @@ class MacOSBackend(Backend):
             if not timings:
                 decided = cal.record(None, rate, now)
             if decided:
-                logging.getLogger(__name__).info("foreground scale %.2f", cal.factor)
+                logging.getLogger(__name__).debug("foreground scale %.2f", cal.factor)
         opacity = cal.opacity(now)
         if abs(float(layer.opacity()) - opacity) > 1e-3:
             if CATransaction is not None:
