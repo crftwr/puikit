@@ -309,6 +309,9 @@ class WebBackend(Backend):
         # default proportional face an unnamed Font() resolves to.
         self._base_font = base_font or Font(size=14.0, monospace=True)
         self._ui_font = ui_font
+        # Moves whenever what measure_text answers may change (a new base
+        # font): DrawContext.measure_epoch, and the Panels' default-style memo.
+        self._measure_epoch = 0
         self._base_pt = float(self._base_font.size or 14.0)
         # A font "size" is a POINT size — the native backends hand it to
         # NSFont / DirectWrite as points. CSS renders in pixels, where 1pt is
@@ -476,6 +479,29 @@ class WebBackend(Backend):
     @property
     def base_pixel_size(self) -> tuple[float, float]:
         return (self._base_w, self._base_h)
+
+    def set_base_font(self, font: Font) -> None:
+        """A new base font at run time (View > Font Size): the base unit and
+        every face that names no size follow it. The serializer's epoch holds
+        the base unit, the point size and the face cache, so the next frame is
+        drawn afresh; the window keeps its pixels and holds more or fewer
+        units, and a RESIZE has the app lay out again."""
+        self._assert_ui_thread("set_base_font")
+        self._base_font = font
+        self._base_pt = float(font.size or 14.0)
+        self._base_px = self._base_pt * self._PX_PER_PT
+        mono = self._tables[("mono", False)]
+        self._base_w = mono.advance(ord("M")) * self._base_px
+        self._base_h = mono.line_height * self._base_px
+        self._face_cache = {}
+        self._measure_cache = {}
+        self._measure_epoch += 1
+        if self._server is not None:
+            self._post_font_resize()
+
+    def _post_font_resize(self) -> None:
+        """Tell every open window that its size in units changed."""
+        self._queue.put(Event(type=EventType.RESIZE))
 
     # --- fonts / measurement ----------------------------------------------
 

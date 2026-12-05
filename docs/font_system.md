@@ -199,8 +199,8 @@ MacOSBackend(
 )
 ```
 
-`Backend.set_base_font(font)` replaces the base font while the app runs, on macOS
-and Windows. Windows keep their pixel frames and get a RESIZE event, because the
+`Backend.set_base_font(font)` replaces the base font while the app runs, on macOS,
+Windows, the browser and Android. Windows keep their pixel frames and get a RESIZE event, because the
 same frame now holds a different number of base units. A Style with its own
 `Font.size` keeps that size.
 

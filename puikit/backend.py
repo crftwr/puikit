@@ -1466,7 +1466,7 @@ class Backend(ABC):
 
         Before ``open()`` this is the same as having passed it to the
         constructor. Base is a no-op: a terminal has one font, and the backends
-        that take a base font but not at run time (web, memory) keep theirs."""
+        that take a base font but not at run time (memory) keep theirs."""
 
     def set_appearance(self, appearance: str | None) -> None:
         """Pick the light or dark variant of what the OS draws for this app: the

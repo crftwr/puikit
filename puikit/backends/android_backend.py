@@ -294,6 +294,14 @@ class AndroidBackend(WebBackend):
         window._height = height
         return window
 
+    def _post_font_resize(self) -> None:
+        """The main surface and every secondary one hold another number of
+        units now, so each gets its RESIZE."""
+        super()._post_font_resize()
+        for window in list(self._windows.values()):
+            if window.canvas_px is not None:
+                self._queue.put((window, Event(type=EventType.RESIZE)))
+
     def _replace_surface(self, window: "AndroidWindowHandle", platform_options) -> None:
         """WindowHandle.update_platform_options: a new surface where the
         window now goes, under the same id and handle."""

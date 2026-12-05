@@ -1060,3 +1060,17 @@ def test_a_block_is_one_piece_drawn_again_when_it_moves():
     pid = block_pieces[0][0]
     assert pid in frames[0]["list"]
     assert [pid, b._px_h(2)] in frames[1]["list"]
+
+
+def test_set_base_font_changes_the_unit_and_the_faces():
+    b = _backend()
+    w0, h0 = b.base_pixel_size
+    css0 = b._face(Style()).css
+    epoch = b._measure_epoch
+    b.set_base_font(Font(size=b._base_pt * 2, monospace=True))
+    w1, h1 = b.base_pixel_size
+    assert w1 == pytest.approx(w0 * 2) and h1 == pytest.approx(h0 * 2)
+    assert b._face(Style()).css != css0
+    assert b._measure_epoch == epoch + 1
+    # The grid font is still one unit per column.
+    assert b.measure_text("Hello") == pytest.approx(5.0)
