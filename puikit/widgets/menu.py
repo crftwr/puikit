@@ -81,21 +81,26 @@ def popup_geometry(
 
 def fit_popup(
     x: float, y: float, w: float, h: float, row_h: float,
-    screen: tuple[float, float], bar_w: float,
+    screen: tuple[float, float], bar_w: float, top: float = 0.0,
 ) -> tuple[float, float, float, float]:
     """Place a ``w`` x ``h`` popup whose top-left wants to be (x, y) on a
     ``screen`` (width, height): nudged left/up to stay on it, and - when the
     whole list is taller than the screen - cut to the rows that fit and widened
     by ``bar_w`` for the scrollbar the popup then draws (MenuPopup scrolls).
     A list taller than the room below ``y`` but not the screen moves up rather
-    than scrolls, as before. Returns (x, y, w, h)."""
+    than scrolls, as before. ``top`` is the highest the popup may sit: a
+    MenuBar pulldown (and its submenus) passes the bar's bottom edge, so a
+    long menu is cut to scroll below the bar rather than moved up over it.
+    Returns (x, y, w, h)."""
     sw, sh = screen
-    if h > sh:
-        rows = max(1, int(sh / row_h)) if row_h > 0 else 1
+    top = max(0.0, min(top, sh))
+    room = sh - top
+    if h > room:
+        rows = max(1, int(room / row_h)) if row_h > 0 else 1
         h = rows * row_h
         w += bar_w
     x = max(0.0, min(x, sw - w))
-    y = max(0.0, min(y, sh - h))
+    y = max(top, min(y, sh - h))
     return (x, y, w, h)
 
 
@@ -123,8 +128,12 @@ class MenuPopup(Widget):
         parent: "MenuPopup | None" = None,
         on_close: Callable[[], None] | None = None,
         bar: "MenuBar | None" = None,
+        top: float = 0.0,
     ):
         self.menu = menu
+        # The highest this popup and its submenus may sit (fit_popup): the
+        # bar's bottom edge for a MenuBar pulldown, so none covers the bar.
+        self.top = top
         self._row_h = row_h
         self.parent = parent
         # Root popup only: called once the whole chain is torn down (e.g. the
@@ -338,14 +347,14 @@ class MenuPopup(Widget):
         vector = self._panel.backend.capabilities.supports("vector_shapes")
         backend = self._panel.backend
         w, h, row_h = popup_geometry(entry.submenu, backend.measure_text, vector)
-        child = MenuPopup(entry.submenu, row_h=row_h, parent=self)
+        child = MenuPopup(entry.submenu, row_h=row_h, parent=self, top=self.top)
         self._child = child
         self._child_row = index
         # Open to the right of this row, nudged on-screen (and cut to a
         # scrolling list when taller than the screen).
         x, y, w, h = fit_popup(
             rx + rw, ry + index * self._row_h - self.offset, w, h, row_h,
-            backend.size_units, backend.scrollbar_units)
+            backend.size_units, backend.scrollbar_units, top=self.top)
         # One above this popup's own layer, wherever that is: a popup opened
         # over a modal dialog sits above 60, and its submenu must follow it.
         own = next((slot.z for slot in self._panel._layers if slot.widget is self), 60)

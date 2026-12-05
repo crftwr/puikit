@@ -3968,7 +3968,7 @@ class Panel:
 
     def popup_menu(
         self, menu: Any, x: float, y: float, on_done: Any | None = None,
-        bar: Any | None = None,
+        bar: Any | None = None, top: float | None = None,
     ) -> None:
         """Open ``menu`` as a context menu with its top-left near base-unit
         (x, y). Native backends hand it to the OS; others push a widget-rendered
@@ -3977,7 +3977,13 @@ class Panel:
 
         ``bar`` is set only when this popup is a MenuBar pulldown: the popup
         walks that bar on ←/→ and Alt+letter. A bar pulldown only ever takes
-        the widget path, so the native branch ignores it."""
+        the widget path, so the native branch ignores it.
+
+        ``top`` is the highest the popup and its submenus may sit: a menu
+        hanging from a row of menu buttons passes the row's bottom edge, so a
+        long menu scrolls below the row rather than moving up over it. A bar
+        pulldown defaults to ``y`` (the bar's bottom edge), anything else to
+        the window's top. The native branch ignores it."""
         if self.backend.capabilities.supports("native_menus"):
             self.backend.popup_menu(menu, x, y, on_done)
             return
@@ -3985,7 +3991,11 @@ class Panel:
 
         vector = self.backend.capabilities.supports("vector_shapes")
         w, h, row_h = popup_geometry(menu, self.backend.measure_text, vector)
-        popup = MenuPopup(menu, row_h=row_h, bar=bar)
+        # A bar pulldown hangs from the bar's bottom edge (y) and never rises
+        # over the bar: a long menu scrolls below it instead.
+        if top is None:
+            top = y if bar is not None else 0.0
+        popup = MenuPopup(menu, row_h=row_h, bar=bar, top=top)
 
         def close() -> None:
             # Pop only if our popup is still the top layer (a submenu it opened
@@ -3999,14 +4009,15 @@ class Panel:
         # Keep the popup on-screen: nudge it left/up if it would overflow, and
         # cut a list taller than the window to a scrolling one.
         x, y, w, h = fit_popup(
-            x, y, w, h, row_h, self.backend.size_units, self.backend.scrollbar_units)
+            x, y, w, h, row_h, self.backend.size_units, self.backend.scrollbar_units,
+            top=top)
         # Above whatever is on top: a popup opened from a modal dialog (a
         # chip's values, a field's history) must not open beneath it, where
         # it could neither be seen nor closed. 60 stays the floor, so a menu
         # opened over the main window sits where it always has.
-        top = max((slot.z for slot in self._layers), default=0)
+        top_z = max((slot.z for slot in self._layers), default=0)
         self.push_layer(
-            popup, z=max(60, top + 1),
+            popup, z=max(60, top_z + 1),
             hints={"shadow": True, "x": x, "y": y, "w": w, "h": h},
         )
 
