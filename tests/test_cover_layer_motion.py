@@ -289,3 +289,30 @@ def test_a_transition_whose_completion_never_comes_settles_by_the_fallback():
     backend.fire_timers()
     assert not panel._moving
     assert "BASE" not in _rows(panel, backend)[0]  # the cover at rest again
+
+
+def test_a_translucent_layer_dissolves_without_covering():
+    """A "translucent" layer's group is not opaque (its surfaces dissolve under a
+    background reveal like the base layout's), and unlike a cover layer the
+    layers beneath it are still drawn."""
+    from puikit import Panel, PROFILE_GUI_DESKTOP
+    from puikit.backends.memory_backend import MemoryBackend
+    from puikit.widgets import Label
+
+    groups = []
+
+    class Recording(MemoryBackend):
+        def begin_group(self, key, rect=None, opaque=False):
+            groups.append((key, opaque))
+
+    backend = Recording(width=40, height=10, capabilities=PROFILE_GUI_DESKTOP)
+    panel = Panel(backend)
+    under, chrome, floating = Label("under"), Label("chrome"), Label("floating")
+    panel.push_layer(under, z=1, hints={"x": 0, "y": 0, "w": 40, "h": 10, "cover": True})
+    panel.push_layer(chrome, z=2, hints={"x": 0, "y": 9, "w": 40, "h": 1, "translucent": True},
+                     interactive=False)
+    panel.push_layer(floating, z=3, hints={"x": 0, "y": 5, "w": 40, "h": 1})
+    panel.render()
+    opaque = dict(groups)
+    assert opaque[under] is False and opaque[chrome] is False and opaque[floating] is True
+    assert "under" in "\n".join(backend.snapshot())

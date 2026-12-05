@@ -2324,7 +2324,14 @@ class Panel:
         under the default parent (:meth:`set_default_layer_parent`), which is
         the top level unless the app named a group; :data:`TOP_LEVEL` pushes at
         the top level regardless. At the top level ``z`` orders the layer among
-        every other top-level one, as a flat stack of layers always has."""
+        every other top-level one, as a flat stack of layers always has.
+
+        A layer floats over what is beneath, its surfaces opaque under a
+        background reveal. ``hints["cover"]`` makes it replace everything
+        beneath instead (a full-window viewer), and its surfaces dissolve as
+        the base layout's do; ``hints["translucent"]`` makes them dissolve
+        without replacing anything - a layer that is part of the screen under
+        it, such as an app's chrome drawn over a cover layer's content."""
         hints = hints or {}
         if parent is None:
             parent = self._default_parent
@@ -3055,8 +3062,12 @@ class Panel:
         # instead of dissolving to show the file manager behind it. A "cover" layer
         # is different — it replaces the base entirely (the base is not drawn, see
         # render), so it dissolves like the file manager did and the wallpaper shows
-        # through it. Hence: opaque unless it is a cover layer.
-        self.backend.begin_group(slot.widget, rect, opaque=not slot.hints.get("cover"))
+        # through it. Hence: opaque unless it is a cover layer. A "translucent"
+        # layer is part of the screen under it rather than floating over it (an
+        # app's chrome drawn over a cover layer's content): it dissolves too,
+        # without replacing what is beneath.
+        see_through = bool(slot.hints.get("cover") or slot.hints.get("translucent"))
+        self.backend.begin_group(slot.widget, rect, opaque=not see_through)
         # The shadow blurs beyond the rect, so it is drawn before clipping. A
         # layer that paints a rounded face (e.g. a Drawer) passes "radius" /
         # "corners" hints so the shadow silhouette matches the rounding.
@@ -3098,8 +3109,8 @@ class Panel:
             # the modal beneath drawing focused (its text field keeps the caret/IME).
             focused=slot is self._top_interactive_slot(),
             widget=slot.widget,
-            # Opaque group unless a cover layer (see begin_group above).
-            translucent=bool(slot.hints.get("cover")),
+            # Opaque group unless a cover or translucent layer (see begin_group above).
+            translucent=see_through,
         )
         slot.widget.draw(layer_ctx)
         layer_ctx._close()
