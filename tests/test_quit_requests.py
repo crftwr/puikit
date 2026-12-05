@@ -166,3 +166,37 @@ def test_terminate_and_the_close_button_go_to_the_handler():
     assert app_delegate.applicationShouldTerminate_(None) == NSTerminateCancel
     assert window_delegate.windowShouldClose_(None) is False
     assert asked == [True, True]
+
+
+# --- going to the background (Backend.set_background_handler) ----------------
+
+def test_background_handler_is_recorded_and_run():
+    backend = MemoryBackend()
+    called = []
+    backend.set_background_handler(lambda: called.append(True))
+    backend._went_to_background()
+    assert called == [True]
+    backend.set_background_handler(None)
+    backend._went_to_background()
+    assert called == [True]
+
+
+def test_a_failing_background_handler_does_not_raise():
+    backend = MemoryBackend()
+
+    def boom():
+        raise RuntimeError("save failed")
+    backend.set_background_handler(boom)
+    backend._went_to_background()
+
+
+def test_the_panel_hands_the_background_handler_to_its_backend():
+    backend = MemoryBackend()
+    backend.open()
+    try:
+        panel = Panel(backend)
+        handler = lambda: None
+        panel.set_background_handler(handler)
+        assert backend._background_handler is handler
+    finally:
+        backend.close()

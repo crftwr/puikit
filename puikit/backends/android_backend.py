@@ -487,7 +487,15 @@ class AndroidBackend(WebBackend):
             return
         if msg.get("type") == "visibility":
             # The activity started or stopped (Back, Home, another app).
-            self._main_visible = bool(msg.get("visible", True))
+            # The app sends one message per onStart/onStop. hide() already
+            # cleared the flag before its stop arrives, so every stop counts.
+            visible = bool(msg.get("visible", True))
+            self._main_visible = visible
+            if not visible:
+                # Android may kill a stopped app without another word: the
+                # app's last chance to save (Backend.set_background_handler).
+                # This runs on the thread input arrives on.
+                self.call_on_main_thread(self._went_to_background)
             return
         super()._on_message(text)
 
