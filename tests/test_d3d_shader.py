@@ -301,6 +301,30 @@ class TestPasses:
         assert _rgb(px, 32, 1, 1)[0] < 40 and _rgb(px, 32, 30, 30)[0] > 200
         r.close()
 
+    def test_a_bake_moved_along_by_settled_is_the_same_bake(self):
+        # The backend asks ``settled`` before any frame; those slices are drawn
+        # outside render_to_texture, on a context whose topology nothing had set
+        # yet, and came out empty: xefm's Crystal rock was black.
+        from puikit.background import Pass, Target
+
+        def volume():
+            return Shader(source="", source_hlsl=VOLUME_HLSL,
+                          targets=(Target("vol", size=(16, 8, 32)),),
+                          passes=(Pass("bake", "vol", once=True), Pass("show", inputs=("vol",))))
+
+        framed, asked = D3DShaderBackground(), D3DShaderBackground()
+        assert framed.set_shader(volume()) and asked.set_shader(volume())
+        expected = framed.render_pixels(32, 32, 0.0)
+        for _ in range(10):
+            if asked.settled:
+                break
+        assert asked.settled
+        px = asked.render_pixels(32, 32, 0.0)
+        assert [_rgb(px, 32, x, y) for x, y in ((1, 1), (16, 16), (30, 30))] == \
+               [_rgb(expected, 32, x, y) for x, y in ((1, 1), (16, 16), (30, 30))]
+        framed.close()
+        asked.close()
+
     def test_a_broken_graph_draws_nothing(self):
         from puikit.background import Pass
         r = D3DShaderBackground()

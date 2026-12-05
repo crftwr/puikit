@@ -786,6 +786,12 @@ class D3DShaderBackground:
         """Run the next slices of the once passes; True once all are done (see
         _metal.MetalBackground._bake)."""
         budget = len(self._bake_work) if block else _bg_graph.BAKE_SLICES_PER_FRAME
+        if self._bake_next < len(self._bake_work):
+            # settled bakes outside render_to_texture, where the context holds
+            # whatever was drawn last (Direct2D's state, or none on a fresh
+            # device): with no topology a draw draws nothing, and the volume
+            # stayed empty (xefm's Crystal).
+            self._bind_pipeline()
         while budget > 0 and self._bake_next < len(self._bake_work):
             step, z = self._bake_work[self._bake_next]
             target = self._fixed[step.output]
@@ -891,9 +897,7 @@ class D3DShaderBackground:
                  [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)], self._rtv.addr, clear_arr)
         self._write_uniforms(lw, lh, elapsed, fade, seed, seed_prev, seed_mix,
                              pixel_scale)
-        ctx.call(_IDX_CTX_RS_SET_STATE, None, [ctypes.c_void_p], self._raster.addr)
-        ctx.call(_IDX_CTX_IA_SET_INPUT_LAYOUT, None, [ctypes.c_void_p], None)
-        ctx.call(_IDX_CTX_IA_SET_PRIMITIVE_TOPOLOGY, None, [ctypes.c_uint32], _TRIANGLELIST)
+        self._bind_pipeline()
         if (not self._textures_ready(block) or not self._bake(block)
                 or not self._ensure_targets(width, height)):
             return self._tex
@@ -907,6 +911,14 @@ class D3DShaderBackground:
         self.drawn = (lw, lh)
         self._last_frame = key
         return self._tex
+
+    def _bind_pipeline(self) -> None:
+        """The state every pass draws with: our rasterizer, no vertex buffers,
+        a triangle list (the vertex shader makes its triangle from the ID)."""
+        ctx = self._ctx
+        ctx.call(_IDX_CTX_RS_SET_STATE, None, [ctypes.c_void_p], self._raster.addr)
+        ctx.call(_IDX_CTX_IA_SET_INPUT_LAYOUT, None, [ctypes.c_void_p], None)
+        ctx.call(_IDX_CTX_IA_SET_PRIMITIVE_TOPOLOGY, None, [ctypes.c_uint32], _TRIANGLELIST)
 
     def _in_use(self, j: int, extent: tuple) -> tuple:
         """The part of target ``j`` this frame draws: all of an absolute one,
