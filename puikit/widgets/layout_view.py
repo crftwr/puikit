@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..event import Event, EventType
+from ..event import Event, EventType, aimed_at_focus
 from ..focus import FocusContainer, focus_on_click
 from ..layout import SizeRequest
 from ..panel import DrawContext, Rect
@@ -105,7 +105,7 @@ class LayoutView(FocusContainer, Widget):
             EventType.MOUSE_DOWN, EventType.MOUSE_UP,
             EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL,
             EventType.FILE_DROP, EventType.FILE_DRAG_OVER,
-        ):
+        ) and not aimed_at_focus(event):
             # The drag and release belong to the child the press began in, not to
             # whatever the pointer has since crossed — the same capture rule the
             # Panel applies to its own slots.

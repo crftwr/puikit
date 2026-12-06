@@ -467,6 +467,19 @@ class AndroidBackend(WebBackend):
             if event is not None:
                 self._queue.put(event)
             return
+        if msg.get("type") == "stick_scroll":
+            # A gamepad's right stick, tilted: this frame's share of the
+            # scroll, in dp, the browser's sign (positive dy reveals what is
+            # below). A precise scroll with no position, which the Panel aims
+            # at the focus (event.aimed_at_focus).
+            dx, dy = float(msg.get("dx", 0.0)), float(msg.get("dy", 0.0))
+            if dx or dy:
+                self._queue.put(Event(
+                    EventType.MOUSE_SCROLL, scroll=0,
+                    hints={"scroll_units": -dy / self._base_h if self._base_h else 0.0,
+                           "scroll_units_x": -dx / self._base_w if self._base_w else 0.0,
+                           "source": "stick"}))
+            return
         if msg.get("type") == "displays":
             # Each screen's size in dp, the main one first (the app reports
             # them at start and when one comes or goes). A change after the

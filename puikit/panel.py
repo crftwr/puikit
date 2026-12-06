@@ -20,7 +20,7 @@ from .capability import CapabilityProfile
 from .color import LC_BODY, LC_LARGE, LC_MIN_NONTEXT, _mix_rgb, legible_ink
 from . import _fatal
 from . import easing as easing_mod
-from .event import Event, EventType
+from .event import Event, EventType, aimed_at_focus
 from .focus import FocusContainer, focus_on_click, move_focus
 from .font import Font, FontMetrics, FontSlant, FontWeight, grid_aligned
 from . import text as _text
@@ -4099,7 +4099,7 @@ class Panel:
             EventType.MOUSE_CLICK, EventType.MOUSE_DOWN, EventType.MOUSE_UP,
             EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL, EventType.FILE_DROP,
             EventType.FILE_DRAG_OVER,
-        ):
+        ) and not aimed_at_focus(event):
             # A drag/release belongs to the slot the press began on, so a gesture
             # that wanders off its origin (a button drag-off, a selection drag
             # past the pane edge) still reaches the right widget.
