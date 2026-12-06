@@ -1479,6 +1479,13 @@ class Backend(ABC):
         setting changes, so an app following the OS calls this again with None
         when ``effective_appearance()`` changes. Base is a no-op."""
 
+    def set_system_bar_color(self, color: "Color | None") -> None:
+        """The colour behind the system's own bars where they stay over the
+        app: on Android one screen keeps its status bar (the clock, the
+        battery), and the window starts under it, on a band of this colour -
+        the app's top bar's, so the two read as one. Its icons are drawn dark
+        or light to suit. None: the system's default. Base is a no-op."""
+
     def effective_appearance(self) -> str | None:
         """``"light"`` or ``"dark"``: what ``set_appearance`` pinned, otherwise
         what the OS says now. None where the backend cannot say. Read it to

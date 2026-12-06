@@ -4142,7 +4142,12 @@ class Panel:
             self._deliver(slot, event, clamp=clamp)
             # Fire the click only if the pointer is still over the press slot (a
             # modal layer always owns it); otherwise the gesture was cancelled.
-            over = pressed and (is_layer or self._over_slot(slot, event))
+            # A release the backend flags as a cancel (a touch that turned into
+            # a scroll or a long press) is never a click, a layer's included:
+            # its point is off the window, and a modal read it as a click
+            # outside and closed (a dialog scrolled by finger, a menu held).
+            over = (pressed and not event.hints.get("cancel")
+                    and (is_layer or self._over_slot(slot, event)))
             if over:
                 click = replace(event, type=EventType.MOUSE_CLICK)
                 self._deliver(slot, click, clamp=clamp)
