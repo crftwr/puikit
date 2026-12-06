@@ -1377,7 +1377,7 @@ class WebBackend(Backend):
                 # A geometry pass (@preview) carries its vertex stage too.
                 programs.append({"vertex": bg.pass_vertex_glsl(s.vertex), "fragment": fragment}
                                 if s.vertex else fragment)
-            out = {"program": index[key], "output": s.output,
+            out = {"program": index[key], "output": s.output, "entry": s.entry,
                    "inputs": [list(r) for r in s.inputs],
                    "params": list(s.params) + [0.0] * (4 - len(s.params))}
             if s.vertex:
