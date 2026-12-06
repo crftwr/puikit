@@ -3793,15 +3793,19 @@ class MacOSBackend(Backend):
         layer = self._metal_layer
         # While the fraction changes, the frame and the layer's contentsRect
         # must land together: present inside the transaction that sets it,
-        # as a live resize does.
-        sync = changing or self._in_live_resize
+        # as a live resize does. The rect's own change counts too: the ease's
+        # last frame is no longer "changing" but still moves it.
+        rect = self._part_rect(layer, fraction)
+        sync = changing or self._in_live_resize or rect != self._bg_contents_rect
         if sync != bool(layer.presentsWithTransaction()):
             layer.setPresentsWithTransaction_(sync)
         if CATransaction is not None:
             CATransaction.begin()
             CATransaction.setDisableActions_(True)
         try:
-            self._show_shader_part(fraction)
+            if rect != self._bg_contents_rect:
+                self._bg_contents_rect = rect
+                layer.setContentsRect_(rect)
             drawn = self._metal.render_to_layer(layer, self._bg_clock,
                                                 _smoothstep(self._bg_fade),
                                                 wait=sync,
@@ -3857,18 +3861,16 @@ class MacOSBackend(Backend):
         fraction = cal.fraction(now)
         return fraction, cal.busy or abs(fraction - cal.factor) > 1e-4
 
-    def _show_shader_part(self, fraction: float) -> None:
-        """The layer shows the drawable's top-left part a frame of ``fraction``
-        draws (contentsRect is in unit coordinates from the bottom left), half
-        a pixel in from its far edges, past which the frame did not draw."""
-        size = self._metal_layer.drawableSize()
+    @staticmethod
+    def _part_rect(layer: Any, fraction: float) -> tuple:
+        """The contentsRect showing the drawable's top-left part a frame of
+        ``fraction`` draws (unit coordinates from the bottom left), half a
+        pixel in from its far edges, past which the frame did not draw."""
+        size = layer.drawableSize()
         w, h = max(1.0, size.width), max(1.0, size.height)
         fx = max(0.5, w * fraction - 0.5) / w
         fy = max(0.5, h * fraction - 0.5) / h
-        rect = ((0.0, 1.0 - fy), (fx, fy))
-        if rect != self._bg_contents_rect:
-            self._bg_contents_rect = rect
-            self._metal_layer.setContentsRect_(rect)
+        return ((0.0, 1.0 - fy), (fx, fy))
 
     def _render_wallpaper(self, bg: Any) -> None:
         """Draw the wallpaper image under the display list, scaled into the live
@@ -5279,18 +5281,14 @@ class MacOSBackend(Backend):
         if fraction is None:
             return True
         layer = self._fg_layer
-        sync = changing or self._in_live_resize
+        rect = self._part_rect(layer, fraction)
+        sync = changing or self._in_live_resize or rect != self._fg_contents_rect
         if sync != bool(layer.presentsWithTransaction()):
             layer.setPresentsWithTransaction_(sync)
         if CATransaction is not None:
             CATransaction.begin()
             CATransaction.setDisableActions_(True)
         try:
-            size = layer.drawableSize()
-            w, h = max(1.0, size.width), max(1.0, size.height)
-            fx = max(0.5, w * fraction - 0.5) / w
-            fy = max(0.5, h * fraction - 0.5) / h
-            rect = ((0.0, 1.0 - fy), (fx, fy))
             if rect != self._fg_contents_rect:
                 self._fg_contents_rect = rect
                 layer.setContentsRect_(rect)
