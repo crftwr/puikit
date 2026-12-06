@@ -1383,6 +1383,8 @@ class WebBackend(Backend):
             if s.vertex:
                 out.update(vertices=s.vertices, instances=s.instances,
                            primitive=s.primitive, blend=s.blend)
+            if s.depth or s.clear:
+                out.update(depth=s.depth, clear=s.clear)
             return out
 
         once = [step(s) for s in resolved.once]
@@ -1395,7 +1397,9 @@ class WebBackend(Backend):
                          for t in bg.textures],
             "targets": [{"scale": float(t.scale),
                          "size": list(t.size) if t.size is not None else None,
-                         "format": t.format} for t in resolved.targets],
+                         "format": t.format,
+                         **({"depth": True} if getattr(t, "depth", False) else {})}
+                        for t in resolved.targets],
             **self._scene_settings(bg),
         }
 

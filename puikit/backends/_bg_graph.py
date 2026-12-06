@@ -44,6 +44,8 @@ class Step:
     instances: int = 1
     primitive: str = "triangles"
     blend: str = "replace"
+    depth: bool = False
+    clear: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,7 +135,8 @@ def plan(shader) -> Plan:
         (once if p.once else frame).append(Step(
             p.entry, out, tuple(refs), p.params, p.once,
             getattr(p, "vertex", ""), getattr(p, "vertices", 3), getattr(p, "instances", 1),
-            getattr(p, "primitive", "triangles"), getattr(p, "blend", "replace")))
+            getattr(p, "primitive", "triangles"), getattr(p, "blend", "replace"),
+            getattr(p, "depth", False), getattr(p, "clear", False)))
     return Plan(targets, tuple(once), tuple(frame))
 
 

@@ -407,6 +407,9 @@ class Target:
     scale: float = 1.0
     size: "tuple[int, ...] | None" = None
     format: str = "rgba16f"
+    # @preview - a depth buffer beside the colour (2D targets, GL ES backends
+    # only for now), for passes that set Pass.depth.
+    depth: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "scale", min(1.0, max(1.0 / 4096, float(self.scale))))
@@ -490,6 +493,12 @@ class Pass:
     instances: int = 1
     primitive: str = "triangles"
     blend: str = "replace"
+    # @preview - depth testing (less-than) and writing against the output's
+    # depth buffer (Target.depth); ``clear`` clears the output's colour to zero
+    # (and its depth to the far plane) before the pass draws. A fragment entry
+    # may write gl_FragDepth.
+    depth: bool = False
+    clear: bool = False
 
     def __post_init__(self) -> None:
         if self.primitive not in PASS_PRIMITIVES:
@@ -499,6 +508,8 @@ class Pass:
         object.__setattr__(self, "vertices", max(0, int(self.vertices)))
         object.__setattr__(self, "instances", max(0, int(self.instances)))
         object.__setattr__(self, "vertex", str(self.vertex or ""))
+        object.__setattr__(self, "depth", bool(self.depth))
+        object.__setattr__(self, "clear", bool(self.clear))
         inputs = (self.inputs,) if isinstance(self.inputs, str) else tuple(self.inputs or ())
         object.__setattr__(self, "inputs", tuple(str(i) for i in inputs))
         values = [float(v) for v in tuple(self.params or ())[:4]]
