@@ -370,10 +370,11 @@ TARGET_FORMATS = ("rgba16f", "rgba8")
 
 #: A geometry pass's primitives and blends (@preview, :attr:`Pass.vertex`):
 #: ``over`` is premultiplied (rgb + dst * (1 - a)), ``add`` adds rgb, ``max`` keeps
-#: the larger of each channel (rgba); ``over`` and ``add`` keep
+#: the larger of each channel (rgba), ``add_max`` adds rgb and keeps the larger
+#: alpha; ``over`` and ``add`` keep
 #: the output's alpha (a scene's inverse depth).
 PASS_PRIMITIVES = ("triangles", "triangle_strip", "lines", "line_strip", "points")
-PASS_BLENDS = ("replace", "over", "add", "max")
+PASS_BLENDS = ("replace", "over", "add", "max", "add_max")
 
 #: The most inputs one :class:`Pass` may read (``PassUniforms.inputs``).
 MAX_PASS_INPUTS = 8
