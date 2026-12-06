@@ -156,6 +156,7 @@ try:
 except ImportError:  # pragma: no cover - older/partial PyObjC
     CAMetalLayer = None
     CATransaction = None
+from .. import _fatal
 from ..backend import Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute, WindowHandle, WindowStyle, _block_commands, _moved_command, _run_tick_callbacks, is_transparent
 from ..capability import PROFILE_GUI_DESKTOP, CapabilityProfile
 from ..image import is_raster, source_key
@@ -3646,53 +3647,89 @@ class MacOSBackend(Backend):
         # otherwise the base file manager behind it would show through. Counts
         # nesting so a widget's own groups inside the layer inherit the exemption.
         self._reveal_exempt_depth = 0
-        for command in self._front:
-            kind = command[0]
-            if kind == "text":
-                self._render_text(*command[1:])
-            elif kind == "box":
-                self._render_box(*command[1:])
-            elif kind == "scrollbar":
-                self._render_scrollbar(*command[1:])
-            elif kind == "image":
-                self._render_image(*command[1:])
-            elif kind == "fill":
-                self._render_fill(*command[1:])
-            elif kind == "round_rect":
-                self._render_round_rect(*command[1:])
-            elif kind == "check":
-                self._render_check(*command[1:])
-            elif kind == "chevron":
-                self._render_chevron(*command[1:])
-            elif kind == "dim":
-                self._render_dim(*command[1:])
-            elif kind == "shadow":
-                self._render_shadow(*command[1:])
-            elif kind == "group_begin":
-                exempt = len(command) > 3 and command[3]
-                if exempt:
-                    self._reveal_exempt_depth += 1
-                group_stack.append(
-                    (self._begin_group_render(command[1], command[2], now), exempt))
-            elif kind == "group_end":
-                if group_stack:
-                    state, exempt = group_stack.pop()
-                    self._end_group_render(state, now)
+        # NSGraphicsContext states this frame pushed (clip_push) and not yet
+        # popped: the stack is left as AppKit handed it over when a command
+        # raises. A list whose clips do not pair is a bug, and ends the app
+        # (_unpaired_clips) rather than being drawn some other way.
+        clip_depth = 0
+        try:
+            for command in self._front:
+                kind = command[0]
+                if kind == "text":
+                    self._render_text(*command[1:])
+                elif kind == "box":
+                    self._render_box(*command[1:])
+                elif kind == "scrollbar":
+                    self._render_scrollbar(*command[1:])
+                elif kind == "image":
+                    self._render_image(*command[1:])
+                elif kind == "fill":
+                    self._render_fill(*command[1:])
+                elif kind == "round_rect":
+                    self._render_round_rect(*command[1:])
+                elif kind == "check":
+                    self._render_check(*command[1:])
+                elif kind == "chevron":
+                    self._render_chevron(*command[1:])
+                elif kind == "dim":
+                    self._render_dim(*command[1:])
+                elif kind == "shadow":
+                    self._render_shadow(*command[1:])
+                elif kind == "group_begin":
+                    exempt = len(command) > 3 and command[3]
                     if exempt:
-                        self._reveal_exempt_depth -= 1
-            elif kind == "clip_push":
-                # NSRectClip works in the current transform, so a clip set
-                # inside an animated group travels with the transition.
-                NSGraphicsContext.saveGraphicsState()
-                NSRectClip(self._unit_rect(*command[1:]))
-            elif kind == "clip_pop":
+                        self._reveal_exempt_depth += 1
+                    group_stack.append(
+                        (self._begin_group_render(command[1], command[2], now), exempt))
+                elif kind == "group_end":
+                    if group_stack:
+                        state, exempt = group_stack.pop()
+                        self._end_group_render(state, now)
+                        if exempt:
+                            self._reveal_exempt_depth -= 1
+                elif kind == "clip_push":
+                    # NSRectClip works in the current transform, so a clip set
+                    # inside an animated group travels with the transition.
+                    NSGraphicsContext.saveGraphicsState()
+                    clip_depth += 1
+                    NSRectClip(self._unit_rect(*command[1:]))
+                elif kind == "clip_pop":
+                    # Never below this frame's own pushes: the state under them
+                    # is AppKit's, saved around drawRect, and popping it makes
+                    # AppKit's own restore abort the process with "Attempt to
+                    # pop an empty graphics context stack" (SIGTRAP).
+                    if clip_depth == 0:
+                        self._unpaired_clips("popped a clip it never pushed")
+                    NSGraphicsContext.restoreGraphicsState()
+                    clip_depth -= 1
+            if clip_depth:
+                self._unpaired_clips(f"left {clip_depth} clip(s) pushed")
+        finally:
+            while group_stack:
+                state, _exempt = group_stack.pop()
+                self._end_group_render(state, now)
+            while clip_depth > 0:
                 NSGraphicsContext.restoreGraphicsState()
+                clip_depth -= 1
+            self._reveal_exempt_depth = 0
         # Scanlines, vignette and the roll band are in the effect's layer, over
         # this one (_sync_effect_layer), not drawn here: a roll's every frame
         # would record the whole UI again and the GPU paint it again
         # (xefm#1034, docs/frame_timing.md section 4).
         if _BG_PROFILE:
             self._bg_profile_frame(time.perf_counter() - frame_start)
+
+    def _unpaired_clips(self, what: str) -> None:
+        """End the app over a display list whose clips do not pair. Drawn on,
+        an unmatched pop takes AppKit's own state, saved around drawRect, and
+        AppKit's restore then aborts the process with "Attempt to pop an empty
+        graphics context stack" (SIGTRAP), naming nothing in Python."""
+        _fatal.fatal(
+            f"the display list drawn on macOS {what}.",
+            "The Panel pairs every push_clip with a pop_clip in one frame, and "
+            "refuses a render inside a render, so this is a PuiKit bug: please "
+            "report it. The stack below is the drawing of the list, not the "
+            "code that built it.")
 
     def _bg_profile_stats(self) -> dict:
         """The profiling accumulator, created on first use."""
@@ -4103,15 +4140,17 @@ class MacOSBackend(Backend):
                     scale, shift = fit
                     gctx = NSGraphicsContext.currentContext()
                     gctx.saveGraphicsState()
-                    seat = NSAffineTransform.transform()
-                    # x -> scale*x + tX, y untouched. tX is solved so the ink
-                    # lands where _solo_fit put it *relative to this cell*:
-                    # scale*(origin.x + ink_x) + tX == origin.x + scale*ink_x + shift.
-                    seat.setTransformStruct_(
-                        (scale, 0.0, 0.0, 1.0, origin.x * (1.0 - scale) + shift, 0.0))
-                    seat.concat()
-                    solo.drawAtPoint_(origin)
-                    gctx.restoreGraphicsState()
+                    try:
+                        seat = NSAffineTransform.transform()
+                        # x -> scale*x + tX, y untouched. tX is solved so the ink
+                        # lands where _solo_fit put it *relative to this cell*:
+                        # scale*(origin.x + ink_x) + tX == origin.x + scale*ink_x + shift.
+                        seat.setTransformStruct_(
+                            (scale, 0.0, 0.0, 1.0, origin.x * (1.0 - scale) + shift, 0.0))
+                        seat.concat()
+                        solo.drawAtPoint_(origin)
+                    finally:
+                        gctx.restoreGraphicsState()
 
     def _render_flow_text(
         self, x: int, y: int, text: str, style: Style, fg, bg, alpha: float
@@ -4334,29 +4373,31 @@ class MacOSBackend(Backend):
         # if the caster does not match the surface. ``bg`` is None only for a
         # backend/caller that predates the themed caster; keep the old default.
         NSGraphicsContext.saveGraphicsState()
-        shadow = NSShadow.alloc().init()
-        # The view is flipped (top-left origin), so a positive Y offset casts the
-        # shadow upward. macOS panels/menus drop their shadow straight down with no
-        # horizontal bias, so use a negative Y offset and zero X. Mimic the native
-        # look: a wide, soft blur at low opacity rather than a tight dark edge.
-        shadow.setShadowOffset_(NSMakeSize(0.0, -8.0))
-        shadow.setShadowBlurRadius_(24.0)
-        shadow.setShadowColor_(_ns_color((0, 0, 0), 0.33))
-        shadow.set()
-        _ns_color(bg if bg is not None else _DEFAULT_BG).setFill()
-        rect = self._unit_rect(x, y, w, h)
-        if radius:
-            r = max(0.0, min(radius, rect.size.width / 2.0, rect.size.height / 2.0))
-            self._rounded_path(rect, r, corners).fill()
-        else:
-            # Source-over, not bare NSRectFill: NSRectFill composites with COPY,
-            # which replaces pixels directly and so casts no shadow — the blurred
-            # edge composited against the empty (white) backing showed as a white
-            # halo instead of a soft dark shadow (#48). Source-over blends the
-            # silhouette and lets the active NSShadow render, matching the
-            # rounded path above.
-            NSRectFillUsingOperation(rect, NSCompositingOperationSourceOver)
-        NSGraphicsContext.restoreGraphicsState()
+        try:
+            shadow = NSShadow.alloc().init()
+            # The view is flipped (top-left origin), so a positive Y offset casts the
+            # shadow upward. macOS panels/menus drop their shadow straight down with no
+            # horizontal bias, so use a negative Y offset and zero X. Mimic the native
+            # look: a wide, soft blur at low opacity rather than a tight dark edge.
+            shadow.setShadowOffset_(NSMakeSize(0.0, -8.0))
+            shadow.setShadowBlurRadius_(24.0)
+            shadow.setShadowColor_(_ns_color((0, 0, 0), 0.33))
+            shadow.set()
+            _ns_color(bg if bg is not None else _DEFAULT_BG).setFill()
+            rect = self._unit_rect(x, y, w, h)
+            if radius:
+                r = max(0.0, min(radius, rect.size.width / 2.0, rect.size.height / 2.0))
+                self._rounded_path(rect, r, corners).fill()
+            else:
+                # Source-over, not bare NSRectFill: NSRectFill composites with COPY,
+                # which replaces pixels directly and so casts no shadow — the blurred
+                # edge composited against the empty (white) backing showed as a white
+                # halo instead of a soft dark shadow (#48). Source-over blends the
+                # silhouette and lets the active NSShadow render, matching the
+                # rounded path above.
+                NSRectFillUsingOperation(rect, NSCompositingOperationSourceOver)
+        finally:
+            NSGraphicsContext.restoreGraphicsState()
 
     def _render_scrollbar(
         self, x: int, y: int, h: int, pos: float, ratio: float, style: Style,
