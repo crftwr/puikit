@@ -460,6 +460,26 @@ folded autorepeat (one `WM_KEYDOWN` whose repeat count says it stands for
 several), so a folded burst renders once, after its last press. Secondary
 windows are never deferred.
 
+### No render inside a render
+
+`Panel.render()` called while the panel is drawing a frame - from a widget's
+`draw()`, or from something `draw()` calls - ends the process with a message
+and the stack that called it (`puikit/_fatal.py`, exit status 70). The inner
+frame's `clear()` would drop what the outer one had drawn, the clips it had
+pushed among it, and the outer one's pops would land on the next frame. On
+macOS that frame popped AppKit's own graphics state, and AppKit aborted the
+process ("Attempt to pop an empty graphics context stack", SIGTRAP) with
+nothing to say where. `draw()` needs no render (the frame being drawn shows
+what it changed); outside `draw()`, ask for one after the frame
+(`panel.call_later(0, panel.render)`).
+
+The macOS backend holds the same line where it draws: a display list that pops
+a clip it never pushed, or leaves one pushed, ends the process too (a PuiKit
+bug, since the Panel pairs them). An exception is not used: on macOS one that
+escapes an event handler is logged by AppKit and the app runs on. A command
+that raises while the list is drawn leaves the graphics state as AppKit handed
+it over; the exception is reported as usual.
+
 ---
 
 ## 8. Relationship to other systems

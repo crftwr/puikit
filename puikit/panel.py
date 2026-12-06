@@ -18,6 +18,7 @@ from typing import Any
 from .backend import Backend, Color, DEFAULT_STYLE, Style, TextAttribute, TRANSPARENT, is_transparent
 from .capability import CapabilityProfile
 from .color import LC_BODY, LC_LARGE, LC_MIN_NONTEXT, _mix_rgb, legible_ink
+from . import _fatal
 from . import easing as easing_mod
 from .event import Event, EventType
 from .focus import FocusContainer, focus_on_click, move_focus
@@ -2800,6 +2801,17 @@ class Panel:
     DEFER_MAX_SECONDS = 0.1
 
     def render(self) -> None:
+        if self._rendering:
+            # A frame inside a frame: its clear() would drop what the outer one
+            # had drawn - clips it pushed among it - and the outer one's pops
+            # would land on the next frame, where macOS aborted the process
+            # with nothing to say where (SIGTRAP).
+            _fatal.fatal(
+                "Panel.render() was called while the panel was drawing a frame "
+                "(from a widget's draw(), or something draw() called).",
+                "The frame being drawn already shows what draw() changed, so "
+                "draw() needs no render; outside draw(), call it after the frame "
+                "(panel.call_later(0, panel.render)).")
         if self._defer_for_input():
             return
         self._frame_owed = False
