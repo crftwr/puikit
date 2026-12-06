@@ -1,6 +1,6 @@
 """The shader background's fraction of its scale, measured (_render_scale)."""
-from puikit.backends._render_scale import (EASE, FADE_TAIL, MIN_FRACTION, ScaleCalibration,
-                                           fit, solve)
+from puikit.backends._render_scale import (EASE, FADE_TAIL, MIN_FRACTION, SETTLE,
+                                           SETTLE_ROUNDS, ScaleCalibration, fit, solve)
 
 
 def cost(a, b):
@@ -107,6 +107,65 @@ def test_restart_measures_again_from_the_start():
         t += 0.033
         cal.record(VM_PELAGIC(cal.fraction(t)), 30, t)
     assert abs(cal.factor - ((8.333 - 1.5) / 24.0) ** 0.5) < 0.01
+
+
+# --- the checks after a decision (SETTLE) ------------------------------------
+
+COLD = cost(8.8, 52.9)      # the Fire tablet's hologram while its GPU clock was low
+WARM = cost(4.5, 23.5)      # and once it was up: 9.5 ms at 0.46, 28 at its scale
+
+
+def _run(cal, model, t, until, rate=30, key=("scene", 800, 600)):
+    """Frames from ``t`` to ``until`` with the scene costing ``model``."""
+    while t < until:
+        t += 1.0 / rate
+        cal.begin(key, fade_in=False, now=t)
+        if cal.measuring:
+            cal.record(model(cal.fraction(t)), rate, t)
+    return t
+
+
+def test_a_cold_measurement_is_checked_and_eased_to_what_the_scene_costs():
+    cal = ScaleCalibration(budget=0.6)                  # 20 ms at 30 a second
+    _, t = _fade_in(cal, COLD)
+    first = cal.factor
+    assert abs(first - solve(8.8, 52.9, 20.0)) < 0.06    # about 0.46
+    t = _run(cal, WARM, t, t + SETTLE * (SETTLE_ROUNDS + 2))
+    assert cal.factor > first + 0.2
+    assert abs(cal.factor - solve(4.5, 23.5, 20.0)) < 0.05   # about 0.81
+    assert cal.factor <= solve(4.5, 23.5, 20.0)              # from below
+    assert cal.fraction(t) == cal.factor and not cal.measuring
+
+
+def test_the_checks_show_the_scene_whole_and_stop():
+    cal = ScaleCalibration()
+    _, t = _fade_in(cal, VM_PELAGIC)
+    decided = cal.factor
+    t += FADE_TAIL
+    seen = []
+    while t < 60.0:
+        t += 1.0 / 30
+        cal.begin(("scene", 800, 600), fade_in=False, now=t)
+        seen.append(cal.measuring)
+        assert cal.opacity(t) == 1.0
+        if cal.measuring:
+            assert cal.fraction(t) == cal.factor        # timed as it is
+            assert not cal.busy                         # at the scene's own rate
+            cal.record(VM_PELAGIC(cal.fraction(t)), 30, t)
+    rounds = sum(1 for a, b in zip(seen, seen[1:]) if b and not a)
+    assert 1 <= rounds <= SETTLE_ROUNDS
+    assert abs(cal.factor - decided) < 0.05             # the right answer stays
+    assert not any(seen[-int(30 * SETTLE * 2):])        # and nothing after
+
+
+def test_a_new_size_starts_the_checks_over():
+    cal = ScaleCalibration(budget=0.6)
+    _, t = _fade_in(cal, COLD)
+    t = _run(cal, WARM, t, t + 30.0)
+    cal.begin(("scene", 400, 300), fade_in=False, now=t)
+    assert cal.measuring
+    t = _run(cal, cost(1.2, 6.0), t, t + 30.0, key=("scene", 400, 300))
+    assert cal.factor == 1.0
 
 
 # --- Shader.adaptive_scale --------------------------------------------------
