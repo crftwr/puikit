@@ -257,6 +257,35 @@ uniform vec4 pass_inputs[8];   // each input's width, height, depth (1 if 2D), f
 out vec4 fragColor;
 """
 
+#: The prelude of a geometry pass's vertex stage (@preview): the pass uniforms
+#: of :data:`GLSL_PASS_PRELUDE`, no fragment output.
+GLSL_VERTEX_PRELUDE = """\
+#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp sampler3D;
+#define PUIKIT_VERTEX_STAGE 1
+uniform vec2 resolution;
+uniform float time;
+uniform float opacity;
+uniform vec4 ink;
+uniform vec4 backdrop;
+uniform float seed;
+uniform float seed_prev;
+uniform float seed_mix;
+uniform float pixel_scale;
+uniform vec4 pass_params;
+uniform vec4 pass_target;
+uniform vec4 pass_inputs[8];
+"""
+
+GLSL_VERTEX_MAIN = """
+void main() {
+    gl_Position = PUIKIT_VERTEX(gl_VertexID, gl_InstanceID);
+}
+"""
+
 #: The ``main`` closing a pass program (see :data:`GLSL_PASS_PRELUDE`).
 GLSL_PASS_MAIN = """
 void main() {
@@ -338,6 +367,12 @@ class ShaderTexture:
 #: Pixel formats a :class:`Target` may name: 8-bit unorm, or half-float for
 #: values outside 0..1 (linear HDR, depths, distances).
 TARGET_FORMATS = ("rgba16f", "rgba8")
+
+#: A geometry pass's primitives and blends (@preview, :attr:`Pass.vertex`):
+#: ``over`` is premultiplied (rgb + dst * (1 - a)), ``add`` adds rgb; both keep
+#: the output's alpha (a scene's inverse depth).
+PASS_PRIMITIVES = ("triangles", "triangle_strip", "lines", "line_strip", "points")
+PASS_BLENDS = ("replace", "over", "add")
 
 #: The most inputs one :class:`Pass` may read (``PassUniforms.inputs``).
 MAX_PASS_INPUTS = 8
@@ -441,8 +476,27 @@ class Pass:
     inputs: "tuple[str, ...]" = ()
     params: "tuple[float, ...]" = ()
     once: bool = False
+    # @preview - geometry passes (GLSL ES backends only for now). With
+    # ``vertex`` set the pass draws ``vertices`` x ``instances`` vertices of
+    # ``primitive`` with no vertex buffer: the source's vertex function
+    # ``vec4 <vertex>(int vertex_id, int instance_id)`` returns the clip
+    # position and writes whatever varyings the source declares (guarded by
+    # PUIKIT_VERTEX_STAGE / PUIKIT_MESH), and ``entry`` shades the fragments,
+    # blended over what the output holds by ``blend``.
+    vertex: str = ""
+    vertices: int = 3
+    instances: int = 1
+    primitive: str = "triangles"
+    blend: str = "replace"
 
     def __post_init__(self) -> None:
+        if self.primitive not in PASS_PRIMITIVES:
+            object.__setattr__(self, "primitive", "triangles")
+        if self.blend not in PASS_BLENDS:
+            object.__setattr__(self, "blend", "replace")
+        object.__setattr__(self, "vertices", max(0, int(self.vertices)))
+        object.__setattr__(self, "instances", max(0, int(self.instances)))
+        object.__setattr__(self, "vertex", str(self.vertex or ""))
         inputs = (self.inputs,) if isinstance(self.inputs, str) else tuple(self.inputs or ())
         object.__setattr__(self, "inputs", tuple(str(i) for i in inputs))
         values = [float(v) for v in tuple(self.params or ())[:4]]
@@ -651,15 +705,25 @@ class Shader:
         """The full MSL translation unit: the prelude followed by the app's source."""
         return SHADER_PRELUDE + "\n" + self.source
 
-    def pass_program_glsl(self, entry: str, screen: bool) -> str | None:
+    def pass_program_glsl(self, entry: str, screen: bool, mesh: bool = False) -> str | None:
         """The GLSL program of one pass running ``entry`` (``screen`` for the
-        pass that draws to the window), or None without ``source_glsl``.
-        See :data:`GLSL_PASS_PRELUDE`."""
+        pass that draws to the window; ``mesh`` for a geometry pass's fragment
+        stage), or None without ``source_glsl``. See :data:`GLSL_PASS_PRELUDE`."""
         if not self.source_glsl:
             return None
         return (GLSL_PASS_PRELUDE + f"#define PUIKIT_ENTRY {entry}\n"
                 f"#define PUIKIT_PASS_{entry} 1\n" + ("#define PUIKIT_SCREEN 1\n" if screen else "")
+                + ("#define PUIKIT_MESH 1\n" if mesh else "")
                 + self.source_glsl + GLSL_PASS_MAIN)
+
+    def pass_vertex_glsl(self, vertex: str) -> str | None:
+        """The vertex stage of a geometry pass (@preview, :attr:`Pass.vertex`):
+        the uniforms, ``#define PUIKIT_VERTEX_STAGE 1``, ``source_glsl``, and a
+        ``main`` calling ``vertex(gl_VertexID, gl_InstanceID)``."""
+        if not self.source_glsl:
+            return None
+        return (GLSL_VERTEX_PRELUDE + f"#define PUIKIT_VERTEX {vertex}\n"
+                + self.source_glsl + GLSL_VERTEX_MAIN)
 
     @property
     def program_glsl(self) -> str | None:

@@ -39,6 +39,11 @@ class Step:
     inputs: "tuple[tuple[str, int], ...]"
     params: "tuple[float, ...]"
     once: bool
+    vertex: str = ""
+    vertices: int = 3
+    instances: int = 1
+    primitive: str = "triangles"
+    blend: str = "replace"
 
 
 @dataclass(frozen=True)
@@ -125,7 +130,10 @@ def plan(shader) -> Plan:
             if out in baked:
                 return _failed(f"{where}: writes {p.output!r}, which a once pass baked")
             written.add(out)
-        (once if p.once else frame).append(Step(p.entry, out, tuple(refs), p.params, p.once))
+        (once if p.once else frame).append(Step(
+            p.entry, out, tuple(refs), p.params, p.once,
+            getattr(p, "vertex", ""), getattr(p, "vertices", 3), getattr(p, "instances", 1),
+            getattr(p, "primitive", "triangles"), getattr(p, "blend", "replace")))
     return Plan(targets, tuple(once), tuple(frame))
 
 
