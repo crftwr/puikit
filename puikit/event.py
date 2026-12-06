@@ -70,7 +70,9 @@ class Event:
     # MOUSE_SCROLL: positive = up/away, negative = down/toward (a discrete notch).
     # A precise (trackpad) scroll also carries sub-unit deltas in hints:
     # ``scroll_units`` (vertical) and ``scroll_units_x`` (horizontal), in base
-    # units, for pixel-granular smooth scrolling.
+    # units, for pixel-granular smooth scrolling. One with no position (x and y
+    # None) is aimed at the focus, as a key is - a gamepad's stick scrolls what
+    # has focus, wherever the pointer last was (:func:`aimed_at_focus`).
     scroll: int = 0
     modifiers: frozenset[str] = frozenset()
     # Mouse events whose x/y the Panel pulled back onto the widget's edge (a
@@ -198,3 +200,10 @@ def char_key_event(char: str, modifiers: frozenset[str] = frozenset()) -> "Event
     if char.isalpha():
         return Event(type=EventType.KEY, key=char.lower(), char=char, modifiers=modifiers)
     return Event(type=EventType.KEY, key=char, char=char, modifiers=modifiers - {"shift"})
+
+
+def aimed_at_focus(event: "Event") -> bool:
+    """Whether ``event`` is a scroll with no position - a gamepad's stick -
+    which the Panel and the containers route to the focused widget, as a key,
+    rather than to the widget under a pointer."""
+    return event.type is EventType.MOUSE_SCROLL and event.x is None

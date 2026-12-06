@@ -47,6 +47,14 @@ detected.
 > the cancel button closes whatever Escape closes, and a terminal sends the
 > program `event.keyboard_key` — Enter for confirm, Escape for cancel.
 
+> **The right stick** scrolls: a backend with a gamepad (Android) turns it,
+> tilted, into precise `MOUSE_SCROLL` events with **no position** (x and y
+> None; `scroll_units` / `scroll_units_x` in hints, as fast as it is tilted).
+> A scroll with no position is aimed at the focus (`event.aimed_at_focus`):
+> the Panel and its containers route it to the focused widget as they route a
+> key, so the stick scrolls what has focus, wherever the pointer last was.
+> A widget that already takes a trackpad's precise scroll needs nothing more.
+
 > **ALT tap** — the Windows console (VT backend) additionally delivers
 > `key="alt"` for a *bare Alt tap*: Alt pressed and released with no other key
 > or mouse press in between — the OS's own menu-activation gesture, intended

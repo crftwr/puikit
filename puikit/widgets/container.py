@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..event import Event, EventType
+from ..event import Event, EventType, aimed_at_focus
 from ..focus import FocusContainer, focus_on_click
 from ..panel import DrawContext, Rect
 from ._input import MouseCapture
@@ -93,7 +93,7 @@ class Container(FocusContainer, Widget):
         if event.type in (
             EventType.MOUSE_DOWN, EventType.MOUSE_UP,
             EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL
-        ):
+        ) and not aimed_at_focus(event):
             # The drag and release belong to the child the press began in, not to
             # whatever the pointer has since crossed — the same capture rule the
             # Panel applies to its own slots.

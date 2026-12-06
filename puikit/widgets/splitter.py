@@ -22,7 +22,7 @@ import math
 from typing import Any
 
 from ..backend import Style
-from ..event import Event, EventType
+from ..event import Event, EventType, aimed_at_focus
 from ..focus import FocusContainer, focus_on_click
 from ..panel import DrawContext, Rect
 from ..theme import DEFAULT_THEME
@@ -292,7 +292,7 @@ class Splitter(FocusContainer, Widget):
             EventType.MOUSE_DOWN, EventType.MOUSE_UP,
             EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL,
             EventType.FILE_DROP, EventType.FILE_DRAG_OVER,
-        ):
+        ) and not aimed_at_focus(event):
             return self._handle_mouse(event)
         # Key events go to the focused child (Tab traversal is the Panel's job).
         if self._focused is not None:

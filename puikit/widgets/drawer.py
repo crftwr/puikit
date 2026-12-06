@@ -25,7 +25,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..backend import Style, TextAttribute
-from ..event import Event, EventType
+from ..event import Event, EventType, aimed_at_focus
 from ..focus import FocusContainer, focus_on_click, move_focus
 from ..panel import DrawContext, Rect
 from ..theme import DEFAULT_THEME
@@ -234,6 +234,9 @@ class Drawer(FocusContainer, Widget):
                 return bool(self._focused.handle_event(event))
             return True  # modal: swallow keys even with nothing focusable
 
+        if aimed_at_focus(event):
+            # A stick's scroll: the content's, as a key would be.
+            return bool(self.content.handle_event(event))
         if event.type in (
             EventType.MOUSE_DOWN, EventType.MOUSE_UP,
             EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL

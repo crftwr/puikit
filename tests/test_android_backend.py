@@ -426,6 +426,22 @@ def test_the_system_bar_color_goes_to_the_app_once():
     assert sent == [[238, 232, 224], None]
 
 
+def test_the_right_stick_scrolls_whatever_has_focus():
+    from puikit.event import aimed_at_focus
+    _, backend = make()
+    with backend:
+        base_w, base_h = backend.base_pixel_size
+        backend.deliver(json.dumps({"type": "stick_scroll", "dx": 0.0, "dy": 0.0}))
+        backend.deliver(json.dumps({"type": "stick_scroll", "dx": 4.0, "dy": 8.0}))
+        events = _drain(backend)
+    assert len(events) == 1                      # a still stick sends nothing
+    scroll = events[0]
+    assert scroll.type is EventType.MOUSE_SCROLL and aimed_at_focus(scroll)
+    # The browser's sign: tilted down reveals what is below, a scroll down.
+    assert scroll.hints["scroll_units"] == -8.0 / base_h
+    assert scroll.hints["scroll_units_x"] == -4.0 / base_w
+
+
 def _device(**extra):
     return {"manufacturer": "Acme", "model": "Duo", "screens": [
         {"id": "default", "w": 768, "h": 432, "inches": [4.8, 2.7], "main": True},
