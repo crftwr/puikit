@@ -86,13 +86,24 @@ FIXED_BUTTONS: dict[str, str] = {
 
 # --- keys: (modifiers-)position -> key ------------------------------------------
 
-def default_keys(modifiers=MODIFIERS) -> dict[str, str]:
+#: Where the confirm button may sit; the cancel button is the other one.
+CONFIRM_CHOICES = (SOUTH, EAST)
+
+
+def default_keys(modifiers=MODIFIERS, confirm: str = SOUTH) -> dict[str, str]:
     """What a widget needs to be driven by a pad alone: confirm and cancel
     (``confirm`` / ``cancel``, standing for Enter and Escape), the arrows, and paging with the first of ``modifiers`` held (L1 by
-    default)."""
+    default).
+
+    ``confirm`` is where the confirm button sits, one of
+    :data:`CONFIRM_CHOICES`: the bottom button by default, as on Android and
+    an Xbox pad; the right one where the custom is the other way round (a
+    Nintendo-style handheld, whose A is on the right). Cancel is the other."""
+    if confirm not in CONFIRM_CHOICES:
+        raise ValueError(f"gamepad confirm must be one of {', '.join(CONFIRM_CHOICES)}: {confirm!r}")
     keys = {
-        SOUTH: "confirm",
-        EAST: "cancel",
+        confirm: "confirm",
+        EAST if confirm == SOUTH else SOUTH: "cancel",
         DPAD_UP: "up",
         DPAD_DOWN: "down",
         DPAD_LEFT: "left",
@@ -120,10 +131,11 @@ class GamepadMap:
 
     def __init__(self, layout: Mapping[str, str] = DEFAULT_LAYOUT,
                  keys: Mapping[str, str] | None = None,
-                 modifiers=MODIFIERS):
+                 modifiers=MODIFIERS, confirm: str = SOUTH):
         """``modifiers``: the positions that act as modifiers, in the order a
         combination names them - each one of :data:`MODIFIER_CHOICES`.
-        ``keys`` defaults to :func:`default_keys` for them."""
+        ``keys`` defaults to :func:`default_keys` for them and ``confirm``,
+        where the confirm button sits."""
         modifiers = tuple(modifiers)
         wrong = [m for m in modifiers if m not in MODIFIER_CHOICES]
         if wrong or len(set(modifiers)) != len(modifiers):
@@ -131,7 +143,8 @@ class GamepadMap:
                              f"{', '.join(MODIFIER_CHOICES)}: {modifiers!r}")
         self.modifiers = modifiers
         self.layout = {**FIXED_BUTTONS, **layout}
-        self.keys = dict(default_keys(modifiers) if keys is None else keys)
+        self.confirm = confirm
+        self.keys = dict(default_keys(modifiers, confirm) if keys is None else keys)
         self.held: set[str] = set()
         #: Modifiers held with no other button pressed since they went down:
         #: released, each is a key of its own.

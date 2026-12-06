@@ -310,14 +310,10 @@ class MessageBox:
 
 
 def _room(panel: Any) -> tuple[float, float]:
-    """The extent a box may take: a Panel bound to a secondary window has
-    that window's size, not the main window's (the backend's)."""
-    window = getattr(panel, "_window", None)
-    if window is not None:
-        w, h = window.size_units
-        if w > 0 and h > 0:
-            return (w, h)
-    return panel.backend.size_units
+    """The extent a box may take: the Panel's own window's, whichever
+    window's event handler opens it (``Panel.size_units``)."""
+    size = getattr(panel, "size_units", None)
+    return size if size is not None else panel.backend.size_units
 
 
 def show_message_box(

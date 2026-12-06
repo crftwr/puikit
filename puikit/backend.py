@@ -1233,17 +1233,21 @@ class Backend(ABC):
         on-screen keyboard of its own calls it only when the user asks for
         the platform's. The default no-ops."""
 
-    def set_gamepad(self, *, modifiers=None, layout=None) -> None:
+    def set_gamepad(self, *, modifiers=None, layout=None, confirm=None) -> None:
         """Choose how a gamepad's buttons read (capability "gamepad"):
         ``modifiers``, the buttons that act as modifiers (positions from
-        ``puikit.gamepad.MODIFIER_CHOICES``, L1 and R1 when None), and
+        ``puikit.gamepad.MODIFIER_CHOICES``, L1 and R1 when None),
         ``layout``, where the lettered face buttons sit (``{"a": "south",
-        ...}``, Android's when None). The key table follows the modifiers
-        (``puikit.gamepad.default_keys``). Held keys are let go. A backend
-        with no gamepad keeps the setting and does nothing with it."""
-        from .gamepad import DEFAULT_LAYOUT, MODIFIERS, GamepadMap
+        ...}``, Android's when None), and ``confirm``, where the confirm
+        button sits (``"south"`` or ``"east"``, the bottom one when None;
+        cancel is the other). The key table follows the modifiers and the
+        confirm button (``puikit.gamepad.default_keys``). Held keys are let
+        go. A backend with no gamepad keeps the setting and does nothing with
+        it."""
+        from .gamepad import DEFAULT_LAYOUT, MODIFIERS, SOUTH, GamepadMap
         self.gamepad = GamepadMap(DEFAULT_LAYOUT if layout is None else layout,
-                                  modifiers=MODIFIERS if modifiers is None else modifiers)
+                                  modifiers=MODIFIERS if modifiers is None else modifiers,
+                                  confirm=SOUTH if confirm is None else confirm)
 
     def hardware_keyboard(self) -> bool | None:
         """Whether a physical keyboard is attached to a touch device (a

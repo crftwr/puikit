@@ -698,3 +698,12 @@ def test_set_base_font_resizes_every_surface_and_moves_the_measure_epoch():
              for e in events]
     assert (False, EventType.RESIZE) in kinds
     assert (True, EventType.RESIZE) in kinds
+
+
+def test_a_button_event_names_the_button_as_reported():
+    _, backend = make()
+    with backend:
+        _pad(backend, "b")
+        (event,) = _drain(backend)
+    assert event.hints["gamepad"] == "east"
+    assert event.hints["gamepad_button"] == "b"
