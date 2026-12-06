@@ -1366,17 +1366,26 @@ class WebBackend(Backend):
         if resolved.error:
             logger.warning("background shader not drawn: %s", resolved.error)
             return None
-        programs: "list[str]" = []
-        index: "dict[tuple[str, bool], int]" = {}
+        programs: "list" = []
+        index: "dict[tuple[str, bool, str], int]" = {}
 
         def step(s) -> dict:
-            key = (s.entry, s.output is None)
+            key = (s.entry, s.output is None, s.vertex)
             if key not in index:
                 index[key] = len(programs)
-                programs.append(bg.pass_program_glsl(s.entry, s.output is None))
-            return {"program": index[key], "output": s.output,
-                    "inputs": [list(r) for r in s.inputs],
-                    "params": list(s.params) + [0.0] * (4 - len(s.params))}
+                fragment = bg.pass_program_glsl(s.entry, s.output is None, mesh=bool(s.vertex))
+                # A geometry pass (@preview) carries its vertex stage too.
+                programs.append({"vertex": bg.pass_vertex_glsl(s.vertex), "fragment": fragment}
+                                if s.vertex else fragment)
+            out = {"program": index[key], "output": s.output, "entry": s.entry,
+                   "inputs": [list(r) for r in s.inputs],
+                   "params": list(s.params) + [0.0] * (4 - len(s.params))}
+            if s.vertex:
+                out.update(vertices=s.vertices, instances=s.instances,
+                           primitive=s.primitive, blend=s.blend)
+            if s.depth or s.clear:
+                out.update(depth=s.depth, clear=s.clear)
+            return out
 
         once = [step(s) for s in resolved.once]
         frame = [step(s) for s in resolved.frame]
@@ -1388,7 +1397,9 @@ class WebBackend(Backend):
                          for t in bg.textures],
             "targets": [{"scale": float(t.scale),
                          "size": list(t.size) if t.size is not None else None,
-                         "format": t.format} for t in resolved.targets],
+                         "format": t.format,
+                         **({"depth": True} if getattr(t, "depth", False) else {})}
+                        for t in resolved.targets],
             **self._scene_settings(bg),
         }
 
