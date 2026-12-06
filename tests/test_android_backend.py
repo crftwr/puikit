@@ -416,6 +416,15 @@ def test_a_screen_or_keyboard_coming_or_going_is_a_resize():
         assert backend.hardware_keyboard() is True
 
 
+def test_the_system_bar_color_goes_to_the_app_once():
+    bridge, backend = make()
+    with backend:
+        backend.set_system_bar_color((238, 232, 224))
+        backend.set_system_bar_color((238, 232, 224, 255))   # the same colour
+        backend.set_system_bar_color(None)
+    sent = [m["color"] for m in bridge.messages if m["type"] == "system_bar_color"]
+    assert sent == [[238, 232, 224], None]
+
 
 def _device(**extra):
     return {"manufacturer": "Acme", "model": "Duo", "screens": [

@@ -1074,3 +1074,35 @@ def test_set_base_font_changes_the_unit_and_the_faces():
     assert b._measure_epoch == epoch + 1
     # The grid font is still one unit per column.
     assert b.measure_text("Hello") == pytest.approx(5.0)
+
+
+def test_mouse_cancel_over_a_modal_layer_is_no_click():
+    # A modal layer owns every release, wherever it lands; a cancelled press
+    # (a finger that went on to scroll, or held for a long press) still must
+    # not become a click there: its point is off the window, and a dialog read
+    # it as a click outside and closed (xefm: the Help dialog scrolled by
+    # finger, a menu item held).
+    from puikit import Panel
+    from puikit.widgets import Widget
+
+    b = _backend()
+    seen = []
+
+    class Modal(Widget):
+        focusable = True
+
+        def draw(self, ctx):
+            pass
+
+        def handle_event(self, event):
+            seen.append(event.type)
+            return True
+
+    panel = Panel(b)
+    panel.push_layer(Modal(), hints={"x": 0, "y": 0, "w": 10, "h": 5})
+    bw, bh = b.base_pixel_size
+    panel.dispatch_event(b._mouse_event({"kind": "down", "x": 2 * bw, "y": 2 * bh,
+                                         "button": "left", "mods": {}}))
+    panel.dispatch_event(b._mouse_event({"kind": "cancel", "mods": {}}))
+    assert EventType.MOUSE_UP in seen
+    assert EventType.MOUSE_CLICK not in seen

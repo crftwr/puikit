@@ -579,6 +579,15 @@ class AndroidBackend(WebBackend):
 
     _hw_keyboard: bool | None = None
 
+    def set_system_bar_color(self, color: Any) -> None:
+        rgb = list(color)[:3] if color is not None else None
+        if rgb == self._bar_color:
+            return
+        self._bar_color = rgb
+        self._bridge.onMessage(json.dumps({"type": "system_bar_color", "color": rgb}))
+
+    _bar_color: list | None = None
+
     def hardware_keyboard(self) -> bool | None:
         return self._hw_keyboard
 
