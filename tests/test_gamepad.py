@@ -113,3 +113,27 @@ def test_confirm_and_cancel_mean_enter_and_escape():
     enter = Event(EventType.KEY, key="enter")
     assert enter.means("enter") and not enter.means("confirm")
     assert enter.keyboard_key == "enter"
+
+
+def test_confirm_on_the_right_puts_cancel_at_the_bottom():
+    from puikit.gamepad import default_keys
+    keys = default_keys(confirm=EAST)
+    assert (keys[EAST], keys[SOUTH]) == ("confirm", "cancel")
+    gmap = GamepadMap(confirm=EAST)
+    assert gmap.press("a") == ("cancel", frozenset())     # A at the bottom
+    assert gmap.press("b") == ("confirm", frozenset())
+
+
+def test_confirm_must_be_the_bottom_or_the_right_button():
+    import pytest
+    with pytest.raises(ValueError):
+        GamepadMap(confirm=NORTH)
+
+
+def test_set_gamepad_chooses_the_confirm_button():
+    from puikit.backends.memory_backend import MemoryBackend
+    backend = MemoryBackend(width=10, height=5)
+    backend.set_gamepad(confirm=EAST)
+    assert backend.gamepad.confirm == EAST
+    backend.set_gamepad()
+    assert backend.gamepad.confirm == SOUTH

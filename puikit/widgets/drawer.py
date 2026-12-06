@@ -337,7 +337,8 @@ def show_drawer(
             x, y, w, h = (round(v) for v in (x, y, w, h))
         return Rect(x, y, w, h)
 
-    sw, sh = panel.backend.size_units
+    # The Panel's own window, whichever window's handler opens it.
+    sw, sh = getattr(panel, "size_units", None) or panel.backend.size_units
     x, y, w, h, from_dx, from_dy = geometry(sw, sh)
 
     # The drawer paints its own (rounded) face, so "self_paint" tells the Panel

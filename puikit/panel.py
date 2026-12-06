@@ -2572,9 +2572,23 @@ class Panel:
         return self._snap_layer_rect(x, y, w, h)
 
     def _layer_extent(self) -> "tuple[float, float]":
-        """The extent layers are placed in: the backend's, or the secondary
-        window's this Panel is bound to."""
-        sw, sh = self.backend.size_units
+        """The extent layers are placed in: this Panel's window's."""
+        return self.size_units
+
+    @property
+    def size_units(self) -> "tuple[float, float]":
+        """The exact extent, in base units, of the window this Panel draws in
+        - the main window's for a Panel bound to none, the secondary window's
+        for one bound to it.
+
+        ``backend.size_units`` answers for the window the backend is scoped
+        to, which is whichever window's event handler is running: code that
+        sizes a dialog for this Panel from another window's handler (a menu
+        on a second screen opening a dialog on the first) read the other
+        window's size there. This answers for this Panel's own window
+        wherever it is asked from."""
+        with self.backend._window_scope(self._window):
+            sw, sh = self.backend.size_units
         if self._window is not None:
             ww, wh = self._window.size_units
             if ww > 0 and wh > 0:

@@ -682,7 +682,9 @@ class AndroidBackend(WebBackend):
         (``pagedown``) or, for a combination the table
         does not list, the position itself with the held gamepad modifiers in
         ``modifiers`` beside any keyboard ones (``dpad_left`` + ``l1``). Its
-        position rides in ``hints["gamepad"]``."""
+        position rides in ``hints["gamepad"]``, and the button's own name as
+        Android reported it in ``hints["gamepad_button"]`` - what an app
+        asking "press the bottom button" learns the pad's layout from."""
         mods = msg.get("mods", {})
         if msg.get("type") != "gamepad":
             return translate_key(msg.get("key", ""), mods)
@@ -695,7 +697,8 @@ class AndroidBackend(WebBackend):
             return None
         key, held = pressed
         return Event(type=EventType.KEY, key=key, modifiers=_modifier_names(mods) | held,
-                     hints={"gamepad": self.gamepad.position(button)})
+                     hints={"gamepad": self.gamepad.position(button),
+                            "gamepad_button": button})
 
     # --- images ------------------------------------------------------------
 

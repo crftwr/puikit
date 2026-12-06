@@ -39,8 +39,9 @@ detected.
 > `Shift-SPACE` is distinguishable from `SPACE` — the same way `Shift-A` differs
 > from `a` under §2.
 
-> **CONFIRM / CANCEL** are the gamepad's confirm and cancel buttons (A and B
-> where A sits at the bottom; `puikit.gamepad`), delivered as keys of their own,
+> **CONFIRM / CANCEL** are the gamepad's confirm and cancel buttons (the bottom
+> and right face buttons, or the other way round with
+> `set_gamepad(confirm="east")`; `puikit.gamepad`), delivered as keys of their own,
 > `key="confirm"` and `key="cancel"`, so an app can bind them apart from the
 > keyboard. They stand for `enter` and `escape` (`event.KEY_EQUIVALENTS`): a
 > widget tests `event.means("escape")` rather than `event.key == "escape"`, so
