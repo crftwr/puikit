@@ -24,10 +24,14 @@ still at a low clock and the shaders are new, and it fits only the low
 fractions it drew: on the Fire tablet it called the hologram 8.8 + 52.9 f^2
 ms, twice what it took (9.5 ms at 0.46, where 20 were allowed). So each
 decision is checked :data:`SETTLE` seconds later: the fraction in use is
-timed a few frames, those times join the ones from earlier checks, and the
-fraction is eased to what they fit - at most :data:`SETTLE_ROUNDS` times,
-and no more once a check moves it by less than half a :data:`STEP`. After
-that the fraction stays: nothing shifts while the app is used."""
+timed a few frames at the scene's own rate, and their median, scaled as if
+all of it grew with the pixels (short of the mark going up, so it errs
+low), says where to ease to - by :data:`SETTLE_MOVE` at most, and at most
+:data:`SETTLE_ROUNDS` times, no more once a check moves it by less than half
+a :data:`STEP`. (A fit over the checks was tried: two fractions close
+together, each a few noisy frames, gave a negative fixed part and wild
+slopes.) After that the fraction stays: nothing shifts while the app is
+used."""
 
 from __future__ import annotations
 
@@ -55,7 +59,9 @@ EASE = 0.5
 #: Frames given up on when the GPU's end cannot be told: keep the fraction.
 GIVE_UP_FRAMES = 40
 #: Seconds after a decision before the fraction in use is timed again.
-SETTLE = 2.0
+SETTLE = 5.0
+#: The most one check moves the fraction.
+SETTLE_MOVE = 0.15
 #: Checks of that kind for one scene at one size, at most.
 SETTLE_ROUNDS = 3
 
@@ -104,7 +110,6 @@ class ScaleCalibration:
         self._settle_at: "float | None" = None   # when to time the fraction in use
         self._settle_left = 0
         self._settling = False
-        self._steady: list = []                   # (f, ms) from the checks so far
 
     def reset(self) -> None:
         """A new background: measure it before showing it (:attr:`pending`)."""
@@ -121,6 +126,12 @@ class ScaleCalibration:
     @property
     def measuring(self) -> bool:
         return self._measuring
+
+    @property
+    def busy(self) -> bool:
+        """Measuring in a way that needs a frame every tick: the rise or a
+        resize. A check after a decision times the scene at its own rate."""
+        return self._measuring and not self._settling
 
     def begin(self, key: object, fade_in: bool, now: float, adaptive: bool = True) -> None:
         """Measure again when ``key`` (the scene, the size) is new. A scene that
@@ -147,7 +158,7 @@ class ScaleCalibration:
         self._measuring, self._frames, self._samples = True, 0, []
         self._ease, self._done_at = None, None
         self._current = MIN_FRACTION if fade_in else start
-        self._steady, self._settle_left = [], SETTLE_ROUNDS
+        self._settle_left = SETTLE_ROUNDS
 
     def set_budget(self, budget: float) -> None:
         """A new share of the GPU: the scene is measured again (as a new one is,
@@ -200,9 +211,11 @@ class ScaleCalibration:
         if self._settling:
             if len(self._samples) < RESIZE_FRAMES:
                 return False
-            self._steady += self._samples
-            a, b = self.model = fit(self._steady)
-            factor = solve(a, b, self.allowed)
+            med = statistics.median(ms for _, ms in self._samples)
+            self.model = (0.0, med / max(self.factor ** 2, 1e-6))
+            factor = self.factor * (self.allowed / max(med, 0.1)) ** 0.5
+            factor = max(self.factor - SETTLE_MOVE, min(self.factor + SETTLE_MOVE, factor))
+            factor = max(MIN_FRACTION, min(1.0, factor))
             if abs(factor - self.factor) < STEP / 2:
                 self._settle_left = 0
             return self._decide(factor, now)

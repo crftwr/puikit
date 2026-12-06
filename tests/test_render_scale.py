@@ -133,6 +133,7 @@ def test_a_cold_measurement_is_checked_and_eased_to_what_the_scene_costs():
     t = _run(cal, WARM, t, t + SETTLE * (SETTLE_ROUNDS + 2))
     assert cal.factor > first + 0.2
     assert abs(cal.factor - solve(4.5, 23.5, 20.0)) < 0.05   # about 0.81
+    assert cal.factor <= solve(4.5, 23.5, 20.0)              # from below
     assert cal.fraction(t) == cal.factor and not cal.measuring
 
 
@@ -149,6 +150,7 @@ def test_the_checks_show_the_scene_whole_and_stop():
         assert cal.opacity(t) == 1.0
         if cal.measuring:
             assert cal.fraction(t) == cal.factor        # timed as it is
+            assert not cal.busy                         # at the scene's own rate
             cal.record(VM_PELAGIC(cal.fraction(t)), 30, t)
     rounds = sum(1 for a, b in zip(seen, seen[1:]) if b and not a)
     assert 1 <= rounds <= SETTLE_ROUNDS

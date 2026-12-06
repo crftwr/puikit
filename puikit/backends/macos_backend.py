@@ -3855,7 +3855,7 @@ class MacOSBackend(Backend):
         if cal.pending:
             return None, False
         fraction = cal.fraction(now)
-        return fraction, cal.measuring or abs(fraction - cal.factor) > 1e-4
+        return fraction, cal.busy or abs(fraction - cal.factor) > 1e-4
 
     def _show_shader_part(self, fraction: float) -> None:
         """The layer shows the drawable's top-left part a frame of ``fraction``
@@ -5268,7 +5268,7 @@ class MacOSBackend(Backend):
         if cal.pending:
             return None, False
         fraction = cal.fraction(now)
-        return fraction, cal.measuring or abs(fraction - cal.factor) > 1e-4
+        return fraction, cal.busy or abs(fraction - cal.factor) > 1e-4
 
     def _render_foreground(self, now: float) -> bool:
         """Draw one frame of the foreground onto its layer (as _render_shader
