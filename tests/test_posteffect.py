@@ -271,7 +271,7 @@ def test_macos_effect_layers_outlive_a_background_dropped():
     """A shader background's layer dropped (a theme with none after one with
     one) gave up the container's layer backing, and the effect's layer with
     it: they stay."""
-    from Quartz import CALayer
+    CALayer = pytest.importorskip("Quartz").CALayer
     mb, be = _fx_backend(200, 60, TINTED)
     be._metal_layer = CALayer.layer()
     be._container.layer().insertSublayer_atIndex_(be._metal_layer, 0)
@@ -290,7 +290,7 @@ def test_macos_effect_layers_are_rebuilt_in_a_new_container_layer():
 
 
 def test_macos_effect_layers_refit_on_resize():
-    from Foundation import NSMakeSize
+    NSMakeSize = pytest.importorskip("Foundation").NSMakeSize
     mb, be = _fx_backend(200, 60, TINTED)
     be._container.setFrameSize_(NSMakeSize(300, 400))
     be._on_resize = be._on_resize  # the real handler
