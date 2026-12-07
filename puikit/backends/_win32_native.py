@@ -243,11 +243,18 @@ class ComPtr:
         # long-lived objects (the device context, the brush, the cached text
         # layouts), and the cache took the Direct2D pass from ~20 to ~15 ms
         # (xefm#884, docs/windows_backend.md).
+        #
+        # The entry keeps the signature it was bound with, and a call with
+        # another one rebinds: callers may declare one method two ways (a
+        # c_char_p and a c_void_p data pointer), and a function bound for the
+        # first rejects the second's arguments - on the render thread, every
+        # frame, which left the window up and frozen. Comparing a short list
+        # of types is cheap next to the binding it saves.
         bound = self._bound
         if bound is not None:
-            fn = bound.get(index)
-            if fn is not None:
-                return fn(self.addr, *args)
+            entry = bound.get(index)
+            if entry is not None and entry[0] is restype and entry[1] == argtypes:
+                return entry[2](self.addr, *args)
         else:
             bound = self._bound = {}
         vtbl = _read_ptr(self.addr)
@@ -265,7 +272,7 @@ class ComPtr:
                 functype = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
                 _functype_cache[sig] = functype
             fn = _bound_cache[(slot, sig)] = functype(slot)
-        bound[index] = fn
+        bound[index] = (restype, list(argtypes), fn)
         return fn(self.addr, *args)
 
     def release(self) -> None:
