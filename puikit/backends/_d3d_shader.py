@@ -1106,7 +1106,7 @@ class D3DShaderBackground:
         data = bytes(raster.data)
         self._ctx.call(_IDX_CTX_UPDATE_SUBRESOURCE, None,
                        [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
-                        ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32],
+                        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32],
                        tex.addr, 0, None, data, width * 4, 0)
         view = self._create_view(_IDX_DEV_CREATE_SHADER_RESOURCE_VIEW, tex)
         sampler = self._create_sampler(desc.wrap_u, desc.wrap_v, mips)

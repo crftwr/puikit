@@ -2832,6 +2832,27 @@ def test_a_com_method_is_resolved_once_per_pointer(monkeypatch):
         backend.close()
 
 
+def test_a_com_method_called_with_another_signature_is_rebound():
+    """A method declared two ways on one pointer is bound for each: the cache
+    once kept the first signature, so a c_float array passed where a later
+    caller declared c_void_p raised, every frame, on the render thread."""
+    import ctypes
+    backend = WindowsBackend(width=40, height=10, title="puikit-com-sig-test")
+    backend.open()
+    _settled(backend)
+    try:
+        brush = native.rt_create_solid_color_brush(backend._render_target, native.D2D1_COLOR_F(1, 1, 1, 1))
+        # IUnknown::QueryInterface (index 0) declared with a char* IID, then a
+        # void* one; a null IID only answers E_NOINTERFACE.
+        iid = (ctypes.c_float * 4)()
+        out = ctypes.c_void_p()
+        brush.call(0, ctypes.c_long, [ctypes.c_char_p, ctypes.c_void_p], b"\0" * 16, ctypes.byref(out))
+        brush.call(0, ctypes.c_long, [ctypes.c_void_p, ctypes.c_void_p], iid, ctypes.byref(out))
+        brush.release()
+    finally:
+        backend.close()
+
+
 def test_grid_plans_follow_set_wide_chars():
     from puikit import text
     backend = WindowsBackend.__new__(WindowsBackend)
