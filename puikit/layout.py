@@ -109,6 +109,11 @@ class LayoutContext:
     # stands a single alt glyph in for each one, so a widget that would reserve
     # a picture's height reserves one line instead (MarkdownView).
     images: bool = True
+    # The least height of a part a finger taps, in base units (Backend.
+    # tap_height): 0.0 where nothing is tapped and on a character grid. A
+    # row, a menu item or a control is at least this tall; see
+    # widgets.base.control_height / tap_pitch.
+    tap_height: float = 0.0
     # Divider rects emitted during resolve, for the Panel to draw.
     dividers: list[Divider] = field(default_factory=list)
 

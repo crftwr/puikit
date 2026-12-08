@@ -290,6 +290,28 @@ which is a bounded second pass; the current engine handles the one-pass common
 case and treats the two-axis case as a known refinement (same status as the
 single-pass overflow resolution).
 
+### 6.3 Tap height
+
+On a touch screen a finger needs a row taller than a line of text.
+`Backend.tap_height` is that least height in base units - a physical size,
+so it is the same on every screen whatever its density or font size (the
+Android backend: `TAP_DP`, 40 dp, over a base unit's height in dp). It
+reaches a widget as `LayoutContext.tap_height` / `DrawContext.tap_height`
+(and `Panel.tap_height` for sizing a popup before it is pushed), all 0.0
+unless the backend has the `touch` capability and lays out in pixels: a
+character grid keeps one cell per row. An app clears `Panel.tap_targets` on
+a window the user mostly looks at - the top screen of a two-screen handheld
+whose touch controls are on the other one - and that window keeps its denser
+layout.
+
+A widget raises its own height to it through `widgets.base.tap_pitch(ctx, h)`
+(or `control_height(ctx)` for a single-line control) and centres its text
+in the taller row. ListView rows, menu pulldowns and the bar, Button,
+Checkbox, RadioGroup, TextEdit, ComboBox, DropDown (and their popups) and the
+Tabs strip do; a menu's separators do not (`separator_height`: half a
+pointer row when the items grow, as they are only looked at). A viewer's rows (TableView, JsonView, TreeView) do not: they
+are read, not tapped.
+
 ---
 
 ## 7. Cross-axis alignment

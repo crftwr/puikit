@@ -13,6 +13,7 @@ Panel layer resolves it, exactly as for top-level widgets.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 from ..backend import DEFAULT_STYLE, Style
@@ -20,7 +21,7 @@ from ..event import Event, EventType
 from ..panel import DrawContext
 from ..text import elide, truncate_to_width
 from ._input import is_activate
-from .base import Widget, draw_list_row, selected_row_style
+from .base import SELECTION_OPACITY, Widget, draw_list_row, selected_row_style, tap_pitch
 
 
 class ListView(Widget):
@@ -75,6 +76,7 @@ class ListView(Widget):
         self._row_h_floor: float = float(row_height)
         self._measured_row_h: float | None = None  # widget-row height, measured lazily
         self._row_h: float = float(row_height) if row_factory is not None else 1.0
+        self._line_h: float = 1.0  # a text row's line, centred in a taller (touch) row
         # Lazily built row widgets, parallel to items; only used with a factory.
         self._rows: list[Widget | None] = [None] * len(self.items)
         self._viewport_h = 1     # whole visible rows, used by paging keys
@@ -163,9 +165,10 @@ class ListView(Widget):
         # are sized to the row widget's own measured height, floored at the
         # requested row_height. Both need the backend, so they are resolved here.
         if self.row_factory is None:
-            self._row_h = ctx.line_height(self.style)
+            self._line_h = ctx.line_height(self.style)
+            self._row_h = tap_pitch(ctx, self._line_h)  # a finger picks a row
         else:
-            self._row_h = self._resolve_widget_row_h(ctx)
+            self._row_h = tap_pitch(ctx, self._resolve_widget_row_h(ctx))
         # Use the exact (possibly fractional) extent so the last partial row
         # and the scroll bounds line up with the pane edge at pixel
         # granularity, not at whole base units.
@@ -251,7 +254,15 @@ class ListView(Widget):
                     style = selected_row_style(
                         style, ctx.theme, ctx.focused, ctx.vector_shapes
                     )
-                draw_list_row(ctx, top, clipped, text_w, style, fill_w=fill_w, row_h=row_h)
+                # A row taller than its line (a touch screen's) centres the text.
+                dy = (row_h - self._line_h) / 2.0
+                if dy > 0:
+                    if style.bg is not None:
+                        ctx.fill_rect(0, top, fill_w, row_h, Style(bg=style.bg),
+                                      opacity=SELECTION_OPACITY)
+                    ctx.draw_text(0, top + dy, clipped, replace(style, bg=None))
+                else:
+                    draw_list_row(ctx, top, clipped, text_w, style, fill_w=fill_w, row_h=row_h)
             index += 1
 
     def _draw_widget_rows(self, ctx: DrawContext, view_h: float, inner_w: int) -> None:

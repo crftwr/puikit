@@ -15,7 +15,7 @@ from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext, mark_box_units
 from ..theme import DEFAULT_THEME
-from .base import Widget
+from .base import Widget, tap_pitch
 
 _SELECTED = "(•)"   # (•)
 _UNSELECTED = "( )"
@@ -76,6 +76,8 @@ class RadioGroup(Widget):
         vector = ctx.vector_shapes
         bw, bh = ctx.base_size
         pitch = _row_pitch(bw, bh, vector)
+        if vector:
+            pitch = tap_pitch(ctx, pitch)  # a finger picks one option
         self._pitch = pitch
         pad_x = _PAD_X if vector else 0.0
         pad_y = min(_PAD_Y, max(0.0, (hu - n * pitch) / 2.0)) if vector else 0.0
@@ -142,6 +144,8 @@ class RadioGroup(Widget):
             # One pitch per option (taller than a cell on vector backends so the
             # enlarged marks do not overlap) plus the ring padding.
             pitch = _row_pitch(ctx.base_w, ctx.base_h, not ctx.snap)
+            if not ctx.snap:
+                pitch = tap_pitch(ctx, pitch)
             n = float(len(self.options)) * pitch + pad_y
             return SizeRequest(min=1.0, preferred=n, max=n)
         prefix = len(_SELECTED) + len(_GAP)

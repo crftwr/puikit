@@ -17,7 +17,7 @@ from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext, mark_box_units
 from ..theme import DEFAULT_THEME
 from ._input import is_activate
-from .base import Widget
+from .base import Widget, tap_pitch
 
 # The mark occupies this many columns on every backend (matching the "[x]" text
 # fallback), so the label aligns the same whether the backend draws a vector box
@@ -92,6 +92,8 @@ class Checkbox(Widget):
         # A taller-than-a-cell row on vector backends so the enlarged mark is not
         # clipped; a single cell on a grid.
         h = _row_height(ctx.base_w, ctx.base_h, not ctx.snap)
+        if not ctx.snap:
+            h = tap_pitch(ctx, h)
         return SizeRequest(min=1.0, preferred=h, max=h)
 
     # --- events --------------------------------------------------------------

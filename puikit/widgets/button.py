@@ -35,7 +35,7 @@ from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
 from ..theme import DEFAULT_THEME
 from ._input import is_activate
-from .base import CONTROL_HEIGHT, Widget
+from .base import control_height, Widget
 
 # Fits valid for a button face. The aspect modes ("width"/"height") size a
 # widget to an image's ratio; a button is sized by the layout or its label,
@@ -267,7 +267,7 @@ class Button(Widget):
             # (centered label + padding) on pixel backends. An image button
             # fills its slot vertically (size it through the layout).
             if self.image is None:
-                h = 1.0 if ctx.snap else CONTROL_HEIGHT
+                h = 1.0 if ctx.snap else control_height(ctx)
                 return SizeRequest(min=1.0, preferred=h, max=h)
             return SizeRequest()
         # axis == "x": natural width.
