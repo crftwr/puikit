@@ -153,7 +153,7 @@ class ScrollView(FocusContainer, Widget):
             return True
         if event.type in (
             EventType.MOUSE_DOWN, EventType.MOUSE_UP,
-            EventType.MOUSE_CLICK, EventType.MOUSE_DRAG,
+            EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.CONTEXT_MENU,
         ):
             return self._handle_mouse(event)
         if event.type is EventType.KEY:

@@ -564,6 +564,14 @@ class AndroidBackend(WebBackend):
         self._bridge.onMessage(json.dumps({"type": "notify", "title": title, "text": text}))
         return True
 
+    def touch_feedback(self) -> None:
+        """A short vibration from the view of the window being dispatched to
+        (the Panel calls it inside that window's scope, where ``_server`` is
+        its transport)."""
+        server = self._server
+        if server is not None:
+            server.send(json.dumps({"type": "haptic"}))
+
     def set_soft_keyboard(self, visible: bool) -> None:
         self._bridge.onMessage(json.dumps({"type": "soft_keyboard", "visible": bool(visible)}))
 

@@ -4106,7 +4106,12 @@ class Panel:
         # see the bound window's geometry - the main window's (None) included,
         # even when another window's handler is the one dispatching.
         with self.backend._window_scope(self._window):
-            return self._dispatch_event_impl(event)
+            handled = self._dispatch_event_impl(event)
+            if handled and event.type is EventType.CONTEXT_MENU:
+                # A long press that opened something says so under the
+                # finger; one that met nothing stays silent.
+                self.backend.touch_feedback()
+            return handled
 
     def _dispatch_event_impl(self, event: Event) -> bool:
         # Track the pointer for hover/press styling on any positioned mouse event.
@@ -4114,7 +4119,7 @@ class Panel:
         if event.x is not None and event.type in (
             EventType.MOUSE_CLICK, EventType.MOUSE_DOWN, EventType.MOUSE_UP,
             EventType.MOUSE_DRAG, EventType.MOUSE_MOVE, EventType.MOUSE_SCROLL,
-            EventType.FILE_DROP,
+            EventType.FILE_DROP, EventType.CONTEXT_MENU,
         ):
             self._pointer = (event.x, event.y)
         # Plain hover movement updates the pointer but is not delivered to a
@@ -4149,7 +4154,7 @@ class Panel:
         if event.type in (
             EventType.MOUSE_CLICK, EventType.MOUSE_DOWN, EventType.MOUSE_UP,
             EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL, EventType.FILE_DROP,
-            EventType.FILE_DRAG_OVER,
+            EventType.FILE_DRAG_OVER, EventType.CONTEXT_MENU,
         ) and not aimed_at_focus(event):
             # A drag/release belongs to the slot the press began on, so a gesture
             # that wanders off its origin (a button drag-off, a selection drag
@@ -4217,6 +4222,13 @@ class Panel:
             # A release ends a captured press; re-render to settle the cue / show
             # the click result.
             return True
+        if event.type is EventType.CONTEXT_MENU:
+            # Focus follows only a long press something took: one that met
+            # nothing changes nothing.
+            handled = self._deliver(slot, event, clamp=clamp)
+            if handled and not is_layer:
+                focus_on_click(self, slot.widget)
+            return handled
         if event.type is EventType.MOUSE_CLICK and not is_layer:
             focus_on_click(self, slot.widget)
         return self._deliver(slot, event, clamp=clamp)

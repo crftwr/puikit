@@ -26,6 +26,16 @@ class EventType(str, Enum):
     MOUSE_DRAG = "mouse_drag"
     MOUSE_MOVE = "mouse_move"
     MOUSE_SCROLL = "mouse_scroll"
+    # A touch screen's long press: the gesture asking for a context menu at a
+    # point (``x``/``y``, positioned like a click). Only a widget that offers
+    # one - the menu of what is under the finger - acts on it; everything
+    # else ignores it, so a press held on a button, a tab or a dialog does
+    # nothing rather than click it (a long press used to arrive as a right
+    # click, and most widgets act on any click). A pointer's right click
+    # stays a right-button MOUSE_CLICK; a widget with a context menu takes
+    # both. When one is handled the Panel asks the backend for its
+    # acknowledgement (``Backend.touch_feedback``: a short vibration).
+    CONTEXT_MENU = "context_menu"
     # Files were dropped onto the window from another app (drop-IN, the
     # ``drag_and_drop`` capability). Positioned like a mouse event (``x``/``y`` in
     # base units, at the drop point); the dropped filesystem paths travel in

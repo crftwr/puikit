@@ -1643,6 +1643,10 @@ class WebBackend(Backend):
                 return Event(EventType.MOUSE_DRAG, x=bx, y=by,
                              button=self._pressed_button, modifiers=mods)
             return Event(EventType.MOUSE_MOVE, x=bx, y=by, modifiers=mods)
+        if kind == "context_menu":
+            # A touch screen's long press (Android's view sends it): a context
+            # menu wanted here, for a widget that has one.
+            return Event(EventType.CONTEXT_MENU, x=bx, y=by, modifiers=mods)
         if kind == "scroll":
             dy = float(msg.get("dy", 0.0))
             dx = float(msg.get("dx", 0.0))
