@@ -586,10 +586,11 @@ class D3DShaderBackground:
         if not self.available or shader is None:
             self._plan = None
             return False
-        source = getattr(shader, "source_hlsl", None)
+        # source_hlsl, or source_glsl translated when the scene has no HLSL.
+        source = getattr(shader, "source_hlsl", None) or getattr(shader, "source_glsl", None)
         old = self._shader
         if (old is not None and self._plan is not None and source
-                and getattr(old, "source_hlsl", None) == source
+                and (getattr(old, "source_hlsl", None) or getattr(old, "source_glsl", None)) == source
                 and shader.targets == old.targets and shader.passes == old.passes):
             self._shader = shader          # params may differ; shaders are reusable
             self._sync_textures(shader)
@@ -598,15 +599,16 @@ class D3DShaderBackground:
         self._release_graph()
         self._error = None
         if not source:
-            self._error = "shader has no source_hlsl for the Windows backend"
+            self._error = "shader has no source_hlsl or source_glsl for the Windows backend"
             return False
         plan = _bg_graph.plan(shader)
         if plan.error:
             self._error = plan.error
             return False
-        program = HLSL_PRELUDE + "\n" + source
+        sources = shader.hlsl_sources() or {}
         jobs = [(HLSL_PRELUDE, "puikit_bg_vertex", "vs_4_0")] + [
-            (program, entry, "ps_4_0") for entry in sorted({e for e, _f in plan.entries})]
+            (HLSL_PRELUDE + "\n" + sources.get(entry, ""), entry, "ps_4_0")
+            for entry in sorted({e for e, _f in plan.entries})]
         codes = [cached_bytecode(*job) for job in jobs]
         if all(c is not None for c in codes):
             return self._adopt(shader, plan, jobs, [(c, "") for c in codes])

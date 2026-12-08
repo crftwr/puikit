@@ -89,8 +89,8 @@ Android clients keep the seed the same way on their side.
 
 | Field | Meaning |
 |---|---|
-| `source` | **MSL** (Metal), defining `puikit_bg_fragment`. Compiled at `set_background` time; source that fails to compile draws nothing and reports the compiler error rather than raising. |
-| `source_hlsl` | The same scene in **HLSL** for Direct3D 11. `None` → the Windows backend draws the plain backdrop. |
+| `source` | **MSL** (Metal), defining `puikit_bg_fragment`. Compiled at `set_background` time; source that fails to compile draws nothing and reports the compiler error rather than raising. Empty → Metal runs `source_glsl` translated (§3.6). |
+| `source_hlsl` | The same scene in **HLSL** for Direct3D 11. `None` → the Windows backend runs `source_glsl` translated (§3.6), or with no GLSL either draws the plain backdrop. |
 | `source_glsl` | The same scene in **GLSL ES 3.00** for WebGL2 and Android's OpenGL ES 3: the single-pass form (`GLSL_PRELUDE`), or for a scene with passes or textures the pass form (§3.5). `None` → a single-pass scene draws the plain backdrop on web; a scene with passes or textures runs on the web and Android backends as its `source_hlsl` translated (`glsl_from_hlsl`). |
 | `speed` | Multiplier on `time`. `0` freezes the scene. |
 | `opacity` | Passed through as a uniform — **advisory**: the shader decides how to use it (unlike `Wallpaper`, where the backend applies it). |
@@ -295,10 +295,50 @@ comparison operators, so HLSL that leans on them says what it means first
 (harmless in HLSL). Check the result with a GLSL compiler (`glslangValidator -S
 frag`); XeFM's four picture scenes translate and compile clean.
 
+### 3.6 One source: `source_glsl` on Metal and Direct3D
+
+A `Shader` whose `source` is empty runs its `source_glsl` on Metal, translated
+by `msl_from_glsl`; one with no `source_hlsl` runs it on Direct3D, translated by
+`hlsl_from_glsl` (`Shader.hlsl_sources()` gives each entry's HLSL). So a scene
+can ship one dialect - the one the GL ES backends already run - instead of
+three. A source of either native dialect still wins where it is set.
+
+The two are textual, like `glsl_from_hlsl`, and keep the GLSL to a few rules
+(`puikit/_glsl_dialects.py` lists them): uniforms are the prelude's and a scene
+declares only its samplers, `puikit_s<N>_<name>`; no matrices for Direct3D (its
+`*` is per component, and telling a matrix product apart needs types); array
+constructors only as a declaration's initialiser; loop hints as `PUIKIT_LOOP` /
+`PUIKIT_UNROLL` / `PUIKIT_BRANCH` before the statement (`[loop]` and friends in
+HLSL, empty macros in the GLSL preludes, nothing in MSL - `glsl_from_hlsl`
+writes them for HLSL's own); identifiers starting `pkx_` are the translators'.
+
+- **MSL** has no mutable globals, so the uniforms, the samplers and the scene's
+  own globals become members of a `Scene` struct, every function a member
+  function, and each entry a `fragment` function that builds the struct and
+  calls it. Constants and struct types stay at namespace scope; arrays become
+  `metal::array` (GLSL's value semantics); `out` / `inout` parameters become
+  `thread` references. A namespace holds only the functions its entries reach,
+  and the samplers those read, so passes that bind a 2D and a 3D texture at one
+  slot never meet in one struct.
+- **HLSL** keeps the globals (`static`), adds a maker function per struct (HLSL
+  has no struct constructors), splats one-argument vector constructors with a
+  cast, and wraps each entry in a function with the `SV_Position` /
+  `SV_Target` semantics.
+
+Entries whose preprocessed source differs - a source testing `PUIKIT_SCREEN`
+or `PUIKIT_PASS_<entry>` - are translated once per distinct set: a namespace
+each in MSL, a program each in HLSL. A source that does not translate gets an
+`#error` line in place of the translation, which the backend's compiler reports
+as it reports any other mistake: the plain backdrop and an error string.
+
+Every XeFM scene, its GLSL translated, draws byte-for-byte what its hand-written
+MSL draws (rain differs by 1/255 in a few pixels), at the same GPU cost.
+
 ### Shader source is the one genuinely backend-specific thing
 
 MSL, HLSL, and GLSL are different languages, so a cross-platform scene ships all
-three and each backend compiles the dialect it speaks. Everything else —
+three and each backend compiles the dialect it speaks - or ships GLSL alone,
+translated for the other two (3.6). Everything else —
 `speed`, `opacity`, `ink`, `backdrop`, `resolution_scale`, `idle` — is shared.
 `is_noop` is true only when *no* dialect has source (a scene with one language's
 source still renders on the backend that speaks it).

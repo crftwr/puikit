@@ -36,6 +36,7 @@ you need the old implementation.
 
 from __future__ import annotations
 
+import functools
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -203,6 +204,9 @@ GLSL_PRELUDE = """\
 #version 300 es
 precision highp float;
 precision highp int;
+#define PUIKIT_LOOP
+#define PUIKIT_UNROLL
+#define PUIKIT_BRANCH
 uniform vec2 resolution;   // drawable size in pixels
 uniform float time;        // seconds since the background was set, scaled by speed
 uniform float opacity;     // the descriptor's opacity, 0..1
@@ -240,6 +244,9 @@ GLSL_PASS_PRELUDE = """\
 #version 300 es
 precision highp float;
 precision highp int;
+#define PUIKIT_LOOP
+#define PUIKIT_UNROLL
+#define PUIKIT_BRANCH
 precision highp sampler2D;
 precision highp sampler3D;
 uniform vec2 resolution;
@@ -263,6 +270,9 @@ GLSL_VERTEX_PRELUDE = """\
 #version 300 es
 precision highp float;
 precision highp int;
+#define PUIKIT_LOOP
+#define PUIKIT_UNROLL
+#define PUIKIT_BRANCH
 precision highp sampler2D;
 precision highp sampler3D;
 #define PUIKIT_VERTEX_STAGE 1
@@ -306,6 +316,39 @@ def glsl_from_hlsl(source: str) -> str:
     first (see ``puikit._hlsl_glsl``); check the result with a GLSL compiler."""
     from ._hlsl_glsl import glsl_from_hlsl as convert
     return convert(source)
+
+
+def msl_from_glsl(source: str, entries, graph: bool) -> str:
+    """``source`` - a scene's ``source_glsl`` - as MSL to follow
+    :data:`SHADER_PRELUDE`, a ``fragment`` function per entry of ``entries``
+    ((name, draws to the screen)); ``graph`` for the pass form. What the
+    Metal backend runs for a :class:`Shader` with no ``source``. See
+    ``puikit._glsl_dialects`` for what the GLSL must keep to."""
+    from ._glsl_dialects import msl_from_glsl as convert
+    return convert(source, list(entries), graph)
+
+
+def hlsl_from_glsl(source: str, entries, graph: bool) -> "dict[str, str]":
+    """``source`` - a scene's ``source_glsl`` - as HLSL, ``{entry: source}``
+    (entries sharing a source when the GLSL does not tell them apart). What the
+    Direct3D backend runs for a :class:`Shader` with no ``source_hlsl``."""
+    from ._glsl_dialects import hlsl_from_glsl as convert
+    return convert(source, list(entries), graph)
+
+
+@functools.lru_cache(maxsize=16)
+def _translate(dialect: str, source: str, entries: tuple, graph: bool):
+    """A translation of ``source_glsl``, kept: a backend asks again on every
+    re-set of the same scene, and a large scene takes a while to respell.
+    Errors come back as an ``#error`` line, which the target's compiler then
+    reports like any other mistake in the source."""
+    try:
+        if dialect == "msl":
+            return msl_from_glsl(source, entries, graph)
+        return tuple(hlsl_from_glsl(source, entries, graph).items())
+    except ValueError as e:
+        line = f"#error source_glsl does not translate: {e}\n"
+        return line if dialect == "msl" else tuple((entry, line) for entry, _s in entries)
 
 
 #: Sampler address modes a :class:`ShaderTexture` may name per axis.
@@ -547,14 +590,16 @@ class Shader:
 
                Compiled at ``set_background`` time. Source that fails to compile
                draws nothing and reports the compiler error — a broken shader
-               degrades to the plain backdrop rather than raising.
+               degrades to the plain backdrop rather than raising. Empty, the
+               Metal backend runs ``source_glsl`` translated
+               (:func:`msl_from_glsl`; docs/backgrounds.md 3.6).
       source_hlsl
                The same scene translated to **HLSL** for the Direct3D 11 backend,
                defining a pixel function named ``puikit_bg_fragment`` (the Windows
                ``HLSL_PRELUDE`` — its ``cbuffer`` uniforms + vertex stage — is
-               prepended). ``None`` (the default) means the scene has no Windows
-               translation, so the Windows backend draws the plain backdrop and the
-               macOS one is unaffected. Shader source is the one genuinely
+               prepended). ``None`` (the default) means the Windows backend runs
+               ``source_glsl`` translated (:func:`hlsl_from_glsl`), or, with no
+               GLSL either, draws the plain backdrop. Shader source is the one genuinely
                backend-specific part of a background: MSL and HLSL are different
                languages, so a cross-platform scene ships both, and each backend
                compiles the dialect it speaks. ``speed``/``opacity``/``ink``/
@@ -715,8 +760,34 @@ class Shader:
 
     @property
     def program(self) -> str:
-        """The full MSL translation unit: the prelude followed by the app's source."""
+        """The full MSL translation unit: the prelude followed by the app's
+        source - or, with no ``source``, by ``source_glsl`` translated
+        (:func:`msl_from_glsl`)."""
+        if not self.source and self.source_glsl:
+            return SHADER_PRELUDE + "\n" + _translate("msl", self.source_glsl, *self._glsl_form())
         return SHADER_PRELUDE + "\n" + self.source
+
+    def hlsl_sources(self) -> "dict[str, str] | None":
+        """``{entry: HLSL source}`` for the Direct3D backend (its ``HLSL_PRELUDE``
+        goes before each): ``source_hlsl`` for every entry, or, with none,
+        ``source_glsl`` translated (:func:`hlsl_from_glsl`); None with neither."""
+        entries, graph = self._glsl_form()
+        if self.source_hlsl:
+            return {entry: self.source_hlsl for entry, _screen in entries}
+        if self.source_glsl:
+            return dict(_translate("hlsl", self.source_glsl, entries, graph))
+        return None
+
+    def _glsl_form(self) -> "tuple[tuple[tuple[str, bool], ...], bool]":
+        """The fragment entries ((name, draws to the screen)) and whether the
+        source is in the pass form (passes or textures) - what a translation
+        of ``source_glsl`` needs to know."""
+        if not self.passes:
+            return ((SHADER_ENTRY, True),), bool(self.textures)
+        seen: "dict[str, bool]" = {}
+        for p in self.passes:
+            seen[p.entry] = seen.get(p.entry, False) or p.output is None
+        return tuple(seen.items()), True
 
     def pass_program_glsl(self, entry: str, screen: bool, mesh: bool = False) -> str | None:
         """The GLSL program of one pass running ``entry`` (``screen`` for the

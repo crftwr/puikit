@@ -379,6 +379,7 @@ class MetalBackground:
             return False
         old = self._shader
         if (old is not None and self._plan is not None and shader.source == old.source
+                and (shader.source or shader.source_glsl == old.source_glsl)
                 and shader.targets == old.targets and shader.passes == old.passes):
             self._shader = shader          # params may differ; pipelines are reusable
             self._sync_textures(shader)
