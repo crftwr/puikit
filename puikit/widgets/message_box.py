@@ -6,7 +6,9 @@ drop shadow over a dimmed page and TUI falls back to draw order — one modal,
 every backend. The box shows an icon, a title, a (multi-line) message, and a
 row of buttons; left/right or tab move between buttons, enter/space activates
 the focused one, escape picks the cancel button (or does nothing when the
-box is not ``dismissable``), and a click activates a button directly. With
+box is not ``dismissable``), and a click activates a button directly. A box
+with one button - a message to read - also closes on a click outside it, as a
+picker does; a question (two buttons or more) stays until it is answered. With
 ``default=None`` no button is focused until a key puts the focus on one. It pops
 itself and reports the chosen label through ``on_result``.
 """
@@ -90,6 +92,9 @@ class MessageBox:
         self.dismissable = dismissable
         self.on_result = on_result
         self._panel: Any = None
+        # The box's extent as last drawn: a click outside it closes a box with
+        # one button.
+        self._box: tuple[float, float] | None = None
         # The row of buttons rendered as real Button widgets, so the message box
         # shares the regular button's flat fill, focus ring, and hover/pressed
         # cues on every backend instead of hand-painting its own. Every button is
@@ -150,6 +155,7 @@ class MessageBox:
         # the fill (the Panel fills the full fractional rect). size_units is the
         # true extent; whole-unit backends round it back to the same cells.
         box_w, box_h = ctx.size_units
+        self._box = (box_w, box_h)
         ctx.draw_box(0, 0, box_w, box_h, box_style, hints={"fill": True})
         # The icon, title, and message must sit on the dialog *surface*, so pin
         # their background to the box fill (popup_bg). A bg-less run instead
@@ -306,7 +312,18 @@ class MessageBox:
                 x0, y0, x1, y1 = self._md_rect
                 if x0 <= event.x < x1 and y0 <= ey < y1:
                     self._md.handle_event(event.translated(-x0, -y0))
+                    return True
+            # A click outside a message (one button: nothing to decide) puts it
+            # away, as a click outside a picker does; a question stays up -
+            # its answer has consequences, and a stray tap is not one.
+            if self._closes_on_outside_click() and self._box is not None:
+                bw, bh = self._box
+                if not (0 <= event.x < bw and 0 <= ey < bh):
+                    self._close(self.cancel)
         return True  # modal: swallow everything else
+
+    def _closes_on_outside_click(self) -> bool:
+        return self.dismissable and len(self.buttons) == 1
 
 
 def _room(panel: Any) -> tuple[float, float]:
