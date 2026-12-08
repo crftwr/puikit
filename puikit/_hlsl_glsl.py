@@ -125,6 +125,9 @@ def glsl_from_hlsl(source: str) -> str:
     what the HLSL must already spell out."""
     text = _strip_comments(source)
     # fxc attributes and storage classes GLSL does not have.
+    # [loop], [unroll] and [branch] stay as the GLSL preludes' empty macros, so
+    # a GLSL source made from this keeps them for hlsl_from_glsl to restore.
+    text = re.sub(r"\[(loop|unroll|branch)\]\s*", lambda m: f"PUIKIT_{m.group(1).upper()} ", text)
     text = re.sub(r"\[(unroll|loop|branch|flatten|fastopt|forcecase|call)(\(\s*\d+\s*\))?\]\s*", "", text)
     text = re.sub(r"\bstatic\s+const\b", "const", text)
     text = re.sub(r"\bstatic\s+inline\b", "", text)
