@@ -28,6 +28,19 @@ become ``metal::array``, which keeps GLSL's value semantics; ``out`` and
 **HLSL** keeps the globals (``static``) and wraps each entry in a function
 with the ``SV_Position`` / ``SV_Target`` semantics.
 
+**Geometry passes** (``Pass.vertex``, @preview): the vertex function
+``vec4 <vertex>(int vertex_id, int instance_id)`` gets a ``vertex`` function
+(MSL) or a ``vs`` entry (HLSL) that returns the clip position in the target's
+own conventions - GL's depth range of -w..w halved onto 0..w, and Y turned over
+for an offscreen target, which GL writes bottom row first - so a scene's
+projection and depth mean the same on every backend. Varyings are ``out`` in the
+vertex stage (``PUIKIT_VERTEX_STAGE``) and ``in`` in the fragment one
+(``PUIKIT_MESH``), declared alike in both: the stage structs carry them sorted
+by name. ``gl_PointSize`` sets MSL's ``[[point_size]]``; Direct3D 11 has none,
+so a ``points`` pass's vertex entry draws each point as a quad of six vertices
+(:func:`stage_function` names the variant). A fragment entry writing
+``gl_FragDepth`` returns ``[[depth(any)]]`` / ``SV_Depth`` beside its colour.
+
 Entries whose preprocessed source differs - a source testing
 ``PUIKIT_SCREEN`` or ``PUIKIT_PASS_<entry>`` - are translated once per
 distinct set of those defines: a namespace each in MSL, a program each in HLSL.
@@ -46,6 +59,38 @@ _UNIFORMS = (("float2", "resolution"), ("float", "time"), ("float", "opacity"),
              ("float", "seed_prev"), ("float", "seed_mix"), ("float", "pixel_scale"))
 
 _SCALARS = ("float", "int", "uint", "bool")
+
+#: The stages an entry of the translation runs in: a full-screen pass's
+#: fragment (""), a geometry pass's fragment ("mesh"), a geometry pass's vertex
+#: stage ("vertex"), and that stage drawing ``points`` ("points": quads of six
+#: vertices on Direct3D 11, a point with ``[[point_size]]`` on Metal).
+STAGES = ("", "mesh", "vertex", "points")
+
+#: GLSL built-ins a stage may write, and what they become.
+_BUILTINS = (("gl_FragDepth", "pkx_frag_depth"), ("gl_PointSize", "pkx_point_size"))
+
+
+def stage_function(name: str, screen: bool, stage: str = "") -> str:
+    """The function a translation defines for the source's ``name`` run in
+    ``stage`` (see :data:`STAGES`): ``name`` itself for a full-screen pass. A
+    vertex stage drawing to the screen has a variant of its own, which keeps
+    Y as it is."""
+    if stage == "mesh":
+        return f"pkx_mesh_{name}"
+    if stage in ("vertex", "points"):
+        return f"pkx_vs_{name}" + ("_points" if stage == "points" else "") + (
+            "_screen" if screen else "")
+    return name
+
+
+def _entry(e) -> "tuple[str, bool, str]":
+    """An entry as (name, draws to the screen, stage); (name, screen) is a
+    full-screen pass's."""
+    name, screen, *rest = e
+    stage = rest[0] if rest else ""
+    if stage not in STAGES:
+        raise ValueError(f"unknown stage {stage!r}")
+    return name, bool(screen), stage
 
 
 def _strip_comments(text: str) -> str:
@@ -224,9 +269,15 @@ def _classify(items: "list[str]") -> "list[_Item]":
         if m:
             out.append(_Item("struct", s, m.group(1), m.group(2)))
             continue
-        if re.match(r"(?:flat\s+|smooth\s+)?(?:in|out)\s+\w+\s+\w+", s) and s.endswith(";"):
-            out.append(_Item("varying", s))
+        m = re.match(r"(flat\s+|smooth\s+)?(in|out)\s+(\w+)\s+([\w\s,]+);$", s)
+        if m:
+            names = tuple(n.strip() for n in m.group(4).split(","))
+            out.append(_Item("varying", s, names[0],
+                             (m.group(2), bool(m.group(1) and "flat" in m.group(1)),
+                              m.group(3), names)))
             continue
+        if re.match(r"(?:flat\s+|smooth\s+)?(?:in|out)\s+\w+\s+\w+", s) and s.endswith(";"):
+            raise ValueError(f"cannot read the varying {s!r} (arrays do not translate)")
         if re.match(r"const\b", s):
             out.append(_Item("const", s))
             continue
@@ -263,19 +314,30 @@ def _types(text: str, matrices: bool) -> str:
     return text
 
 
-def _groups(source: str, entries: "list[tuple[str, bool]]") -> "list[tuple[dict, list[str]]]":
-    """Entries sharing the defines their source tests: [(defines, entries)]."""
-    groups: "dict[tuple, tuple[dict, list[str]]]" = {}
-    for entry, screen in entries:
+def _groups(source: str, entries) -> "list[tuple[dict, list[tuple[str, bool, str]]]]":
+    """Entries sharing the defines their source tests: [(defines, entries)],
+    each entry as :func:`_entry` reads it. The defines are GL's for the
+    entry's stage (``Shader.pass_program_glsl`` / ``pass_vertex_glsl``)."""
+    groups: "dict[tuple, tuple[dict, list]]" = {}
+    for e in entries:
+        entry, screen, stage = _entry(e)
         defines: "dict[str, str]" = {}
-        if f"PUIKIT_PASS_{entry}" in source:
-            defines[f"PUIKIT_PASS_{entry}"] = "1"
-        if screen and "PUIKIT_SCREEN" in source:
-            defines["PUIKIT_SCREEN"] = "1"
-        if "PUIKIT_ENTRY" in source:
-            defines["PUIKIT_ENTRY"] = entry
+        if stage in ("vertex", "points"):
+            if "PUIKIT_VERTEX_STAGE" in source:
+                defines["PUIKIT_VERTEX_STAGE"] = "1"
+            if re.search(r"\bPUIKIT_VERTEX\b", source):
+                defines["PUIKIT_VERTEX"] = entry
+        else:
+            if f"PUIKIT_PASS_{entry}" in source:
+                defines[f"PUIKIT_PASS_{entry}"] = "1"
+            if screen and "PUIKIT_SCREEN" in source:
+                defines["PUIKIT_SCREEN"] = "1"
+            if "PUIKIT_ENTRY" in source:
+                defines["PUIKIT_ENTRY"] = entry
+            if stage == "mesh" and "PUIKIT_MESH" in source:
+                defines["PUIKIT_MESH"] = "1"
         key = tuple(sorted(defines.items()))
-        groups.setdefault(key, (defines, []))[1].append(entry)
+        groups.setdefault(key, (defines, []))[1].append((entry, screen, stage))
     return list(groups.values())
 
 
@@ -285,6 +347,8 @@ def _front(source: str, defines: "dict[str, str]", reserved: "frozenset[str]") -
         raise ValueError("identifiers starting pkx_ are reserved for the translation")
     text = preprocess(text, defines)
     text = _rename(text, reserved)
+    for a, b in _BUILTINS:
+        text = re.sub(r"\b" + a + r"\b", b, text)
     if "gl_" in text and re.search(r"\bgl_\w+", text):
         raise ValueError(f"{re.search(r'gl_[A-Za-z]+', text).group(0)} does not translate")
     return _classify(_split_top(text))
@@ -480,13 +544,40 @@ def _sampler_slot(name: str) -> int:
     return int(m.group(1))
 
 
+def _varyings(items: "list[_Item]", types) -> "list[tuple[str, bool, str, str]]":
+    """The source's varyings as (in/out, flat, target type, name), sorted by
+    name: the order both stages' structs give them."""
+    out = []
+    for it in items:
+        if it.kind == "varying":
+            direction, flat, typ, names = it.extra
+            out += [(direction, flat, types(typ), n) for n in names]
+    return sorted(out, key=lambda v: v[3])
+
+
+def _words(items: "list[_Item]", reach: "set[str]") -> "set[str]":
+    """Every identifier in the functions and macros of ``reach``."""
+    words: "set[str]" = set()
+    for it in items:
+        if it.kind == "function" and it.name in reach:
+            words.update(re.findall(r"\b\w+\b", it.text))
+        elif it.kind == "directive":
+            m = re.match(r"#\s*define\s+(\w+)", it.text)
+            if m and m.group(1) in reach:
+                words.update(re.findall(r"\b\w+\b", it.text))
+    return words
+
+
 def _msl_namespace(items: "list[_Item]", defines: "dict[str, str]", ns: str,
                    keep: "set[str]", used: "dict[str, str]") -> str:
-    """One namespace: the source's constants and types, and a ``Scene`` with
-    the functions in ``keep`` and the samplers in ``used``."""
+    """One namespace: the source's constants and types, a ``Scene`` with the
+    functions in ``keep`` and the samplers in ``used``, and the structs its
+    geometry stages pass between them (``pkx_vout``, ``pkx_vout_points``,
+    ``pkx_fin``)."""
     structs = [it.name for it in items if it.kind == "struct"]
     typenames = _typenames(structs)
     samplers = {it.name: it.extra for it in items if it.kind == "sampler"}
+    varyings = _varyings(items, lambda s: _types(s, True))
     outside, members, functions = [], [], []
     for it in items:
         if it.kind == "directive":
@@ -497,8 +588,6 @@ def _msl_namespace(items: "list[_Item]", defines: "dict[str, str]", ns: str,
         elif it.kind == "const":
             body = _msl_expr(it.text, typenames, structs, {})
             outside.append(re.sub(r"^const\b", "constant", body))
-        elif it.kind == "varying":
-            raise ValueError("varyings (geometry passes) do not translate to MSL yet")
         elif it.kind == "global":
             body = _msl_expr(it.text, typenames, structs, samplers).rstrip(";").strip()
             members.append(body + ";" if "=" in body else body + " = {};")
@@ -516,6 +605,11 @@ def _msl_namespace(items: "list[_Item]", defines: "dict[str, str]", ns: str,
     for name, kind in used.items():
         tex = "texture2d<float>" if kind == "sampler2D" else "texture3d<float>"
         head += [f"{tex} {name};", f"sampler {name}_smp;"]
+    # Varyings come in (the fragment stage's, initialised from its input) or
+    # go out (the vertex stage's, read back after its function returns).
+    head += [f"{t} {n};" for d, _f, t, n in varyings if d == "in"]
+    head += [f"{t} {n} = {{}};" for d, _f, t, n in varyings if d == "out"]
+    head += ["float pkx_frag_depth = {};", "float pkx_point_size = {};"]
     lines = [f"namespace {ns} {{"]
     lines += [f"#define {k} {v}" for k, v in defines.items()]
     lines += outside
@@ -523,24 +617,90 @@ def _msl_namespace(items: "list[_Item]", defines: "dict[str, str]", ns: str,
     lines += ["    " + h for h in head + members]
     lines += functions
     lines.append("};")
+    fields = [f"    {t} {n} [[user({n})" + (", flat" if f else "") + "]];"
+              for d, f, t, n in varyings]
+    for struct, extra in (("pkx_vout", []), ("pkx_vout_points", ["    float psize [[point_size]];"]),
+                          ("pkx_fin", [])):
+        lines += [f"struct {struct} {{", "    float4 pos [[position]];", *fields, *extra, "};"]
     lines += [f"#undef {k}" for k in defines]
     lines.append("}")
     return "\n".join(lines)
 
 
-def msl_from_glsl(source: str, entries: "list[tuple[str, bool]]", graph: bool) -> str:
+_MSL_DEPTH_OUT = "struct pkx_fout { float4 color [[color(0)]]; float depth [[depth(any)]]; };\n"
+
+
+def _msl_wrapper(entry: "tuple[str, bool, str]", ns: str, items: "list[_Item]",
+                 used: "dict[str, str]", slots: "dict[int, str]", graph: bool) -> str:
+    """The ``vertex`` or ``fragment`` function running ``entry`` in its stage."""
+    name, screen, stage = entry
+    varyings = _varyings(items, lambda s: _types(s, True))
+    args = ["constant BackgroundUniforms &u [[buffer(0)]]"]
+    if graph:
+        args.append("constant PassUniforms &p [[buffer(1)]]")
+    for slot, kind in sorted(slots.items()):
+        tex = "texture2d<float>" if kind == "sampler2D" else "texture3d<float>"
+        args += [f"{tex} pkx_t{slot} [[texture({slot})]]",
+                 f"sampler pkx_s{slot} [[sampler({slot})]]"]
+    init = [f"u.{n}" for _t, n in _UNIFORMS]
+    init += (["p.params", "p.target", "p.inputs"] if graph
+             else ["float4(0.0)", "float4(0.0)", "nullptr"])
+    for sampler in used:
+        slot = _sampler_slot(sampler)
+        init += [f"pkx_t{slot}", f"pkx_s{slot}"]
+    fn = stage_function(name, screen, stage)
+    if stage in ("vertex", "points"):
+        out = "pkx_vout_points" if stage == "points" else "pkx_vout"
+        init += ["{}" for d, *_ in varyings if d == "in"]
+        lines = [f"vertex {ns}::{out} {fn}(uint pkx_vid [[vertex_id]], "
+                 f"uint pkx_iid [[instance_id]], {', '.join(args)}) {{",
+                 f"    {ns}::Scene s{{{', '.join(init)}}};",
+                 "    s.pkx_point_size = 1.0;",
+                 f"    float4 pkx_p = s.{name}(int(pkx_vid), int(pkx_iid));",
+                 # GL's depth range is -w..w, Metal's 0..w.
+                 "    pkx_p.z = (pkx_p.z + pkx_p.w) * 0.5;"]
+        if not screen:
+            # GL writes an offscreen target bottom row first: what lands at
+            # pos.y there must land at pos.y here.
+            lines.append("    pkx_p.y = -pkx_p.y;")
+        lines += [f"    {ns}::{out} o;", "    o.pos = pkx_p;"]
+        lines += [f"    o.{n} = s.{n};" for d, _f, _t, n in varyings if d == "out"]
+        if stage == "points":
+            lines.append("    o.psize = s.pkx_point_size;")
+        lines += ["    return o;", "}"]
+        return "\n".join(lines)
+    if stage == "mesh":
+        init += [f"pkx_in.{n}" for d, _f, _t, n in varyings if d == "in"]
+        depth = "pkx_frag_depth" in _words(items, _reach(items, [name]))
+        ret = "pkx_fout" if depth else "float4"
+        lines = [f"fragment {ret} {fn}({ns}::pkx_fin pkx_in [[stage_in]], {', '.join(args)}) {{",
+                 f"    {ns}::Scene s{{{', '.join(init)}}};",
+                 "    s.pkx_frag_depth = pkx_in.pos.z;",
+                 f"    float4 pkx_c = s.{name}(float4(pkx_in.pos.xyz, 1.0));",
+                 "    return pkx_fout{pkx_c, s.pkx_frag_depth};" if depth
+                 else "    return pkx_c;", "}"]
+        return "\n".join(lines)
+    init += ["{}" for d, *_ in varyings if d == "in"]
+    call = "pos" if graph else "pos.xy"
+    return (f"fragment float4 {fn}(float4 pos [[position]], {', '.join(args)}) {{\n"
+            f"    {ns}::Scene s{{{', '.join(init)}}};\n"
+            f"    return s.{name}({call});\n}}")
+
+
+def msl_from_glsl(source: str, entries, graph: bool) -> str:
     """``source`` (``Shader.source_glsl``) as MSL to follow
-    :data:`~puikit.background.SHADER_PRELUDE`: a ``fragment`` function per
-    entry of ``entries`` ((name, draws to the screen)). ``graph``: the pass
-    form (entries take ``vec4 pos``; a shader with passes or textures), else
-    the single-pass form (``puikit_bg_fragment(vec2 pos)``).
+    :data:`~puikit.background.SHADER_PRELUDE`: a function per entry of
+    ``entries`` ((name, draws to the screen[, stage]), see :data:`STAGES`),
+    named by :func:`stage_function`. ``graph``: the pass form (entries take
+    ``vec4 pos``; a shader with passes or textures), else the single-pass form
+    (``puikit_bg_fragment(vec2 pos)``).
 
     Each namespace holds only the functions its entries reach, and the
     samplers those read: passes that read a 2D and a 3D texture at one slot
     (each binding only its own) then never meet in one ``Scene``."""
-    parts = [_MSL_HELPERS + _MSL_BITCAST_HELPERS]
+    parts = [_MSL_HELPERS + _MSL_BITCAST_HELPERS + _MSL_DEPTH_OUT]
     k = 0
-    for defines, names in _groups(source, entries):
+    for defines, group in _groups(source, entries):
         items = _front(source, defines, _MSL_RESERVED)
         samplers = {it.name: it.extra for it in items if it.kind == "sampler"}
         bodies: "dict[str, str]" = {}
@@ -550,13 +710,13 @@ def msl_from_glsl(source: str, entries: "list[tuple[str, bool]]", graph: bool) -
             elif it.kind == "directive" and re.match(r"#\s*define\s+(\w+)", it.text):
                 macro = re.match(r"#\s*define\s+(\w+)", it.text).group(1)
                 bodies[macro] = bodies.get(macro, "") + it.text
-        missing = [n for n in names if n not in bodies]
+        missing = [e[0] for e in group if e[0] not in bodies]
         if missing:
             raise ValueError(f"the source does not define {missing[0]}()")
         # Entries reading the same samplers share a namespace.
-        subgroups: "dict[tuple, tuple[set[str], list[str]]]" = {}
-        for entry in names:
-            reach = _reach(items, [entry])
+        subgroups: "dict[tuple, tuple[set[str], list]]" = {}
+        for entry in group:
+            reach = _reach(items, [entry[0]])
             words = set()
             for f in reach:
                 words.update(re.findall(r"\b\w+\b", bodies[f]))
@@ -576,23 +736,7 @@ def msl_from_glsl(source: str, entries: "list[tuple[str, bool]]", graph: bool) -
                     raise ValueError(f"slot {slot} holds both a 2D and a 3D sampler in one pass")
                 slots[slot] = kind
             for entry in sub_entries:
-                args = ["float4 pos [[position]]", "constant BackgroundUniforms &u [[buffer(0)]]"]
-                if graph:
-                    args.append("constant PassUniforms &p [[buffer(1)]]")
-                for slot, kind in sorted(slots.items()):
-                    tex = "texture2d<float>" if kind == "sampler2D" else "texture3d<float>"
-                    args += [f"{tex} pkx_t{slot} [[texture({slot})]]",
-                             f"sampler pkx_s{slot} [[sampler({slot})]]"]
-                init = [f"u.{n}" for _t, n in _UNIFORMS]
-                init += (["p.params", "p.target", "p.inputs"] if graph
-                         else ["float4(0.0)", "float4(0.0)", "nullptr"])
-                for name in used:
-                    slot = _sampler_slot(name)
-                    init += [f"pkx_t{slot}", f"pkx_s{slot}"]
-                call = "pos" if graph else "pos.xy"
-                parts.append(f"fragment float4 {entry}({', '.join(args)}) {{\n"
-                             f"    {ns}::Scene s{{{', '.join(init)}}};\n"
-                             f"    return s.{entry}({call});\n}}")
+                parts.append(_msl_wrapper(entry, ns, items, used, slots, graph))
     return "\n".join(parts) + "\n"
 
 
@@ -715,13 +859,65 @@ def _hlsl_struct_maker(name: str, body: str) -> str:
     return f"{name} pkx_make_{name}({params}) {{ {name} pkx_r; {sets} return pkx_r; }}"
 
 
-def _hlsl_group(source: str, defines: "dict[str, str]", entries: "list[str]", graph: bool) -> str:
+def _hlsl_wrapper(entry: "tuple[str, bool, str]", items: "list[_Item]", graph: bool) -> str:
+    """The ``vs`` or ``ps`` entry running ``entry`` in its stage."""
+    name, screen, stage = entry
+    fn = stage_function(name, screen, stage)
+    varyings = _varyings(items, lambda s: _types(s, False))
+    # Both stages' structs list the varyings sorted by name, so the semantics
+    # (and the registers) of one stage match the other's.
+    fields = ["float4 pos : SV_Position;"] + [
+        ("nointerpolation " if f else "") + f"{t} {n} : TEXCOORD{i};"
+        for i, (_d, f, t, n) in enumerate(varyings)]
+    struct = f"struct {fn}_io {{ {' '.join(fields)} }};"
+    if stage in ("vertex", "points"):
+        lines = [struct, f"{fn}_io {fn}(uint pkx_vid : SV_VertexID, uint pkx_iid : SV_InstanceID) {{",
+                 "    pkx_point_size = 1.0;"]
+        if stage == "points":
+            # Direct3D 11 rasterises a point as one pixel: each is drawn as a
+            # quad (two triangles, six vertices) gl_PointSize pixels across.
+            lines += ["    uint pkx_pt = pkx_vid / 6u, pkx_c = pkx_vid - pkx_pt * 6u;",
+                      f"    float4 pkx_p = pkx_entry_{name}(int(pkx_pt), int(pkx_iid));",
+                      "    float2 pkx_k = float2((pkx_c == 1u || pkx_c == 4u || pkx_c == 5u) ? 1.0 : -1.0,"
+                      " (pkx_c == 2u || pkx_c == 3u || pkx_c == 5u) ? 1.0 : -1.0);",
+                      "    pkx_p.xy += pkx_k * pkx_point_size / max(pass_target.xy, float2(1.0, 1.0)) * pkx_p.w;"]
+        else:
+            lines.append(f"    float4 pkx_p = pkx_entry_{name}(int(pkx_vid), int(pkx_iid));")
+        # GL's depth range is -w..w, Direct3D's 0..w; GL writes an offscreen
+        # target bottom row first.
+        lines.append("    pkx_p.z = (pkx_p.z + pkx_p.w) * 0.5;")
+        if not screen:
+            lines.append("    pkx_p.y = -pkx_p.y;")
+        lines += [f"    {fn}_io o;", "    o.pos = pkx_p;"]
+        lines += [f"    o.{n} = {n};" for _d, _f, _t, n in varyings]
+        lines += ["    return o;", "}"]
+        return "\n".join(lines)
+    if stage == "mesh":
+        depth = "pkx_frag_depth" in _words(items, _reach(items, [name]))
+        args = f"{fn}_io pkx_in" + (", out float pkx_depth : SV_Depth" if depth else "")
+        lines = [struct, f"float4 {fn}({args}) : SV_Target {{"]
+        lines += [f"    {n} = pkx_in.{n};" for d, _f, _t, n in varyings if d == "in"]
+        lines += ["    pkx_frag_depth = pkx_in.pos.z;",
+                  f"    float4 pkx_c = pkx_entry_{name}(float4(pkx_in.pos.xyz, 1.0));"]
+        if depth:
+            lines.append("    pkx_depth = pkx_frag_depth;")
+        lines += ["    return pkx_c;", "}"]
+        return "\n".join(lines)
+    call = "pos" if graph else "pos.xy"
+    return (f"float4 {fn}(float4 pos : SV_Position) : SV_Target {{ "
+            f"return pkx_entry_{name}({call}); }}")
+
+
+def _hlsl_group(source: str, defines: "dict[str, str]", entries: "list[tuple[str, bool, str]]",
+                graph: bool) -> str:
     items = _front(source, defines, _HLSL_RESERVED)
     structs = [it.name for it in items if it.kind == "struct"]
     typenames = _typenames(structs)
     samplers = {it.name: it.extra for it in items if it.kind == "sampler"}
+    names = {e[0] for e in entries}
     out = [_hlsl_helpers()]
     out += [f"#define {k} {v}" for k, v in defines.items()]
+    out.append("static float pkx_frag_depth; static float pkx_point_size;")
     for it in items:
         if it.kind == "directive":
             out.append(_hlsl_expr(it.text, structs, samplers)
@@ -741,7 +937,8 @@ def _hlsl_group(source: str, defines: "dict[str, str]", entries: "list[str]", gr
             text = _hlsl_array_init(_hlsl_expr(it.text, structs, {}), typenames)
             out.append("static " + text)
         elif it.kind == "varying":
-            raise ValueError("varyings (geometry passes) do not translate to HLSL yet")
+            _d, _f, typ, vars_ = it.extra
+            out.append(f"static {_types(typ, False)} {', '.join(vars_)};")
         elif it.kind == "global":
             text = _hlsl_array_init(_hlsl_expr(it.text, structs, samplers), typenames)
             out.append("static " + text)
@@ -760,25 +957,25 @@ def _hlsl_group(source: str, defines: "dict[str, str]", entries: "list[str]", gr
                     new_params.append(_types(p, False))
             body = ("(" + rest)[end:]
             name = it.name
-            if name in entries:
+            if name in names:
                 head = head[:head.rindex(name)] + "pkx_entry_" + name
             body = _hlsl_array_init(_hlsl_expr(body, structs, local), typenames)
             out.append(f"{_types(head, False)}({', '.join(new_params)}){body}")
     for entry in entries:
-        call = "pos" if graph else "pos.xy"
-        out.append(f"float4 {entry}(float4 pos : SV_Position) : SV_Target {{ "
-                   f"return pkx_entry_{entry}({call}); }}")
+        out.append(_hlsl_wrapper(entry, items, graph))
     return "\n".join(out) + "\n"
 
 
-def hlsl_from_glsl(source: str, entries: "list[tuple[str, bool]]", graph: bool) -> "dict[str, str]":
+def hlsl_from_glsl(source: str, entries, graph: bool) -> "dict[str, str]":
     """``source`` (``Shader.source_glsl``) as HLSL to follow the Direct3D
-    ``HLSL_PRELUDE``: {entry: program}, entries sharing a program when their
-    preprocessed source is the same. ``entries`` and ``graph`` as for
-    :func:`msl_from_glsl`."""
+    ``HLSL_PRELUDE``: {function: program}, keyed by :func:`stage_function`
+    (an entry's own name for a full-screen pass), entries sharing a program
+    when their preprocessed source is the same. ``entries`` and ``graph`` as
+    for :func:`msl_from_glsl`; a vertex stage's function compiles as a vertex
+    shader."""
     out: "dict[str, str]" = {}
-    for defines, names in _groups(source, entries):
-        text = _hlsl_group(source, defines, names, graph)
-        for name in names:
-            out[name] = text
+    for defines, group in _groups(source, entries):
+        text = _hlsl_group(source, defines, group, graph)
+        for entry in group:
+            out[stage_function(*entry)] = text
     return out

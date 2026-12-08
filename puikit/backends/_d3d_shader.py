@@ -1,12 +1,14 @@
 """GPU renderer for the :class:`~puikit.background.Shader` background kind on
 Windows — the twin of macOS's ``_metal.py``, using Direct3D 11 + HLSL.
 
-Like the Metal path it is deliberately minimal and geometry-free: the vertex stage
+Like the Metal path it is deliberately minimal: the vertex stage
 (:data:`HLSL_PRELUDE`) covers the viewport with one triangle from ``SV_VertexID``,
-so every frame is a single three-vertex ``Draw`` and all the work is the app's
+so a pass is a single three-vertex ``Draw`` and all the work is the app's
 fragment (pixel) function. The only per-frame CPU cost is writing the small
-constant buffer, so a shader background costs the same whether it draws ten
-particles or a million.
+constant buffers. A geometry pass (``Pass.vertex``, @preview) brings its own
+vertex shader instead and draws instanced with no vertex buffer, under a blend
+state, a depth buffer and a topology of its own, which are put back after it
+(``points`` as quads: Direct3D 11 has no point size; docs/backgrounds.md 3.7).
 
 Two design points differ from Metal, both forced by the platform:
 
@@ -140,8 +142,11 @@ _IDX_DEV_CREATE_TEXTURE2D = 5
 _IDX_DEV_CREATE_TEXTURE3D = 6
 _IDX_DEV_CREATE_SHADER_RESOURCE_VIEW = 7
 _IDX_DEV_CREATE_RENDER_TARGET_VIEW = 9
+_IDX_DEV_CREATE_DEPTH_STENCIL_VIEW = 10
 _IDX_DEV_CREATE_VERTEX_SHADER = 12
 _IDX_DEV_CREATE_PIXEL_SHADER = 15
+_IDX_DEV_CREATE_BLEND_STATE = 20
+_IDX_DEV_CREATE_DEPTH_STENCIL_STATE = 21
 _IDX_DEV_CREATE_RASTERIZER_STATE = 22
 _IDX_DEV_CREATE_SAMPLER_STATE = 23
 _IDX_DEV_GET_IMMEDIATE_CONTEXT = 40
@@ -156,13 +161,19 @@ _IDX_CTX_MAP = 14
 _IDX_CTX_UNMAP = 15
 _IDX_CTX_PS_SET_CONSTANT_BUFFERS = 16
 _IDX_CTX_IA_SET_INPUT_LAYOUT = 17
+_IDX_CTX_DRAW_INSTANCED = 21
 _IDX_CTX_IA_SET_PRIMITIVE_TOPOLOGY = 24
+_IDX_CTX_VS_SET_SHADER_RESOURCES = 25
+_IDX_CTX_VS_SET_SAMPLERS = 26
 _IDX_CTX_OM_SET_RENDER_TARGETS = 33
+_IDX_CTX_OM_SET_BLEND_STATE = 35
+_IDX_CTX_OM_SET_DEPTH_STENCIL_STATE = 36
 _IDX_CTX_RS_SET_STATE = 43
 _IDX_CTX_RS_SET_VIEWPORTS = 44
 _IDX_CTX_COPY_RESOURCE = 47
 _IDX_CTX_UPDATE_SUBRESOURCE = 48
 _IDX_CTX_CLEAR_RENDER_TARGET_VIEW = 50
+_IDX_CTX_CLEAR_DEPTH_STENCIL_VIEW = 53
 _IDX_CTX_GENERATE_MIPS = 54
 # ID3DBlob (IUnknown[0-2], then):
 _IDX_BLOB_GET_BUFFER_POINTER = 3
@@ -185,6 +196,29 @@ _ADDRESS = {"repeat": 1, "clamp": 3}   # D3D11_TEXTURE_ADDRESS_WRAP / _CLAMP
 _COMPARISON_NEVER = 1
 _FLOAT32_MAX = 3.402823466e38
 _RTV_DIMENSION_TEXTURE3D = 8
+_BIND_DEPTH_STENCIL = 0x40
+_DEPTH_FORMAT = 40           # DXGI_FORMAT_D32_FLOAT, beside a target with Target.depth
+_CLEAR_DEPTH = 1
+_COMPARISON_LESS = 2
+_COMPARISON_ALWAYS = 8
+_STENCIL_OP_KEEP = 1
+
+#: ``Pass.primitive`` as D3D11_PRIMITIVE_TOPOLOGY. ``points`` is drawn as a
+#: triangle list: Direct3D 11 rasterises a point as one pixel, so the
+#: translation's vertex stage makes each a quad of six vertices.
+_POINTLIST = 1
+_TOPOLOGIES = {"points": _TRIANGLELIST, "lines": 2, "line_strip": 3,
+               "triangles": _TRIANGLELIST, "triangle_strip": 5}
+
+#: ``Pass.blend`` as (rgb op, rgb source, rgb destination, alpha op, alpha
+#: source, alpha destination): D3D11_BLEND_OP Add 1 / Max 5, D3D11_BLEND Zero 1
+#: / One 2 / InvSrcAlpha 6 (see _metal.BLENDS).
+_BLENDS = {
+    "over": (1, 2, 6, 1, 1, 2),
+    "add": (1, 2, 2, 1, 1, 2),
+    "max": (5, 2, 2, 5, 2, 2),
+    "add_max": (1, 2, 2, 5, 2, 2),
+}
 
 
 class _D3D11_BUFFER_DESC(ctypes.Structure):
@@ -277,6 +311,49 @@ class _D3D11_SAMPLER_DESC(ctypes.Structure):
         ("BorderColor", ctypes.c_float * 4),
         ("MinLOD", ctypes.c_float),
         ("MaxLOD", ctypes.c_float),
+    ]
+
+
+class _D3D11_RENDER_TARGET_BLEND_DESC(ctypes.Structure):
+    _fields_ = [
+        ("BlendEnable", wintypes.BOOL),
+        ("SrcBlend", ctypes.c_uint32),
+        ("DestBlend", ctypes.c_uint32),
+        ("BlendOp", ctypes.c_uint32),
+        ("SrcBlendAlpha", ctypes.c_uint32),
+        ("DestBlendAlpha", ctypes.c_uint32),
+        ("BlendOpAlpha", ctypes.c_uint32),
+        ("RenderTargetWriteMask", ctypes.c_uint8),
+    ]
+
+
+class _D3D11_BLEND_DESC(ctypes.Structure):
+    _fields_ = [
+        ("AlphaToCoverageEnable", wintypes.BOOL),
+        ("IndependentBlendEnable", wintypes.BOOL),
+        ("RenderTarget", _D3D11_RENDER_TARGET_BLEND_DESC * 8),
+    ]
+
+
+class _D3D11_DEPTH_STENCILOP_DESC(ctypes.Structure):
+    _fields_ = [
+        ("StencilFailOp", ctypes.c_uint32),
+        ("StencilDepthFailOp", ctypes.c_uint32),
+        ("StencilPassOp", ctypes.c_uint32),
+        ("StencilFunc", ctypes.c_uint32),
+    ]
+
+
+class _D3D11_DEPTH_STENCIL_DESC(ctypes.Structure):
+    _fields_ = [
+        ("DepthEnable", wintypes.BOOL),
+        ("DepthWriteMask", ctypes.c_uint32),
+        ("DepthFunc", ctypes.c_uint32),
+        ("StencilEnable", wintypes.BOOL),
+        ("StencilReadMask", ctypes.c_uint8),
+        ("StencilWriteMask", ctypes.c_uint8),
+        ("FrontFace", _D3D11_DEPTH_STENCILOP_DESC),
+        ("BackFace", _D3D11_DEPTH_STENCILOP_DESC),
     ]
 
 
@@ -418,6 +495,13 @@ def _compile_all(jobs: list) -> "list[tuple[bytes | None, str]]":
         return list(pool.map(lambda job: compile_cached(*job), jobs))
 
 
+def _release_target(entry: tuple) -> None:
+    """Release a target's (texture, rtv, srv, extent, depth texture, dsv)."""
+    for obj in (*entry[:3], *entry[4:]):
+        if obj is not None:
+            obj.release()
+
+
 class D3DShaderBackground:
     """Compiles one HLSL shader and draws it into an offscreen texture.
 
@@ -457,6 +541,12 @@ class D3DShaderBackground:
         # constant buffer; None when there is nothing to draw.
         self._plan: "_bg_graph.Plan | None" = None
         self._pixel: "dict[str, ComPtr]" = {}
+        # Geometry passes (Pass.vertex): a vertex shader per vertex function,
+        # and the blend and depth states they draw with, made as first needed.
+        self._vertex: "dict[str, ComPtr]" = {}
+        self._translated = False            # functions named as _glsl_dialects names them
+        self._blend_states: "dict[str, ComPtr]" = {}
+        self._depth_states: "dict[bool, ComPtr]" = {}
         self._pass_cb: ComPtr | None = None
         # Targets as (texture, rtv-or-None, srv, extent): absolute ones live as
         # long as the graph, drawable-sized ones are rebuilt on resize. A 3D
@@ -539,6 +629,9 @@ class D3DShaderBackground:
             self._event.release()
             self._event = None
         self._release_textures()
+        for state in (*self._blend_states.values(), *self._depth_states.values()):
+            state.release()
+        self._blend_states, self._depth_states = {}, {}
         for attr in ("_target_sampler", "_pass_cb"):
             obj = getattr(self, attr)
             if obj is not None:
@@ -606,9 +699,18 @@ class D3DShaderBackground:
             self._error = plan.error
             return False
         sources = shader.hlsl_sources() or {}
+        translated = not getattr(shader, "source_hlsl", None)
+        fragments, vertices = set(), set()
+        for step in plan.once + plan.frame:
+            vertex, fragment = _bg_graph.functions(step, translated)
+            fragments.add(fragment)
+            if vertex:
+                vertices.add(vertex)
         jobs = [(HLSL_PRELUDE, "puikit_bg_vertex", "vs_4_0")] + [
-            (HLSL_PRELUDE + "\n" + sources.get(entry, ""), entry, "ps_4_0")
-            for entry in sorted({e for e, _f in plan.entries})]
+            (HLSL_PRELUDE + "\n" + sources.get(name, ""), name, "ps_4_0")
+            for name in sorted(fragments)] + [
+            (HLSL_PRELUDE + "\n" + sources.get(name, ""), name, "vs_4_0")
+            for name in sorted(vertices)]
         codes = [cached_bytecode(*job) for job in jobs]
         if all(c is not None for c in codes):
             return self._adopt(shader, plan, jobs, [(c, "") for c in codes])
@@ -652,7 +754,9 @@ class D3DShaderBackground:
     def _adopt(self, shader: Any, plan: Any, jobs: list,
                results: "list[tuple[bytes | None, str]]") -> bool:
         """Create the GPU objects for compiled ``results`` (one per job: the
-        vertex shader, then a pixel shader per entry) and make ``plan`` current."""
+        full-screen vertex shader, then a pixel shader per fragment function and
+        a vertex shader per geometry pass's vertex function) and make ``plan``
+        current."""
         for (_src, entry, _target), (code, err) in zip(jobs, results):
             if code is None:
                 self._error = err or f"could not compile {entry}"
@@ -664,13 +768,17 @@ class D3DShaderBackground:
             if self._vs is None:
                 self._error = "CreateVertexShader failed"
                 return False
-        for (_src, entry, _target), (code, _err) in zip(jobs[1:], results[1:]):
-            ps = self._create_shader(_IDX_DEV_CREATE_PIXEL_SHADER, code)
-            if ps is None:
-                self._error = f"CreatePixelShader failed for {entry}"
+        for (_src, entry, target), (code, _err) in zip(jobs[1:], results[1:]):
+            vertex = target.startswith("vs")
+            made = self._create_shader(_IDX_DEV_CREATE_VERTEX_SHADER if vertex
+                                       else _IDX_DEV_CREATE_PIXEL_SHADER, code)
+            if made is None:
+                kind = "Vertex" if vertex else "Pixel"
+                self._error = f"Create{kind}Shader failed for {entry}"
                 self._release_graph()
                 return False
-            self._pixel[entry] = ps
+            (self._vertex if vertex else self._pixel)[entry] = made
+        self._translated = not getattr(shader, "source_hlsl", None)
         if self._pass_cb is None:
             self._pass_cb = self._create_cbuffer(_bg_graph.PASS_UNIFORM_BYTES)
         if plan.targets and self._target_sampler is None:
@@ -695,14 +803,12 @@ class D3DShaderBackground:
 
     def _release_graph(self) -> None:
         """Drop the pixel shaders and targets of the current graph."""
-        for ps in self._pixel.values():
-            ps.release()
-        self._pixel = {}
+        for shader in (*self._pixel.values(), *self._vertex.values()):
+            shader.release()
+        self._pixel, self._vertex = {}, {}
         for targets in (self._fixed, self._sized):
             for entry in targets.values():
-                for obj in entry[:3]:
-                    if obj is not None:
-                        obj.release()
+                _release_target(entry)
         self._fixed, self._sized, self._sized_for = {}, {}, (0, 0)
         self._plan = None
         self._bake_work, self._bake_next = [], 0
@@ -746,7 +852,21 @@ class D3DShaderBackground:
                 if obj is not None:
                     obj.release()
             return None
-        return (tex, rtv, srv, (width, height, depth))
+        dtex = dsv = None
+        if getattr(target, "depth", False) and not target.is_3d:
+            # The depth buffer of a geometry pass (Target.depth).
+            dtex = self._create_texture(_D3D11_TEXTURE2D_DESC(
+                Width=width, Height=height, MipLevels=1, ArraySize=1, Format=_DEPTH_FORMAT,
+                SampleDesc=native.DXGI_SAMPLE_DESC(1, 0), Usage=_USAGE_DEFAULT,
+                BindFlags=_BIND_DEPTH_STENCIL, CPUAccessFlags=0, MiscFlags=0))
+            dsv = None if dtex is None else self._create_view(_IDX_DEV_CREATE_DEPTH_STENCIL_VIEW,
+                                                              dtex)
+            if dsv is None:
+                for obj in (dtex, srv, rtv, tex):
+                    if obj is not None:
+                        obj.release()
+                return None
+        return (tex, rtv, srv, (width, height, depth), dtex, dsv)
 
     def _slice_view(self, tex: ComPtr, fmt: str, z: int) -> "ComPtr | None":
         """A render-target view of slice ``z`` of a 3D target."""
@@ -765,9 +885,7 @@ class D3DShaderBackground:
         if self._sized_for == (width, height):
             return True
         for entry in self._sized.values():
-            for obj in entry[:3]:
-                if obj is not None:
-                    obj.release()
+            _release_target(entry)
         self._sized = {}
         for j, target in enumerate(self._plan.targets):
             if target.size is None:
@@ -828,13 +946,71 @@ class D3DShaderBackground:
                 used = self._in_use(i, entry[3])
                 extents.append((*used, used[0] / entry[3][0] if entry[3][0] else 1.0))
         self._write(self._pass_cb, _bg_graph.pass_uniforms(step, size, slice_, extents))
-        self._target(rtv, size[0], size[1])
-        self._bind_textures(views, samplers)
-        self._draw(self._vs, self._pixel[step.entry], self._cbuffer, 0, self._pass_cb)
-        self._unbind_textures(len(views))
+        dsv = None
+        if step.output is not None and size[2] <= 1:
+            dsv = self._target_entry(step.output)[5]
+        self._target(rtv, size[0], size[1], dsv)
+        if step.clear:
+            zero = (ctypes.c_float * 4)()
+            self._ctx.call(_IDX_CTX_CLEAR_RENDER_TARGET_VIEW, None,
+                           [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)], rtv.addr, zero)
+            if dsv is not None:
+                self._ctx.call(_IDX_CTX_CLEAR_DEPTH_STENCIL_VIEW, None,
+                               [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_float, ctypes.c_uint8],
+                               dsv.addr, _CLEAR_DEPTH, 1.0, 0)
+        if dsv is not None:
+            state = self._depth_state(step.depth)
+            self._ctx.call(_IDX_CTX_OM_SET_DEPTH_STENCIL_STATE, None,
+                           [ctypes.c_void_p, ctypes.c_uint32], state.addr if state else None, 0)
+        self._bind_textures(views, samplers, vertex=bool(step.vertex))
+        if step.vertex:
+            self._draw_mesh(step)
+        else:
+            self._draw(self._vs, self._pixel[step.entry], self._cbuffer, 0, self._pass_cb)
+        self._unbind_textures(len(views), vertex=bool(step.vertex))
+        if dsv is not None:
+            self._ctx.call(_IDX_CTX_OM_SET_DEPTH_STENCIL_STATE, None,
+                           [ctypes.c_void_p, ctypes.c_uint32], None, 0)
         self._ctx.call(_IDX_CTX_OM_SET_RENDER_TARGETS, None,
                        [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p],
                        0, None, None)
+
+    def _draw_mesh(self, step: Any) -> None:
+        """A geometry pass's draw: its vertex shader over ``vertices`` x
+        ``instances`` with no vertex buffer, its primitive and blend; the
+        state every pass shares is put back after."""
+        ctx = self._ctx
+        vertex, fragment = _bg_graph.functions(step, self._translated)
+        quads = step.primitive == "points" and self._translated
+        count = step.vertices * (6 if quads else 1)
+        # Native HLSL draws its points as Direct3D does: one pixel each.
+        topology = _POINTLIST if step.primitive == "points" and not quads else (
+            _TOPOLOGIES[step.primitive])
+        ctx.call(_IDX_CTX_IA_SET_PRIMITIVE_TOPOLOGY, None, [ctypes.c_uint32], topology)
+        blend = self._blend_state(step.blend)
+        if blend is not None:
+            ctx.call(_IDX_CTX_OM_SET_BLEND_STATE, None,
+                     [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+                     blend.addr, None, 0xFFFFFFFF)
+        ctx.call(_IDX_CTX_VS_SET_SHADER, None,
+                 [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+                 self._vertex[vertex].addr, None, 0)
+        ctx.call(_IDX_CTX_PS_SET_SHADER, None,
+                 [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32],
+                 self._pixel[fragment].addr, None, 0)
+        cbs = (ctypes.c_void_p * 2)(self._cbuffer.addr, self._pass_cb.addr)
+        for index in (_IDX_CTX_VS_SET_CONSTANT_BUFFERS, _IDX_CTX_PS_SET_CONSTANT_BUFFERS):
+            ctx.call(index, None,
+                     [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)],
+                     0, 2, cbs)
+        if count > 0 and step.instances > 0:
+            ctx.call(_IDX_CTX_DRAW_INSTANCED, None,
+                     [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32],
+                     count, step.instances, 0, 0)
+        ctx.call(_IDX_CTX_IA_SET_PRIMITIVE_TOPOLOGY, None, [ctypes.c_uint32], _TRIANGLELIST)
+        if blend is not None:
+            ctx.call(_IDX_CTX_OM_SET_BLEND_STATE, None,
+                     [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32], None, None, 0xFFFFFFFF)
 
     # --- rendering ---------------------------------------------------------
 
@@ -931,14 +1107,15 @@ class D3DShaderBackground:
 
     def render_pixels(self, width: int, height: int, elapsed: float,
                       fade: float = 1.0, seed: float = 0.0, seed_prev: float | None = None,
-                      seed_mix: float = 1.0, pixel_scale: float = 1.0) -> "bytearray | None":
+                      seed_mix: float = 1.0, pixel_scale: float = 1.0,
+                      fraction: float = 1.0) -> "bytearray | None":
         """Render one frame and read it back as BGRA bytes (top row first). The
         window-free path used by the tests; copies the render texture into a
         staging texture, maps it, and returns a tightly-packed ``width*height*4``
-        buffer."""
+        buffer. ``fraction`` as for :meth:`render_to_texture`."""
         tex = self.render_to_texture(width, height, elapsed, fade, block=True, seed=seed,
                                      seed_prev=seed_prev, seed_mix=seed_mix,
-                                     pixel_scale=pixel_scale)
+                                     pixel_scale=pixel_scale, fraction=fraction)
         if tex is None:
             return None
         width, height = max(1, int(width)), max(1, int(height))
@@ -979,36 +1156,41 @@ class D3DShaderBackground:
 
     # --- passes ------------------------------------------------------------
 
-    def _target(self, rtv: ComPtr, width: int, height: int) -> None:
+    def _target(self, rtv: ComPtr, width: int, height: int, dsv: "ComPtr | None" = None) -> None:
         rtvs = (ctypes.c_void_p * 1)(rtv.addr)
         self._ctx.call(_IDX_CTX_OM_SET_RENDER_TARGETS, None,
                        [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p],
-                       1, rtvs, None)
+                       1, rtvs, dsv.addr if dsv is not None else None)
         vp = _D3D11_VIEWPORT(0.0, 0.0, float(width), float(height), 0.0, 1.0)
         self._ctx.call(_IDX_CTX_RS_SET_VIEWPORTS, None,
                        [ctypes.c_uint32, ctypes.POINTER(_D3D11_VIEWPORT)], 1, ctypes.byref(vp))
 
-    def _bind_textures(self, views: "list[ComPtr]", samplers: "list[ComPtr]") -> None:
+    def _bind_textures(self, views: "list[ComPtr]", samplers: "list[ComPtr]",
+                       vertex: bool = False) -> None:
+        """Bind a pass's inputs from slot 0, for its vertex stage too when it
+        has one of its own (a geometry pass may read them there)."""
+        args = [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
         if views:
             arr = (ctypes.c_void_p * len(views))(*[v.addr for v in views])
-            self._ctx.call(_IDX_CTX_PS_SET_SHADER_RESOURCES, None,
-                           [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)],
-                           0, len(views), arr)
+            self._ctx.call(_IDX_CTX_PS_SET_SHADER_RESOURCES, None, args, 0, len(views), arr)
+            if vertex:
+                self._ctx.call(_IDX_CTX_VS_SET_SHADER_RESOURCES, None, args, 0, len(views), arr)
         if samplers:
             arr = (ctypes.c_void_p * len(samplers))(*[s.addr for s in samplers])
-            self._ctx.call(_IDX_CTX_PS_SET_SAMPLERS, None,
-                           [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)],
-                           0, len(samplers), arr)
+            self._ctx.call(_IDX_CTX_PS_SET_SAMPLERS, None, args, 0, len(samplers), arr)
+            if vertex:
+                self._ctx.call(_IDX_CTX_VS_SET_SAMPLERS, None, args, 0, len(samplers), arr)
 
-    def _unbind_textures(self, count: int) -> None:
+    def _unbind_textures(self, count: int, vertex: bool = False) -> None:
         """Clear the shader-resource slots a pass used. D3D11 refuses to bind a
         texture as a render target while it is still bound for reading, so a
         target read by one pass must be released before the next writes it."""
         if count:
             arr = (ctypes.c_void_p * count)()
-            self._ctx.call(_IDX_CTX_PS_SET_SHADER_RESOURCES, None,
-                           [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)],
-                           0, count, arr)
+            args = [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+            self._ctx.call(_IDX_CTX_PS_SET_SHADER_RESOURCES, None, args, 0, count, arr)
+            if vertex:
+                self._ctx.call(_IDX_CTX_VS_SET_SHADER_RESOURCES, None, args, 0, count, arr)
 
     def _draw(self, vs: ComPtr, ps: ComPtr, cbuffer: ComPtr, slot: int,
               extra: "ComPtr | None" = None) -> None:
@@ -1188,6 +1370,46 @@ class D3DShaderBackground:
                                [ctypes.POINTER(_D3D11_RASTERIZER_DESC), ctypes.POINTER(ctypes.c_void_p)],
                                ctypes.byref(desc), ctypes.byref(out))
         return ComPtr(out.value or 0) if hresult_ok(hr) else None
+
+    def _blend_state(self, blend: str) -> "ComPtr | None":
+        """The blend state of a geometry pass's ``blend`` (None: replace, the
+        default state)."""
+        if blend not in _BLENDS:
+            return None
+        if blend not in self._blend_states:
+            rgb_op, rgb_src, rgb_dst, a_op, a_src, a_dst = _BLENDS[blend]
+            desc = _D3D11_BLEND_DESC(AlphaToCoverageEnable=False, IndependentBlendEnable=False)
+            desc.RenderTarget[0] = _D3D11_RENDER_TARGET_BLEND_DESC(
+                True, rgb_src, rgb_dst, rgb_op, a_src, a_dst, a_op, 0xF)
+            out = ctypes.c_void_p()
+            hr = self._device.call(_IDX_DEV_CREATE_BLEND_STATE, ctypes.c_int32,
+                                   [ctypes.POINTER(_D3D11_BLEND_DESC),
+                                    ctypes.POINTER(ctypes.c_void_p)],
+                                   ctypes.byref(desc), ctypes.byref(out))
+            if not hresult_ok(hr):
+                return None
+            self._blend_states[blend] = ComPtr(out.value or 0)
+        return self._blend_states[blend]
+
+    def _depth_state(self, test: bool) -> "ComPtr | None":
+        """Less-than with writes (``Pass.depth``), or neither."""
+        if test not in self._depth_states:
+            keep = _D3D11_DEPTH_STENCILOP_DESC(_STENCIL_OP_KEEP, _STENCIL_OP_KEEP,
+                                               _STENCIL_OP_KEEP, _COMPARISON_ALWAYS)
+            desc = _D3D11_DEPTH_STENCIL_DESC(
+                DepthEnable=test, DepthWriteMask=1 if test else 0,
+                DepthFunc=_COMPARISON_LESS if test else _COMPARISON_ALWAYS,
+                StencilEnable=False, StencilReadMask=0xFF, StencilWriteMask=0xFF,
+                FrontFace=keep, BackFace=keep)
+            out = ctypes.c_void_p()
+            hr = self._device.call(_IDX_DEV_CREATE_DEPTH_STENCIL_STATE, ctypes.c_int32,
+                                   [ctypes.POINTER(_D3D11_DEPTH_STENCIL_DESC),
+                                    ctypes.POINTER(ctypes.c_void_p)],
+                                   ctypes.byref(desc), ctypes.byref(out))
+            if not hresult_ok(hr):
+                return None
+            self._depth_states[test] = ComPtr(out.value or 0)
+        return self._depth_states[test]
 
     def _create_shader(self, index: int, bytecode: bytes) -> "ComPtr | None":
         out = ctypes.c_void_p()
