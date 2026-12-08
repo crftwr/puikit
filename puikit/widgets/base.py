@@ -23,6 +23,21 @@ from ..text import display_width
 CONTROL_HEIGHT = 1.5
 
 
+def tap_pitch(ctx: Any, height: float) -> float:
+    """``height`` - a row's or a control's own, in base units - raised to the
+    least a finger can tap where the screen is touched (``ctx.tap_height``, a
+    DrawContext or a LayoutContext; 0.0 elsewhere, which leaves it as is)."""
+    return max(height, float(getattr(ctx, "tap_height", 0.0) or 0.0))
+
+
+def control_height(ctx: Any) -> float:
+    """A single-line control's height on pixels (field, button, menu item):
+    :data:`CONTROL_HEIGHT`, or the tap height on a touch screen where that is
+    taller. A character grid keeps one cell - the caller's branch, as
+    before."""
+    return tap_pitch(ctx, CONTROL_HEIGHT)
+
+
 def selected_row_style(
     base: Style, theme: Any, focused: bool, vector: bool = False
 ) -> Style:

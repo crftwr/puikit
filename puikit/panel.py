@@ -67,7 +67,8 @@ def fold_font(style: Style, caps: CapabilityProfile) -> Style:
     return replace(style, attr=attr, font=font)
 
 
-def _layout_context(backend: Backend, caps: CapabilityProfile | None = None) -> "Any":
+def _layout_context(backend: Backend, caps: CapabilityProfile | None = None,
+                    panel: "Panel | None" = None) -> "Any":
     """The LayoutContext for ``backend``: its base unit, the base-unit vs pixel
     rules, and its measurers behind the same font fold a draw applies. The one
     place one is built — the Panel's top-level layout, ``Panel.layout_context``
@@ -93,7 +94,19 @@ def _layout_context(backend: Backend, caps: CapabilityProfile | None = None) -> 
         font_size=backend.measure_font_size,
         vector_shapes=caps.supports("vector_shapes"),
         images=caps.supports("images"),
+        tap_height=_tap_height(backend, caps, panel),
     )
+
+
+def _tap_height(backend: Backend, caps: CapabilityProfile, panel: "Panel | None" = None) -> float:
+    """``backend.tap_height`` where the screen is touched and laid out in
+    pixels; 0.0 elsewhere (a character grid keeps one cell per row) and in
+    a window its app does not size for a finger (``Panel.tap_targets``)."""
+    if not (caps.supports("touch") and caps.supports("pixel_layout")):
+        return 0.0
+    if panel is not None and not getattr(panel, "tap_targets", True):
+        return 0.0
+    return float(getattr(backend, "tap_height", 0.0) or 0.0)
 
 # Checkbox / radio mark box side as a fraction of min(line_height, 2*advance).
 # >1.0 makes the mark a touch larger than a single base-unit cell, so widgets
@@ -669,6 +682,15 @@ class DrawContext:
         return self._caps.supports("vector_shapes")
 
     @property
+    def tap_height(self) -> float:
+        """The least height, in base units, of a part a finger taps (a row, a
+        menu item, a button) - ``Backend.tap_height`` on a touch screen laid
+        out in pixels, 0.0 everywhere else. Read it through
+        ``widgets.base.control_height`` / ``tap_pitch``, which keep a widget's
+        own height where it is taller."""
+        return _tap_height(self._backend, self._caps, self._panel)
+
+    @property
     def colored_underlines(self) -> bool:
         """True when an underline's rule can take a color of its own
         (``Style.underline_color``) rather than inking in ``fg``. True on the
@@ -944,7 +966,7 @@ class DrawContext:
         with the same base unit-vs-pixel rules the Panel uses for the top level,
         or measure a child the way it will draw. Capability resolution stays
         here, not in the widget."""
-        return _layout_context(self._backend, self._caps)
+        return _layout_context(self._backend, self._caps, self._panel)
 
     def line_height(self, style: Style = DEFAULT_STYLE) -> float:
         """Row pitch of ``style``'s font in this pane's unit: one base unit for
@@ -2102,6 +2124,12 @@ class Panel:
     def __init__(self, backend: Backend, theme: Theme | None = None,
                  window: Any | None = None):
         self.backend = backend
+        #: Whether this window's rows, menu items and controls are sized for a
+        #: finger on a touch screen (``tap_height``). An app clears it on a
+        #: window the user mostly looks at - the top screen of a two-screen
+        #: handheld whose touch controls are on the bottom one - to keep its
+        #: denser layout. Takes effect at the next layout.
+        self.tap_targets: bool = True
         # Secondary-window binding (capability "multi_window"): when set, this
         # Panel renders into that WindowHandle and receives its events. None
         # (the default) binds to the backend's main window, exactly as before.
@@ -2554,7 +2582,14 @@ class Panel:
         resolves with and what a draw's ``ctx.layout_context()`` returns — for
         measuring outside a draw: sizing a layer to its content before
         ``push_layer``, say, through the content's own ``measure``."""
-        return _layout_context(self.backend)
+        return _layout_context(self.backend, panel=self)
+
+    @property
+    def tap_height(self) -> float:
+        """The least height of a part a finger taps, in base units, for sizing
+        outside a draw (a popup before it is pushed): ``DrawContext.tap_height``
+        as this Panel's backend has it."""
+        return _tap_height(self.backend, self.backend.capabilities, self)
 
     def _layer_rect(self, hints: dict[str, Any]) -> Rect:
         # Center within the backend's exact (fractional) base unit extent, dividing
@@ -4024,15 +4059,17 @@ class Panel:
         if self.backend.capabilities.supports("native_menus"):
             self.backend.popup_menu(menu, x, y, on_done)
             return
-        from .widgets.menu import MenuPopup, fit_popup, popup_geometry
+        from .widgets.menu import MenuPopup, fit_popup, popup_geometry, separator_height
 
         vector = self.backend.capabilities.supports("vector_shapes")
-        w, h, row_h = popup_geometry(menu, self.backend.measure_text, vector)
+        w, h, row_h = popup_geometry(menu, self.backend.measure_text, vector,
+                                     tap=self.tap_height)
         # A bar pulldown hangs from the bar's bottom edge (y) and never rises
         # over the bar: a long menu scrolls below it instead.
         if top is None:
             top = y if bar is not None else 0.0
-        popup = MenuPopup(menu, row_h=row_h, bar=bar, top=top)
+        popup = MenuPopup(menu, row_h=row_h, bar=bar, top=top,
+                          sep_h=separator_height(row_h, vector))
 
         def close() -> None:
             # Pop only if our popup is still the top layer (a submenu it opened

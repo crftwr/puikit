@@ -21,7 +21,7 @@ from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
 from ..theme import DEFAULT_THEME
 from ._input import is_activate
-from .base import CONTROL_HEIGHT, Widget
+from .base import control_height, tap_pitch, CONTROL_HEIGHT, Widget
 
 _POPUP_Z = 50
 
@@ -61,6 +61,7 @@ class DropDown(Widget):
         self._panel = None
         self._screen_rect: tuple[float, float, float, float] | None = None
         self._pixel = False  # backend places content at device-pixel precision
+        self._tap = 0.0  # ctx.tap_height, captured at draw
         self._field_w = float("inf")  # field width; set at draw (permissive until then)
         self._popup: _DropDownPopup | None = None
 
@@ -69,13 +70,13 @@ class DropDown(Widget):
     def view_height(self) -> float:
         # The popup floats, so only the field is sized here: one cell on a grid,
         # a little taller (centered text + padding) on pixel backends.
-        return CONTROL_HEIGHT if self._pixel else 1.0
+        return max(CONTROL_HEIGHT, self._tap) if self._pixel else 1.0
 
     def measure(self, ctx: LayoutContext, axis: str, available: float) -> SizeRequest:
         if axis == "y":
             # One cell on a grid, a little taller (centered text + padding) on
             # pixel backends — matching the other single-line controls.
-            h = 1.0 if ctx.snap else CONTROL_HEIGHT
+            h = 1.0 if ctx.snap else control_height(ctx)
             return SizeRequest(min=1.0, preferred=h, max=h)
         w = float(self.width)
         return SizeRequest(min=w, preferred=w, max=w)
@@ -86,6 +87,7 @@ class DropDown(Widget):
         self._panel = ctx.panel
         self._screen_rect = ctx.screen_rect
         self._pixel = ctx.vector_shapes
+        self._tap = ctx.tap_height
         if self.options:
             self.selected = max(0, min(self.selected, len(self.options) - 1))
         theme = ctx.theme or DEFAULT_THEME
@@ -150,7 +152,7 @@ class DropDown(Widget):
         # Rows are taller than one cell on pixel backends; the popup recomputes
         # the same row height from its own context when drawing. The list opens
         # just below the field (whatever its height), not always one row down.
-        row_h = _POPUP_ROW_H if self._pixel else 1.0
+        row_h = max(_POPUP_ROW_H, self._tap) if self._pixel else 1.0
         self._panel.push_layer(
             self._popup, z=_POPUP_Z,
             hints={
@@ -213,7 +215,7 @@ class _DropDownPopup(Widget):
         theme = ctx.theme or DEFAULT_THEME
         wu, hu = ctx.size_units
         self._width = ctx.width
-        row_h = _POPUP_ROW_H if ctx.vector_shapes else 1.0
+        row_h = tap_pitch(ctx, _POPUP_ROW_H) if ctx.vector_shapes else 1.0
         self._row_h = row_h
         text_dy = (row_h - 1.0) / 2.0  # center the text line within the taller row
         ctx.fill_rect(0, 0, wu, hu, Style(bg=theme.popup_bg))

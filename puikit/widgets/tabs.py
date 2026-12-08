@@ -22,7 +22,7 @@ from ..event import Event, EventType
 from ..focus import FocusContainer
 from ..panel import DrawContext
 from ..theme import DEFAULT_THEME
-from .base import CONTROL_HEIGHT, Widget
+from .base import control_height, Widget
 
 # Tab labels are measured bold (the active label is bold) so widths stay stable
 # and never under-reserve as the selection moves.
@@ -92,7 +92,7 @@ class Tabs(FocusContainer, Widget):
         wu, hu = ctx.size_units
         if self.tabs:
             self.selected = max(0, min(self.selected, len(self.tabs) - 1))
-        strip_h = CONTROL_HEIGHT if ctx.vector_shapes else 1.0
+        strip_h = control_height(ctx) if ctx.vector_shapes else 1.0
         self._strip_h = strip_h
         ty = (strip_h - 1.0) / 2.0
         ctx.fill_rect(0, 0, wu, strip_h, Style(bg=theme.popup_bg))

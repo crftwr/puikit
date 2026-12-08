@@ -590,6 +590,16 @@ class Backend(ABC):
         return self.base_size
 
     @property
+    def tap_height(self) -> float:
+        """The least height, in base units, of a part a finger taps - a row,
+        a menu item, a button - where the screen is touched (capability
+        ``touch``): a physical size, so the same on every screen whatever its
+        density or the font size. 0.0 where nothing is tapped: a widget then
+        keeps its own height. Read through ``DrawContext.tap_height`` /
+        ``LayoutContext.tap_height``, which are 0.0 on a character grid."""
+        return 0.0
+
+    @property
     def scrollbar_units(self) -> float:
         """Backend's fixed scrollbar thickness, in base units. Font-independent:
         a scrollbar that asks the layout to size it (size="content") gets this

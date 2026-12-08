@@ -24,7 +24,7 @@ from ..panel import DrawContext
 from ..text import display_width, is_word_char, word_bounds
 from ..theme import DEFAULT_THEME
 from ._input import MultiClickTracker, typed_char
-from .base import CONTROL_HEIGHT, Widget
+from .base import control_height, Widget
 
 # Corner radius of the field, in device pixels (dropped on a character grid).
 _FIELD_RADIUS = 4.0
@@ -150,7 +150,7 @@ class TextEdit(Widget):
             return SizeRequest(min=w, preferred=w, max=w)
         # A single line: one cell on a grid, a little taller (centered text +
         # padding) on pixel backends.
-        h = 1.0 if ctx.snap else CONTROL_HEIGHT
+        h = 1.0 if ctx.snap else control_height(ctx)
         return SizeRequest(min=1.0, preferred=h, max=h)
 
     # --- drawing -------------------------------------------------------------

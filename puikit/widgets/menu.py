@@ -25,7 +25,7 @@ from ..layout import LayoutContext, SizeRequest
 from ..menu import Menu, MenuItem, MenuSeparator
 from ..panel import DrawContext
 from ..theme import DEFAULT_THEME
-from .base import CONTROL_HEIGHT, Widget
+from .base import CONTROL_HEIGHT, Widget, tap_pitch
 
 
 def _label_fg(ctx: DrawContext, theme, bg, enabled: bool):
@@ -59,13 +59,14 @@ _ICON_GAP = 0.4
 
 
 def popup_geometry(
-    menu: Menu, measure: Callable[[str], float], vector: bool
+    menu: Menu, measure: Callable[[str], float], vector: bool, tap: float = 0.0
 ) -> tuple[float, float, float]:
     """(width, height, row_h) of ``menu``'s popup in base units. Width fits the
     widest ``marker + label + shortcut`` row; height is one row per entry
     (separators included). Used by the Panel and the MenuBar to size the layer
-    before it is pushed."""
-    row_h = MENU_ROW_H if vector else 1.0
+    before it is pushed. ``tap`` is the least row height a finger needs
+    (``Panel.tap_height``; 0.0 where nothing is tapped)."""
+    row_h = max(MENU_ROW_H, tap) if vector else 1.0
     text_w = 0.0
     for entry in menu.items:
         if not isinstance(entry, MenuItem):
@@ -77,8 +78,19 @@ def popup_geometry(
             w += 2.0
         text_w = max(text_w, w)
     width = _MARKER_W + text_w + 2 * _PAD
-    height = max(1, len(menu.items)) * row_h
+    sep_h = separator_height(row_h, vector)
+    height = sum(sep_h if isinstance(e, MenuSeparator) else row_h for e in menu.items) or row_h
     return (width, height, row_h)
+
+
+def separator_height(row_h: float, vector: bool) -> float:
+    """A separator row's height in base units for items ``row_h`` tall: the
+    item's on a grid and where items keep the pointer's pitch, half of that
+    pitch where they are taller for a finger (``tap``) - a separator is only
+    looked at, never tapped."""
+    if not vector or row_h <= MENU_ROW_H:
+        return row_h
+    return MENU_ROW_H / 2.0
 
 
 def fit_popup(
@@ -131,8 +143,12 @@ class MenuPopup(Widget):
         on_close: Callable[[], None] | None = None,
         bar: "MenuBar | None" = None,
         top: float = 0.0,
+        sep_h: float | None = None,
     ):
         self.menu = menu
+        # A separator's height: lower than an item's on a touch screen
+        # (separator_height), the item's otherwise.
+        self._sep_h = row_h if sep_h is None else sep_h
         # The highest this popup and its submenus may sit (fit_popup): the
         # bar's bottom edge for a MenuBar pulldown, so none covers the bar.
         self.top = top
@@ -184,8 +200,16 @@ class MenuPopup(Widget):
 
     # --- scrolling -------------------------------------------------------------
 
+    def _height_of(self, index: int) -> float:
+        return self._sep_h if isinstance(self.menu.items[index], MenuSeparator) else self._row_h
+
+    def _top_of(self, index: int) -> float:
+        """Row ``index``'s top in the list, unscrolled: separators may be
+        lower than items."""
+        return sum(self._height_of(i) for i in range(index))
+
     def _content_h(self) -> float:
-        return len(self.menu.items) * self._row_h
+        return self._top_of(len(self.menu.items))
 
     def _max_offset(self) -> float:
         return max(0.0, self._content_h() - self._view_h)
@@ -198,11 +222,11 @@ class MenuPopup(Widget):
         keyboard does when the cursor walks past an edge."""
         if self._view_h <= 0:
             return
-        top = index * self._row_h
+        top, h = self._top_of(index), self._height_of(index)
         if top < self.offset:
             self.offset = top
-        elif top + self._row_h > self.offset + self._view_h:
-            self.offset = top + self._row_h - self._view_h
+        elif top + h > self.offset + self._view_h:
+            self.offset = top + h - self._view_h
         self._clamp_offset()
 
     def _row_at(self, local_y: float) -> int:
@@ -210,8 +234,13 @@ class MenuPopup(Widget):
         applied), or -1 outside the list."""
         if not (0 <= local_y < (self._view_h or self._content_h())):
             return -1
-        row = int((local_y + self.offset) / self._row_h)
-        return row if 0 <= row < len(self.menu.items) else -1
+        y = local_y + self.offset
+        top = 0.0
+        for i in range(len(self.menu.items)):
+            top += self._height_of(i)
+            if y < top:
+                return i
+        return -1
 
     def _content_w(self) -> float:
         """The rows' width: the layer's, less the scrollbar column when the
@@ -263,16 +292,18 @@ class MenuPopup(Widget):
             if isinstance(entry, MenuItem) and entry.is_enabled():
                 ctx.set_cursor("pointer")
 
+        next_top = -self.offset
         for i, entry in enumerate(self.menu.items):
-            top = i * row_h - self.offset
-            if top + row_h <= 0:
+            top, h = next_top, self._height_of(i)
+            next_top += h
+            if top + h <= 0:
                 continue
             if top >= hu:
                 break
             if isinstance(entry, MenuSeparator):
                 # A hairline on GUI, a ─ run on grid — the Panel layer picks.
                 ctx.draw_hairline(
-                    _PAD, top + row_h / 2.0, max(0.0, wu - 2 * _PAD),
+                    _PAD, top + h / 2.0, max(0.0, wu - 2 * _PAD),
                     style=Style(fg=theme.popup_border, bg=theme.popup_bg),
                 )
                 continue
@@ -348,14 +379,16 @@ class MenuPopup(Widget):
         rx, ry, rw, _rh = self._abs
         vector = self._panel.backend.capabilities.supports("vector_shapes")
         backend = self._panel.backend
-        w, h, row_h = popup_geometry(entry.submenu, backend.measure_text, vector)
-        child = MenuPopup(entry.submenu, row_h=row_h, parent=self, top=self.top)
+        w, h, row_h = popup_geometry(entry.submenu, backend.measure_text, vector,
+                                     tap=self._panel.tap_height)
+        child = MenuPopup(entry.submenu, row_h=row_h, parent=self, top=self.top,
+                          sep_h=separator_height(row_h, vector))
         self._child = child
         self._child_row = index
         # Open to the right of this row, nudged on-screen (and cut to a
         # scrolling list when taller than the screen).
         x, y, w, h = fit_popup(
-            rx + rw, ry + index * self._row_h - self.offset, w, h, row_h,
+            rx + rw, ry + self._top_of(index) - self.offset, w, h, row_h,
             backend.size_units, backend.scrollbar_units, top=self.top)
         # One above this popup's own layer, wherever that is: a popup opened
         # over a modal dialog sits above 60, and its submenu must follow it.
@@ -663,7 +696,7 @@ class MenuBar(Widget):
         if axis == "y":
             if ctx.native_menus:
                 return SizeRequest(min=0.0, preferred=0.0, max=0.0)
-            h = 1.0 if ctx.snap else (self.height or CONTROL_HEIGHT)
+            h = 1.0 if ctx.snap else tap_pitch(ctx, self.height or CONTROL_HEIGHT)
             return SizeRequest(min=h, preferred=h, max=h)
         return SizeRequest()
 

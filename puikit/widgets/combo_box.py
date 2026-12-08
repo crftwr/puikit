@@ -24,7 +24,7 @@ from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
 from ..theme import DEFAULT_THEME
-from .base import CONTROL_HEIGHT, Widget
+from .base import control_height, tap_pitch, CONTROL_HEIGHT, Widget
 from .text_edit import TextEdit
 
 _POPUP_Z = 50
@@ -63,6 +63,7 @@ class ComboBox(Widget):
         self._panel = None
         self._screen_rect: tuple[float, float, float, float] | None = None
         self._pixel = False
+        self._tap = 0.0  # ctx.tap_height, captured at draw
         self._content_w = float("inf")  # field + chevron width; set at draw (permissive until then)
         self._popup: _ComboPopup | None = None
 
@@ -80,11 +81,11 @@ class ComboBox(Widget):
     # --- geometry ------------------------------------------------------------
 
     def view_height(self) -> float:
-        return CONTROL_HEIGHT if self._pixel else 1.0
+        return max(CONTROL_HEIGHT, self._tap) if self._pixel else 1.0
 
     def measure(self, ctx: LayoutContext, axis: str, available: float) -> SizeRequest:
         if axis == "y":
-            h = 1.0 if ctx.snap else CONTROL_HEIGHT
+            h = 1.0 if ctx.snap else control_height(ctx)
             return SizeRequest(min=1.0, preferred=h, max=h)
         w = float(self.width)
         return SizeRequest(min=w, preferred=w, max=w)
@@ -95,6 +96,7 @@ class ComboBox(Widget):
         self._panel = ctx.panel
         self._screen_rect = ctx.screen_rect
         self._pixel = ctx.vector_shapes
+        self._tap = ctx.tap_height
         theme = ctx.theme or DEFAULT_THEME
         wu, hu = ctx.size_units
         w = min(self.width, ctx.width)             # grid columns, for chevron placement
@@ -171,7 +173,7 @@ class ComboBox(Widget):
         # Sized to the full option count so the list does not have to re-push as
         # filtering changes the visible row count; the popup draws only the rows
         # that match and the rest is its own background.
-        row_h = _POPUP_ROW_H if self._pixel else 1.0
+        row_h = max(_POPUP_ROW_H, self._tap) if self._pixel else 1.0
         rows = max(1, len(self.options))
         self._panel.push_layer(
             self._popup, z=_POPUP_Z,
@@ -231,7 +233,7 @@ class _ComboPopup(Widget):
         theme = ctx.theme or DEFAULT_THEME
         wu, hu = ctx.size_units
         self._width = ctx.width
-        row_h = _POPUP_ROW_H if ctx.vector_shapes else 1.0
+        row_h = tap_pitch(ctx, _POPUP_ROW_H) if ctx.vector_shapes else 1.0
         self._row_h = row_h
         text_dy = (row_h - 1.0) / 2.0
         ctx.fill_rect(0, 0, wu, hu, Style(bg=theme.popup_bg))

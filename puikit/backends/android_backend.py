@@ -65,6 +65,11 @@ PROFILE_ANDROID = CapabilityProfile(
     }
 )
 
+#: The least height of a tap target, in dp: under Material's 48 dp, which
+#: would leave a handheld's file list too few rows, and twice what a row of
+#: the default font is.
+TAP_DP = 40.0
+
 _ANDROID_IMAGE_FORMATS = frozenset(_BROWSER_IMAGE_FORMATS) - {".svg", ".ico", ".cur"}
 
 #: Where known dual-screen models' screens sit (device_screens' ``position``).
@@ -181,6 +186,12 @@ def deliver(text: str, window_id: str | None = None) -> None:
 
 class AndroidBackend(WebBackend):
     PROFILE = PROFILE_ANDROID
+
+    @property
+    def tap_height(self) -> float:
+        """:data:`TAP_DP` in base units: a base unit is measured in dp here,
+        so a larger font asks for fewer units."""
+        return TAP_DP / self._base_h if self._base_h else 0.0
 
     def __init__(self, bridge: Any = None, width: int = 80, height: int = 24, *,
                  style: WindowStyle | None = None, frame_autosave_name: str | None = None,
