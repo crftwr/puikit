@@ -63,6 +63,31 @@ class Plan:
                 for s in self.once + self.frame}
 
 
+def functions(step: Step, translated: bool) -> "tuple[str | None, str]":
+    """(vertex function or None for the full-screen triangle, fragment
+    function) of ``step``. A scene translated from ``source_glsl`` names them
+    as the translation does (``_glsl_dialects.stage_function``); a native
+    source (MSL, HLSL) defines ``Pass.vertex`` and ``Pass.entry`` itself."""
+    if not step.vertex:
+        return None, step.entry
+    if not translated:
+        return step.vertex, step.entry
+    from .._glsl_dialects import stage_function
+    screen = step.output is None
+    stage = "points" if step.primitive == "points" else "vertex"
+    return stage_function(step.vertex, screen, stage), stage_function(step.entry, screen, "mesh")
+
+
+def pipeline_key(plan_: "Plan", step: Step, translated: bool) -> tuple:
+    """What a pipeline (state) for ``step`` depends on: its functions, the
+    output's format (``None`` the screen) and depth buffer, and its blend."""
+    vertex, fragment = functions(step, translated)
+    target = None if step.output is None else plan_.targets[step.output]
+    return (vertex, fragment, None if target is None else target.format,
+            bool(target is not None and getattr(target, "depth", False) and not target.is_3d),
+            step.blend if step.vertex else "replace")
+
+
 def _failed(error: str) -> Plan:
     return Plan((), (), (), error)
 

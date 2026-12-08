@@ -334,6 +334,65 @@ as it reports any other mistake: the plain backdrop and an error string.
 Every XeFM scene, its GLSL translated, draws byte-for-byte what its hand-written
 MSL draws (rain differs by 1/255 in a few pixels), at the same GPU cost.
 
+### 3.7 Geometry passes (`@preview`)
+
+A pass with `vertex` set draws geometry instead of the fullscreen triangle:
+`vertices` x `instances` vertices of `primitive`, with no vertex buffer, blended
+over what its output holds. A scene that is mostly empty space - stars, dots,
+panels, a mesh traced per pixel only where it lands - then costs what it draws,
+not what the screen holds: on XeFM Pocket's Mali GPU the starfield went from 20
+to 90 fps this way and Crystal from 454 ms to about 20 ms a frame.
+
+| Field | Meaning |
+|---|---|
+| `Pass.vertex` | The source's vertex function, `vec4 name(int vertex_id, int instance_id)`, returning the clip position. |
+| `Pass.vertices`, `instances` | How many of each to draw. |
+| `Pass.primitive` | `triangles` (default), `triangle_strip`, `lines`, `line_strip`, `points` (sized by `gl_PointSize`). |
+| `Pass.blend` | `replace` (default), `over` (premultiplied; keeps the destination's alpha), `add` (rgb; keeps alpha), `max`, `add_max` (adds rgb, keeps the larger alpha). |
+| `Pass.depth` | Less-than test with writes against the output's depth buffer. |
+| `Pass.clear` | Clear the output's colour to zero (and its depth to the far plane) first; otherwise the pass draws over what is there. |
+| `Target.depth` | A depth buffer beside a 2D target. |
+
+The source is written once, in GLSL, as for the GL ES backends: the vertex
+function lives under `#ifdef PUIKIT_VERTEX_STAGE` with its varyings declared
+`out`, the fragment entry under `PUIKIT_MESH` reads the same varyings `in`
+(`flat` for whole numbers), and a fragment may write `gl_FragDepth`. **The clip
+space is GL's** on every backend: depth runs -w..w, and an offscreen target is
+written bottom row first, so a projection that puts `+y` up the screen lands a
+point at the top of a target read back by `pos` only when it negates `y` (as a
+fragment pass reading the target by position expects). The translations keep
+that meaning: their vertex stage halves the depth onto Metal's and Direct3D's
+0..w and turns Y over for an offscreen target (not for the screen), so the same
+projection lands on the same pixel and the same depth everywhere.
+
+Per backend:
+
+- **GL ES** (Android, web): `glDrawArraysInstanced` with the program
+  `pass_vertex_glsl(vertex)` + `pass_program_glsl(entry, screen, mesh=True)`.
+- **Metal**: a `vertex` function per vertex stage (`vertex_id`, `instance_id`)
+  whose output struct carries the varyings by name (`[[user(name)]]`, `[[flat]]`)
+  and, for `points`, `[[point_size]]`; a fragment writing `gl_FragDepth`
+  returns `[[depth(any)]]`. Blends are the pipeline's, depth a `Depth32Float`
+  attachment loaded or cleared with the pass.
+- **Direct3D 11**: `SV_VertexID` / `SV_InstanceID`, varyings as `TEXCOORD<i>`
+  sorted by name (so declare the same ones in both stages), `SV_Depth`, blend
+  and depth-stencil states, a `D32_FLOAT` buffer. Direct3D 11 rasterises a
+  point as one pixel whatever its size, so a `points` pass draws each point as
+  a quad of six vertices `gl_PointSize` pixels across, expanded in the vertex
+  stage; a point there is clipped by its quad, where GL ES drops a point whose
+  centre leaves the clip volume.
+
+The translation names its functions (`_glsl_dialects.stage_function`):
+`pkx_vs_<vertex>` (`_points`, `_screen` variants) and `pkx_mesh_<entry>`. A
+scene with native MSL or HLSL instead defines `Pass.vertex` and `Pass.entry`
+itself, in its own API's conventions, and its `points` are Direct3D's one pixel.
+
+A geometry pass into a drawable-sized target draws into the part the frame's
+fraction uses, as every pass does (`pass_target` is that part's size). The
+scenes in `tests/geometry_scenes.py` - a cube and a torus traced against their
+meshes, instanced points under every blend, fragment depth - pin the backends
+to what GL ES draws.
+
 ### Shader source is the one genuinely backend-specific thing
 
 MSL, HLSL, and GLSL are different languages, so a cross-platform scene ships all

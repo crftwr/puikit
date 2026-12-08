@@ -450,8 +450,8 @@ class Target:
     scale: float = 1.0
     size: "tuple[int, ...] | None" = None
     format: str = "rgba16f"
-    # @preview - a depth buffer beside the colour (2D targets, GL ES backends
-    # only for now), for passes that set Pass.depth.
+    # @preview - a depth buffer beside the colour (2D targets), for passes that
+    # set Pass.depth.
     depth: bool = False
 
     def __post_init__(self) -> None:
@@ -524,13 +524,14 @@ class Pass:
     inputs: "tuple[str, ...]" = ()
     params: "tuple[float, ...]" = ()
     once: bool = False
-    # @preview - geometry passes (GLSL ES backends only for now). With
+    # @preview - geometry passes (every GPU backend; docs/backgrounds.md 3.7). With
     # ``vertex`` set the pass draws ``vertices`` x ``instances`` vertices of
     # ``primitive`` with no vertex buffer: the source's vertex function
     # ``vec4 <vertex>(int vertex_id, int instance_id)`` returns the clip
     # position and writes whatever varyings the source declares (guarded by
     # PUIKIT_VERTEX_STAGE / PUIKIT_MESH), and ``entry`` shades the fragments,
-    # blended over what the output holds by ``blend``.
+    # blended over what the output holds by ``blend``. The clip space is GL's
+    # (depth -w..w) on Metal and Direct3D too, from a translated source_glsl.
     vertex: str = ""
     vertices: int = 3
     instances: int = 1
@@ -768,12 +769,15 @@ class Shader:
         return SHADER_PRELUDE + "\n" + self.source
 
     def hlsl_sources(self) -> "dict[str, str] | None":
-        """``{entry: HLSL source}`` for the Direct3D backend (its ``HLSL_PRELUDE``
-        goes before each): ``source_hlsl`` for every entry, or, with none,
-        ``source_glsl`` translated (:func:`hlsl_from_glsl`); None with neither."""
+        """``{function: HLSL source}`` for the Direct3D backend (its
+        ``HLSL_PRELUDE`` goes before each): ``source_hlsl`` for every entry
+        (and geometry pass's ``vertex``), or, with none, ``source_glsl``
+        translated (:func:`hlsl_from_glsl`, keyed by the functions the
+        translation defines); None with neither."""
         entries, graph = self._glsl_form()
         if self.source_hlsl:
-            return {entry: self.source_hlsl for entry, _screen in entries}
+            # Native HLSL names its functions itself: Pass.entry, Pass.vertex.
+            return {entry[0]: self.source_hlsl for entry in entries}
         if self.source_glsl:
             return dict(_translate("hlsl", self.source_glsl, entries, graph))
         return None
@@ -784,10 +788,21 @@ class Shader:
         of ``source_glsl`` needs to know."""
         if not self.passes:
             return ((SHADER_ENTRY, True),), bool(self.textures)
-        seen: "dict[str, bool]" = {}
+        # A full-screen pass's entry is (name, screen); a geometry pass adds
+        # its fragment as (name, screen, "mesh") and its vertex stage as
+        # (name, screen, "vertex" or "points") - see _glsl_dialects.STAGES.
+        fragments: "dict[tuple[str, str], bool]" = {}    # (name, stage) -> any to the screen
+        vertices: "dict[tuple, None]" = {}
         for p in self.passes:
-            seen[p.entry] = seen.get(p.entry, False) or p.output is None
-        return tuple(seen.items()), True
+            screen = p.output is None
+            key = (p.entry, "mesh" if p.vertex else "")
+            fragments[key] = fragments.get(key, False) or screen
+            if p.vertex:
+                stage = "points" if p.primitive == "points" else "vertex"
+                vertices[(p.vertex, screen, stage)] = None
+        out = [(name, screen, stage) if stage else (name, screen)
+               for (name, stage), screen in fragments.items()]
+        return tuple(out + list(vertices)), True
 
     def pass_program_glsl(self, entry: str, screen: bool, mesh: bool = False) -> str | None:
         """The GLSL program of one pass running ``entry`` (``screen`` for the

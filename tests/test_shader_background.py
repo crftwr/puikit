@@ -315,12 +315,12 @@ fragment float4 wrongly_named(float4 pos [[position]],
         # compiler again; only new source does.
         r = MetalBackground()
         assert r.set_shader(Shader(source=FLAT_INK, ink=(10, 20, 30)))
-        first = r._pipes[(SHADER_ENTRY, None)]
+        first = r._pipes[(None, SHADER_ENTRY, None, False, "replace")]
         assert r.set_shader(Shader(source=FLAT_INK, ink=(200, 100, 50)))
-        assert r._pipes[(SHADER_ENTRY, None)] is first   # same source: pipeline reused
+        assert r._pipes[(None, SHADER_ENTRY, None, False, "replace")] is first   # same source: pipeline reused
         assert _pixel(r.render_to_texture(8, 8, 0.0))[:3] == (200, 100, 50)
         assert r.set_shader(Shader(source=GRADIENT))
-        assert r._pipes[(SHADER_ENTRY, None)] is not first   # new source: recompiled
+        assert r._pipes[(None, SHADER_ENTRY, None, False, "replace")] is not first   # new source: recompiled
 
     def test_render_without_a_shader_is_a_noop(self):
         assert MetalBackground().render_to_texture(8, 8, 0.0) is None

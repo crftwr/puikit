@@ -4,10 +4,12 @@ Split out of ``macos_backend`` for two reasons: it is the only place in PuiKit t
 touches Metal, and — because it can render to an offscreen texture as readily as to
 a layer — it is testable with no window at all (see ``tests/test_metal_background.py``).
 
-The pipeline is deliberately minimal. There is no geometry: the vertex stage in
+The pipeline is deliberately minimal: the vertex stage in
 :data:`~puikit.background.SHADER_PRELUDE` covers the viewport with one triangle, so
-every pass is a single three-vertex draw and all the work is the app's fragment
-functions. A scene with passes (:class:`~puikit.background.Pass`) runs them in
+a pass is a single three-vertex draw and all the work is the app's fragment
+functions. A geometry pass (``Pass.vertex``, @preview) brings its own vertex
+function, drawn instanced with no vertex buffer, under its own blend and depth
+(a pipeline per pass shape: ``_bg_graph.pipeline_key``). A scene with passes (:class:`~puikit.background.Pass`) runs them in
 order through its targets; ``_bg_graph`` has already checked the graph and turned
 its names into slots, so this module only allocates, binds and draws.
 
@@ -53,6 +55,23 @@ PIXEL_FORMAT = 80  # MTLPixelFormatBGRA8Unorm
 #: ``Target.format`` as Metal pixel formats.
 TARGET_FORMATS = {"rgba16f": 115, "rgba8": 70}   # RGBA16Float, RGBA8Unorm
 
+#: The depth buffer beside a target with ``Target.depth``.
+DEPTH_FORMAT = 252      # MTLPixelFormatDepth32Float
+
+#: ``Pass.primitive`` as ``MTLPrimitiveType``.
+PRIMITIVES = {"points": 0, "lines": 1, "line_strip": 2, "triangles": 3, "triangle_strip": 4}
+
+#: ``Pass.blend`` as (rgb op, rgb source, rgb destination, alpha op, alpha
+#: source, alpha destination): MTLBlendOperation Add 0 / Max 4, MTLBlendFactor
+#: Zero 0 / One 1 / OneMinusSourceAlpha 5. GL's for max ignore the factors;
+#: Metal's do too.
+BLENDS = {
+    "over": (0, 1, 5, 0, 0, 1),
+    "add": (0, 1, 1, 0, 0, 1),
+    "max": (4, 1, 1, 4, 1, 1),
+    "add_max": (0, 1, 1, 4, 1, 1),
+}
+
 #: Texture upload formats: the decoder hands over RGBA8; the sRGB variant makes
 #: the sampler return linear values for a colour photograph.
 _TEX_FORMAT = 70        # MTLPixelFormatRGBA8Unorm
@@ -82,6 +101,7 @@ _NEW_SELECTORS = {
         4: {"type": b"Q"},
     },
     b"newSamplerStateWithDescriptor:": {2: {"type": b"@"}},
+    b"newDepthStencilStateWithDescriptor:": {2: {"type": b"@"}},
 }
 
 if HAVE_METAL:
@@ -321,6 +341,10 @@ class MetalBackground:
         # when there is nothing to draw.
         self._plan: "_bg_graph.Plan | None" = None
         self._pipes: "dict[tuple, Any]" = {}
+        self._translated = False            # functions named as _glsl_dialects names them
+        self._depth_states: "dict[bool, Any]" = {}
+        # The depth buffers of targets with Target.depth, by target index.
+        self._depths: "dict[int, Any]" = {}
         # Textures: the decode in flight (or done), what it was for, and the GPU
         # objects once uploaded. Kept across set_shader calls that name the same
         # textures, so re-applying a theme neither re-decodes nor re-uploads.
@@ -388,7 +412,7 @@ class MetalBackground:
         self.gpu_watch.reset(getattr(shader, "label", ""))
         self._plan = None
         self._pipes = {}
-        self._fixed, self._sized, self._sized_for = {}, {}, (0, 0)
+        self._fixed, self._sized, self._sized_for, self._depths = {}, {}, (0, 0), {}
         self._error = None
 
         plan = _bg_graph.plan(shader)
@@ -400,12 +424,15 @@ class MetalBackground:
         if library is None:
             self._error = str(err)
             return False
-        for entry, fmt in sorted(plan.entries, key=str):
-            pixel = PIXEL_FORMAT if fmt is None else TARGET_FORMATS[fmt]
-            pipe = self._build_pipeline(library, entry, pixel)
+        self._translated = not shader.source
+        for step in plan.once + plan.frame:
+            key = _bg_graph.pipeline_key(plan, step, self._translated)
+            if key in self._pipes:
+                continue
+            pipe = self._build_pipeline(library, key)
             if pipe is None:
                 return False
-            self._pipes[(entry, fmt)] = pipe
+            self._pipes[key] = pipe
         if plan.targets and self._target_sampler is None:
             from ..background import ShaderTexture
             self._target_sampler = self._sampler(ShaderTexture("", wrap_u="clamp",
@@ -414,31 +441,64 @@ class MetalBackground:
         self._sync_textures(shader)
         for j, target in enumerate(plan.targets):
             if target.size is not None:
-                self._fixed[j] = self._make_target(target, *target.extent(0, 0))
+                self._fixed[j] = self._make_target(target, *target.extent(0, 0), j)
         self._bake_work = _bg_graph.once_work(plan)
         self._bake_next = 0
         return True
 
-    def _build_pipeline(self, library: Any, fragment_name: str, pixel_format: int) -> Any:
-        """One pipeline state for ``fragment_name`` writing ``pixel_format``, or
-        record the error and return ``None``."""
-        fragment = library.newFunctionWithName_(fragment_name)
-        vertex = library.newFunctionWithName_("puikit_bg_vertex")
-        if fragment is None or vertex is None:
-            self._error = f"shader does not define {fragment_name}()"
-            return None
+    def _build_pipeline(self, library: Any, key: tuple) -> Any:
+        """One pipeline state for a ``_bg_graph.pipeline_key``, or record the
+        error and return ``None``."""
+        vertex_name, fragment_name, fmt, depth, blend = key
+        functions = []
+        for name in (vertex_name or "puikit_bg_vertex", fragment_name):
+            function = library.newFunctionWithName_(name)
+            if function is None:
+                self._error = f"shader does not define {name}()"
+                return None
+            functions.append(function)
         desc = Metal.MTLRenderPipelineDescriptor.alloc().init()
-        desc.setVertexFunction_(vertex)
-        desc.setFragmentFunction_(fragment)
-        desc.colorAttachments().objectAtIndexedSubscript_(0).setPixelFormat_(pixel_format)
+        desc.setVertexFunction_(functions[0])
+        desc.setFragmentFunction_(functions[1])
+        color = desc.colorAttachments().objectAtIndexedSubscript_(0)
+        color.setPixelFormat_(PIXEL_FORMAT if fmt is None else TARGET_FORMATS[fmt])
+        if blend in BLENDS:
+            rgb_op, rgb_src, rgb_dst, a_op, a_src, a_dst = BLENDS[blend]
+            color.setBlendingEnabled_(True)
+            color.setRgbBlendOperation_(rgb_op)
+            color.setSourceRGBBlendFactor_(rgb_src)
+            color.setDestinationRGBBlendFactor_(rgb_dst)
+            color.setAlphaBlendOperation_(a_op)
+            color.setSourceAlphaBlendFactor_(a_src)
+            color.setDestinationAlphaBlendFactor_(a_dst)
+        if depth:
+            desc.setDepthAttachmentPixelFormat_(DEPTH_FORMAT)
         pipeline, err = self._device.newRenderPipelineStateWithDescriptor_error_(desc, None)
         if pipeline is None:
             self._error = str(err)
         return pipeline
 
+    def _depth_state(self, test: bool) -> Any:
+        """Less-than with writes (``Pass.depth``), or neither."""
+        if test not in self._depth_states:
+            desc = Metal.MTLDepthStencilDescriptor.alloc().init()
+            desc.setDepthCompareFunction_(Metal.MTLCompareFunctionLess if test
+                                          else Metal.MTLCompareFunctionAlways)
+            desc.setDepthWriteEnabled_(test)
+            self._depth_states[test] = self._device.newDepthStencilStateWithDescriptor_(desc)
+        return self._depth_states[test]
+
     # --- targets ---------------------------------------------------------------
 
-    def _make_target(self, target: Any, width: int, height: int, depth: int) -> Any:
+    def _make_target(self, target: Any, width: int, height: int, depth: int, j: int) -> Any:
+        """Target ``j``'s texture, and its depth buffer (``Target.depth``, 2D)
+        into ``_depths``."""
+        if getattr(target, "depth", False) and not target.is_3d:
+            desc = Metal.MTLTextureDescriptor.texture2DDescriptorWithPixelFormat_width_height_mipmapped_(
+                DEPTH_FORMAT, width, height, False)
+            desc.setUsage_(Metal.MTLTextureUsageRenderTarget)
+            desc.setStorageMode_(Metal.MTLStorageModePrivate)
+            self._depths[j] = self._device.newTextureWithDescriptor_(desc)
         desc = Metal.MTLTextureDescriptor.alloc().init()
         desc.setTextureType_(Metal.MTLTextureType3D if target.is_3d else Metal.MTLTextureType2D)
         desc.setPixelFormat_(TARGET_FORMATS[target.format])
@@ -453,7 +513,7 @@ class MetalBackground:
         """The targets sized from the drawable, rebuilt only when it changes."""
         if self._sized_for == (width, height):
             return
-        self._sized = {j: self._make_target(t, *t.extent(width, height))
+        self._sized = {j: self._make_target(t, *t.extent(width, height), j)
                        for j, t in enumerate(self._plan.targets) if t.size is None}
         self._sized_for = (width, height)
 
@@ -522,34 +582,61 @@ class MetalBackground:
         full = (int(output.width()), int(output.height()), int(output.depth()))
         size = full if step.output is not None and step.output in self._fixed else (
             full[0] * self._fraction, full[1] * self._fraction, full[2])
+        mesh = bool(step.vertex)
         descriptor = Metal.MTLRenderPassDescriptor.renderPassDescriptor()
         attachment = descriptor.colorAttachments().objectAtIndexedSubscript_(0)
         attachment.setTexture_(output)
         if size[2] > 1:
             attachment.setDepthPlane_(slice_)
-        if clear is None:
-            attachment.setLoadAction_(Metal.MTLLoadActionDontCare)
-        else:
+        if step.clear:
+            attachment.setLoadAction_(Metal.MTLLoadActionClear)
+            attachment.setClearColor_(Metal.MTLClearColorMake(0.0, 0.0, 0.0, 0.0))
+        elif clear is not None:
             attachment.setLoadAction_(Metal.MTLLoadActionClear)
             attachment.setClearColor_(Metal.MTLClearColorMake(*clear))
+        elif mesh:
+            # Geometry covers only part of the target: keep what it holds.
+            attachment.setLoadAction_(Metal.MTLLoadActionLoad)
+        else:
+            attachment.setLoadAction_(Metal.MTLLoadActionDontCare)
         attachment.setStoreAction_(Metal.MTLStoreActionStore)
+        depth = None if step.output is None or size[2] > 1 else self._depths.get(step.output)
+        if depth is not None:
+            d = descriptor.depthAttachment()
+            d.setTexture_(depth)
+            d.setLoadAction_(Metal.MTLLoadActionClear if step.clear else Metal.MTLLoadActionLoad)
+            d.setClearDepth_(1.0)
+            d.setStoreAction_(Metal.MTLStoreActionStore)
         encoder = command.renderCommandEncoderWithDescriptor_(descriptor)
         name = "screen" if step.output is None else self._plan.targets[step.output].name
-        encoder.setLabel_(f"{step.entry} -> {name}" + (f"[{slice_}]" if size[2] > 1 else ""))
-        fmt = None if step.output is None else self._plan.targets[step.output].format
-        encoder.setRenderPipelineState_(self._pipes[(step.entry, fmt)])
+        label = f"{step.vertex}/{step.entry}" if mesh else step.entry
+        encoder.setLabel_(f"{label} -> {name}" + (f"[{slice_}]" if size[2] > 1 else ""))
+        encoder.setRenderPipelineState_(
+            self._pipes[_bg_graph.pipeline_key(self._plan, step, self._translated)])
+        if depth is not None:
+            encoder.setDepthStencilState_(self._depth_state(step.depth))
         if size != full:
             # Only the top-left part (render_to_layer's fraction).
             encoder.setViewport_(Metal.MTLViewport(0.0, 0.0, float(size[0]), float(size[1]), 0.0, 1.0))
         pass_uniforms = _bg_graph.pass_uniforms(step, size, slice_, extents)
         for index, data in ((0, uniforms), (1, pass_uniforms)):
-            encoder.setFragmentBuffer_offset_atIndex_(
-                self._device.newBufferWithBytes_length_options_(data, len(data), 0), 0, index)
+            buffer = self._device.newBufferWithBytes_length_options_(data, len(data), 0)
+            encoder.setFragmentBuffer_offset_atIndex_(buffer, 0, index)
+            if mesh:
+                encoder.setVertexBuffer_offset_atIndex_(buffer, 0, index)
         for i, texture in enumerate(textures):
             encoder.setFragmentTexture_atIndex_(texture, i)
+            if mesh:
+                encoder.setVertexTexture_atIndex_(texture, i)
         for i, sampler in enumerate(samplers):
             encoder.setFragmentSamplerState_atIndex_(sampler, i)
-        encoder.drawPrimitives_vertexStart_vertexCount_(Metal.MTLPrimitiveTypeTriangle, 0, 3)
+            if mesh:
+                encoder.setVertexSamplerState_atIndex_(sampler, i)
+        if not mesh:
+            encoder.drawPrimitives_vertexStart_vertexCount_(Metal.MTLPrimitiveTypeTriangle, 0, 3)
+        elif step.vertices > 0 and step.instances > 0:
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_(
+                PRIMITIVES[step.primitive], 0, step.vertices, step.instances)
         encoder.endEncoding()
 
     # --- textures --------------------------------------------------------------
@@ -747,12 +834,13 @@ class MetalBackground:
     def render_to_texture(self, width: int, height: int, elapsed: float,
                           fade: float = 1.0, seed: float = 0.0,
                           seed_prev: float | None = None, seed_mix: float = 1.0,
-                          pixel_scale: float = 1.0) -> Any:
+                          pixel_scale: float = 1.0, fraction: float = 1.0) -> Any:
         """Draw one frame into a fresh offscreen texture and return it, or ``None``.
 
         The window-free path: same pipeline, same uniforms, a texture instead of a
         drawable. Exists so the shader path can be tested (and a shader's output
-        inspected) without opening a window.
+        inspected) without opening a window. ``fraction`` draws only that
+        top-left part, as :meth:`render_to_layer`'s does.
         """
         if self._plan is None or not self.available:
             return None
@@ -766,7 +854,7 @@ class MetalBackground:
         # back a backdrop-only frame the caller cannot tell from a real one.
         command = self._encode(texture, width, height, elapsed, fade, block=True,
                                seed=seed, seed_prev=seed_prev, seed_mix=seed_mix,
-                               pixel_scale=pixel_scale)
+                               pixel_scale=pixel_scale, fraction=fraction)
         command.commit()
         command.waitUntilCompleted()
         return texture
