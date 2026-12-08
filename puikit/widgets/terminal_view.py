@@ -31,6 +31,7 @@ Not in the prototype: bracketed paste through libghostty's paste encoder.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 import threading
@@ -794,6 +795,10 @@ class TerminalView(Widget):
             self._preedit = event.hints.get("preedit", "")
             self._preedit_caret = event.hints.get("caret", len(self._preedit))
             return True
+        if event.type is EventType.CONTEXT_MENU:
+            # A long press is a terminal's right click: copy the selection,
+            # else paste (or the click, to a program tracking the mouse).
+            event = dataclasses.replace(event, type=EventType.MOUSE_CLICK, button="right")
         if event.type in (EventType.MOUSE_SCROLL, EventType.MOUSE_DOWN, EventType.MOUSE_UP,
                           EventType.MOUSE_DRAG, EventType.MOUSE_CLICK):
             if self._term is not None and self._exited is False:

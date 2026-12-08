@@ -1243,6 +1243,12 @@ class Backend(ABC):
         on-screen keyboard of its own calls it only when the user asks for
         the platform's. The default no-ops."""
 
+    def touch_feedback(self) -> None:
+        """Acknowledge a touch gesture that did something - a long press that
+        opened a context menu (``EventType.CONTEXT_MENU``, handled) - the
+        way the platform does: Android vibrates briefly. The Panel calls it;
+        the default no-ops."""
+
     def set_gamepad(self, *, modifiers=None, layout=None, confirm=None) -> None:
         """Choose how a gamepad's buttons read (capability "gamepad"):
         ``modifiers``, the buttons that act as modifiers (positions from

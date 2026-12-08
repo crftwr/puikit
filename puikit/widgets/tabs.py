@@ -239,7 +239,8 @@ class Tabs(FocusContainer, Widget):
                 return True
             # Forward anything else to the active content.
             return bool(self.tabs[self.selected][1].handle_event(event))
-        if event.type in (EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL):
+        if event.type in (EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL,
+                          EventType.CONTEXT_MENU):
             if event.y is not None and event.y < self._strip_h and event.type is EventType.MOUSE_CLICK:
                 for i, (x0, x1) in enumerate(self._tab_x):
                     if x0 <= (event.x or -1) < x1:

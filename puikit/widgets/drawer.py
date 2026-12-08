@@ -239,7 +239,8 @@ class Drawer(FocusContainer, Widget):
             return bool(self.content.handle_event(event))
         if event.type in (
             EventType.MOUSE_DOWN, EventType.MOUSE_UP,
-            EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL
+            EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL,
+            EventType.CONTEXT_MENU,
         ):
             inside = event.x is not None and self._content_rect.contains(event.x, event.y)
             if event.type is EventType.MOUSE_DOWN:

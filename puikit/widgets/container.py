@@ -92,7 +92,8 @@ class Container(FocusContainer, Widget):
     def handle_event(self, event: Event) -> bool:
         if event.type in (
             EventType.MOUSE_DOWN, EventType.MOUSE_UP,
-            EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL
+            EventType.MOUSE_CLICK, EventType.MOUSE_DRAG, EventType.MOUSE_SCROLL,
+            EventType.CONTEXT_MENU,
         ) and not aimed_at_focus(event):
             # The drag and release belong to the child the press began in, not to
             # whatever the pointer has since crossed — the same capture rule the
