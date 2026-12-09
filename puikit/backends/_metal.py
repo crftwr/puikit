@@ -29,6 +29,7 @@ from typing import Any
 from . import _bg_graph
 from ._bg_textures import TextureLoad
 from ._frame_gate import FrameGate
+from ._pass_times import PassTimes
 
 try:
     import Metal
@@ -371,6 +372,8 @@ class MetalBackground:
         #: Clear to transparent, not to the scene's backdrop: a foreground,
         #: drawn over the UI, where alpha 0 shows what is under it.
         self.transparent = False
+        #: Each frame pass timed (PUIKIT_PASS_TIMES, _pass_times), or None.
+        self.pass_times: "PassTimes | None" = PassTimes.from_env()
 
     @property
     def available(self) -> bool:
@@ -608,9 +611,8 @@ class MetalBackground:
             d.setClearDepth_(1.0)
             d.setStoreAction_(Metal.MTLStoreActionStore)
         encoder = command.renderCommandEncoderWithDescriptor_(descriptor)
-        name = "screen" if step.output is None else self._plan.targets[step.output].name
-        label = f"{step.vertex}/{step.entry}" if mesh else step.entry
-        encoder.setLabel_(f"{label} -> {name}" + (f"[{slice_}]" if size[2] > 1 else ""))
+        encoder.setLabel_(_bg_graph.step_label(self._plan, step)
+                          + (f"[{slice_}]" if size[2] > 1 else ""))
         encoder.setRenderPipelineState_(
             self._pipes[_bg_graph.pipeline_key(self._plan, step, self._translated)])
         if depth is not None:
@@ -752,7 +754,10 @@ class MetalBackground:
         self._fraction = fraction
         context = dict(time=float(elapsed), size=f"{int(width)}x{int(height)}",
                        fade=float(fade), seed=float(seed))
-        if fraction < 1.0 or self.timed:
+        # Pass times: a command buffer per pass, in order; not while frame times
+        # measure the render scale, and none of them taken for a frame's time.
+        times = self.pass_times if not self.timed else None
+        if (fraction < 1.0 or self.timed) and times is None:
             context["fraction"] = fraction
         command = self.gpu_watch.command_buffer(self._queue, "frame", **context)
         # The scene is told the part it draws (see _run).
@@ -772,12 +777,32 @@ class MetalBackground:
             return command
         self._ensure_targets(int(width), int(height))
         self.drawn = (width * fraction, height * fraction)
-        for step in self._plan.frame:
+        spans = times.spans(_bg_graph.frame_labels(self._plan)) if times is not None else None
+        for i, step in enumerate(self._plan.frame):
+            if spans is not None:
+                command.commit()           # the bake, or the pass before
+                command = self.gpu_watch.command_buffer(self._queue, "frame", **context)
+                self._time_pass(command, spans, i)
             if step.output is None:
                 self._run(command, step, texture, 0, uniforms, clear)
             else:
                 self._run(command, step, self._target_texture(step.output), 0, uniforms, None)
+        if times is not None:
+            times.frame_done(str(getattr(self._shader, "label", "") or ""))
         return command
+
+    @staticmethod
+    def _time_pass(command: Any, spans: Any, i: int) -> None:
+        """Give pass ``i`` of ``spans`` (_pass_times.FrameSpans) ``command``'s
+        GPU start and end when it completes."""
+        def done(buffer: Any) -> None:
+            start, end = buffer.GPUStartTime(), buffer.GPUEndTime()
+            if (buffer.status() != Metal.MTLCommandBufferStatusError
+                    and 0.0 <= end - start < _MAX_GPU_SECONDS):
+                spans.done(i, start, end)
+            else:
+                spans.failed(i)
+        command.addCompletedHandler_(done)
 
     def render_to_layer(self, layer: Any, elapsed: float, fade: float = 1.0,
                         wait: bool = False, seed: float = 0.0,

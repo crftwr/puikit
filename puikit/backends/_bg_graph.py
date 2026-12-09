@@ -88,6 +88,28 @@ def pipeline_key(plan_: "Plan", step: Step, translated: bool) -> tuple:
             step.blend if step.vertex else "replace")
 
 
+def step_label(plan_: "Plan", step: Step) -> str:
+    """What a pass is called in a GPU capture and in the pass times
+    (_pass_times): ``entry -> target``, ``vertex/entry -> target`` for a
+    geometry pass, ``screen`` for the frame's own output."""
+    name = "screen" if step.output is None else plan_.targets[step.output].name
+    return f"{step.vertex}/{step.entry} -> {name}" if step.vertex else f"{step.entry} -> {name}"
+
+
+def frame_labels(plan_: "Plan") -> "list[str]":
+    """:func:`step_label` of each frame pass, numbered (``#1``, ``#2``) where
+    two passes would be called alike, so each keeps a time of its own."""
+    labels = [step_label(plan_, step) for step in plan_.frame]
+    seen: "dict[str, int]" = {}
+    out = []
+    for label in labels:
+        if labels.count(label) > 1:
+            seen[label] = seen.get(label, 0) + 1
+            label = f"{label} #{seen[label]}"
+        out.append(label)
+    return out
+
+
 def _failed(error: str) -> Plan:
     return Plan((), (), (), error)
 

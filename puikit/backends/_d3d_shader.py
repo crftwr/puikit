@@ -53,6 +53,7 @@ from . import _bg_graph
 from . import _win32_native as native
 from ._bg_textures import TextureLoad
 from ._frame_gate import FrameGate
+from ._pass_times import PassTimes
 from ._frame_stats import (_GETDATA_DONOTFLUSH, _IDX_CTX_END, _IDX_CTX_GET_DATA,
                            _IDX_DEV_CREATE_QUERY, GpuTimer, _QueryDesc)
 from ._win32_native import ComPtr, hresult_ok
@@ -571,6 +572,10 @@ class D3DShaderBackground:
         self._timer: "GpuTimer | None" = None
         self.gpu_times: "bool | None" = None
         self._timer_misses = 0
+        #: Each frame pass timed (PUIKIT_PASS_TIMES, _pass_times), or None.
+        self.pass_times: "PassTimes | None" = PassTimes.from_env()
+        # A frame timed for the render scale is not timed by pass.
+        self._measuring = False
         # A compile running in the background (set_shader(wait=False)): which
         # set_shader it belongs to, and what it produced once done.
         self._generation = 0
@@ -1080,12 +1085,25 @@ class D3DShaderBackground:
                 or not self._ensure_targets(width, height)):
             return self._tex
         self._fraction = fraction
-        for step in self._plan.frame:
+        # Pass times: the GPU waited for before the frame and after each pass.
+        times = self.pass_times if not self._measuring else None
+        if times is not None and not self.wait_gpu(spin=True):
+            times = None
+        labels = _bg_graph.frame_labels(self._plan) if times is not None else ()
+        for i, step in enumerate(self._plan.frame):
+            start = time.perf_counter()
             if step.output is None:
                 self._run(step, self._rtv, (lw, lh, 1), 0)
             else:
                 entry = self._target_entry(step.output)
                 self._run(step, entry[1], self._in_use(step.output, entry[3]), 0)
+            if times is not None:
+                if not self.wait_gpu(spin=True):
+                    times = None
+                    continue
+                times.add(labels[i], (time.perf_counter() - start) * 1000.0)
+        if times is not None:
+            times.frame_done(self._scene_label())
         self.drawn = (lw, lh)
         self._last_frame = key
         return self._tex
@@ -1433,9 +1451,14 @@ class D3DShaderBackground:
             return False
         return self._textures_ready(False) and self._bake(False)
 
-    def wait_gpu(self) -> bool:
+    def _scene_label(self) -> str:
+        return str(getattr(self._shader, "label", "") or "")
+
+    def wait_gpu(self, spin: bool = False) -> bool:
         """Block until the GPU has done everything submitted so far (an
-        event query, flushed). False when the query cannot be made."""
+        event query, flushed). False when the query cannot be made. ``spin``
+        asks again at once rather than after a short sleep, for a time to the
+        GPU's end within a sleep's slack (the pass times)."""
         if self._event is None:
             desc = _QueryDesc(0, 0)          # D3D11_QUERY_EVENT
             out = ctypes.c_void_p()
@@ -1460,7 +1483,8 @@ class D3DShaderBackground:
             flags = _GETDATA_DONOTFLUSH
             # Asked again after a short sleep, not in a spin: the core and the
             # GIL are the other threads' meanwhile.
-            time.sleep(0.0005)
+            if not spin:
+                time.sleep(0.0005)
         return False
 
     #: Frames given no GPU time before the device is taken not to give any.
@@ -1478,7 +1502,11 @@ class D3DShaderBackground:
                 self.gpu_times = False
                 return self.render_to_texture(width, height, *args, force=True, **kwargs)
         opened = self._timer.begin(tag)
-        tex = self.render_to_texture(width, height, *args, force=True, **kwargs)
+        self._measuring = True
+        try:
+            tex = self.render_to_texture(width, height, *args, force=True, **kwargs)
+        finally:
+            self._measuring = False
         if opened:
             self._timer.end()
         return tex
@@ -1506,7 +1534,11 @@ class D3DShaderBackground:
         if not self.wait_gpu():
             return self.render_to_texture(width, height, *args, **kwargs), None
         start = time.perf_counter()
-        tex = self.render_to_texture(width, height, *args, force=True, **kwargs)
+        self._measuring = True
+        try:
+            tex = self.render_to_texture(width, height, *args, force=True, **kwargs)
+        finally:
+            self._measuring = False
         ok = self.wait_gpu()
         return tex, ((time.perf_counter() - start) * 1000.0 if ok else None)
 
