@@ -1951,10 +1951,6 @@ def _renderer_kind(scene: Any) -> type:
     return MetalSceneRenderer if isinstance(scene, Scene) else MetalBackground
 
 
-def _framebuffer_only(renderer: Any) -> bool:
-    return bool(getattr(renderer, "framebuffer_only", True))
-
-
 class MacOSBackend(Backend):
     """macOS GUI backend (PyObjC). Coordinates stay base unit-based; this backend
     owns the base unit size and converts to pixels at render time."""
@@ -4956,12 +4952,7 @@ class MacOSBackend(Backend):
             layer.setZPosition_(-2.0)      # under everything, SceneView layers (-1) included
             self._metal_layer = layer
         if self._metal_layer is not None:
-            # A Scene's renderer copies a fractional frame into the drawable
-            # (MetalSceneRenderer); the renderer may also have been swapped.
-            self._metal_layer.setDevice_(self._metal.device)
-            self._metal_layer.setFramebufferOnly_(_framebuffer_only(self._metal))
-            if not isinstance(self._metal, MetalSceneRenderer):
-                self._metal_layer.setOpacity_(1.0)   # a Scene before may have faded it
+            self._metal_layer.setDevice_(self._metal.device)   # the renderer may be new
         if self._container is not None and self._container.layer() is not None:
             # The container's own layer wears the scene's backdrop color. It only
             # shows in the sliver a resize step exposes before the GPU layer's
@@ -5294,10 +5285,7 @@ class MacOSBackend(Backend):
             self._container.layer().addSublayer_(layer)
             self._fg_layer = layer
         if self._fg_layer is not None:
-            self._fg_layer.setDevice_(self._fg_metal.device)
-            self._fg_layer.setFramebufferOnly_(_framebuffer_only(self._fg_metal))
-            if not isinstance(self._fg_metal, MetalSceneRenderer):
-                self._fg_layer.setOpacity_(1.0)   # a Scene before may have faded it
+            self._fg_layer.setDevice_(self._fg_metal.device)   # the renderer may be new
         self._fit_foreground_layer()
 
     # --- SceneView (draw_scene_view) ------------------------------------------------

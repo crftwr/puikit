@@ -48,7 +48,7 @@ def _layer(renderer, w=32, h=16):
     layer = CAMetalLayer.layer()
     layer.setDevice_(renderer.device)
     layer.setPixelFormat_(PIXEL_FORMAT)
-    layer.setFramebufferOnly_(renderer.framebuffer_only)
+    layer.setFramebufferOnly_(False)          # the tests read the drawable back
     layer.setDrawableSize_(NSMakeSize(w, h))
     return layer
 
@@ -93,23 +93,65 @@ def test_a_foreground_renderer_clears_to_nothing():
     assert frames[0].clear == (0.0, 0.0, 0.0, 0.0) and frames[0].depth is None
 
 
-def test_a_fractional_frame_is_drawn_smaller_and_copied_into_the_corner():
+def _drawn(r, layer, monkeypatch, **kw):
+    """Render one frame and read back the drawable it went to (BGRA rows)."""
+    import puikit.gpu._metal as gm
+    seen = []
+    wrap = gm.Texture.wrap.__func__
+    monkeypatch.setattr(gm.Texture, "wrap",
+                        classmethod(lambda cls, *a, **k: seen.append(wrap(cls, *a, **k)) or seen[-1]))
+    assert r.render_to_layer(layer, 0.0, wait=True, **kw)
+    r._gpu._queue.commandBuffer()
+    cmd = r._gpu._queue.commandBuffer()
+    cmd.commit()
+    cmd.waitUntilCompleted()                  # the frame's buffer was queued before it
+    return seen[-1], r._gpu.read_texture(seen[-1])
+
+
+def _px(tex, data, x, y):
+    i = (y * tex.width + x) * 4
+    return tuple(data[i:i + 4])
+
+
+def _red(frame):
+    """Opaque red, whatever the clear: what a foreground's opacity scales."""
+    from puikit import gpu
+    frame.encoder.begin_render_pass([gpu.ColorAttachment(frame.color, clear=(1, 0, 0, 1))]).end()
+
+
+def test_a_full_opaque_frame_is_drawn_straight_into_the_drawable(monkeypatch):
+    frames = []
+    r = _renderer(Scene(draw=lambda f: (frames.append(f), _clear(f))))
+    tex, _ = _drawn(r, _layer(r), monkeypatch)
+    assert frames[0].color is tex and r._frame_tex is None
+
+
+def test_a_fractional_frame_is_drawn_smaller_and_put_in_the_corner(monkeypatch):
     frames = []
     r = _renderer(Scene(draw=lambda f: (frames.append(f), _clear(f)), backdrop=(0, 255, 0)))
-    assert not r.framebuffer_only
-    r.render_to_layer(_layer(r), 0.0, wait=True, fraction=0.5)
+    tex, px = _drawn(r, _layer(r), monkeypatch, fraction=0.5)
     f = frames[0]
-    assert (f.width, f.height) == (16, 8) and f.color is r._part
-    px = r._gpu.read_texture(f.color)
-    assert tuple(px[:4]) == (0, 255, 0, 255)               # bgra: the green backdrop
+    assert (f.width, f.height) == (16, 8) and f.color is r._frame_tex
+    assert _px(tex, px, 2, 2) == (0, 255, 0, 255)           # bgra: the green backdrop
+    assert _px(tex, px, 30, 14) == (0, 0, 0, 0)             # outside the frame
     assert r.drawn == (16.0, 8.0)
 
 
-def test_opacity_and_the_fade_are_the_layer_opacity():
-    r = _renderer(Scene(draw=_clear, opacity=0.5))
+def test_a_foreground_is_scaled_by_opacity_and_fade_not_the_layer(monkeypatch):
+    r = _renderer(Scene(draw=_red, opacity=0.5), transparent=True)
     layer = _layer(r)
-    r.render_to_layer(layer, 0.0, fade=0.5, wait=True)
-    assert layer.opacity() == pytest.approx(0.25)
+    tex, px = _drawn(r, layer, monkeypatch, fade=0.5)
+    b, g, red, a = _px(tex, px, 4, 4)
+    assert (b, g) == (0, 0) and red == pytest.approx(64, abs=2) and a == pytest.approx(64, abs=2)
+    assert layer.opacity() == 1.0
+
+
+def test_a_background_is_mixed_over_its_backdrop_by_opacity(monkeypatch):
+    r = _renderer(Scene(draw=_red, opacity=0.5, backdrop=(0, 255, 0)))
+    tex, px = _drawn(r, _layer(r), monkeypatch)
+    b, g, red, a = _px(tex, px, 4, 4)
+    assert b == 0 and a == 255
+    assert red == pytest.approx(128, abs=2) and g == pytest.approx(128, abs=2)
 
 
 def test_the_frame_rate_skips_frames_unless_forced():
@@ -170,12 +212,12 @@ def test_macos_runs_a_background_scene_and_swaps_renderers_with_the_kind():
     be.set_background(Scene(draw=lambda f: (frames.append(f), _clear(f))))
     assert isinstance(be._metal, MetalSceneRenderer)
     layer = be._metal_layer
-    assert layer is not None and not layer.framebufferOnly()
+    assert layer is not None and layer.framebufferOnly()
     assert be._bg_running                                    # its tick is armed
     be._render_shader(be._background, 1.0)
     be.set_background(Shader(source="fragment float4 puikit_bg_fragment() { return 1; }"))
     assert type(be._metal) is MetalBackground
-    assert be._metal_layer.framebufferOnly() and be._metal_layer.opacity() == 1.0
+    assert be._metal_layer is layer
     be.set_background(None)
     assert be._metal_layer is None
 
@@ -202,7 +244,7 @@ def test_macos_runs_a_foreground_scene_over_the_ui():
     be.set_foreground(Scene(draw=_clear))
     assert isinstance(be._fg_metal, MetalSceneRenderer) and be._fg_metal.transparent
     layer = be._fg_layer
-    assert layer is not None and not layer.isOpaque() and not layer.framebufferOnly()
+    assert layer is not None and not layer.isOpaque()
     assert layer.zPosition() > 0              # over the UI view's layer
     be.set_foreground(Scene(draw=_clear, opacity=0.0))       # a no-op: none
     assert be._fg_layer is None

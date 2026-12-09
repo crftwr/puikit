@@ -105,10 +105,13 @@ be written with puikit.gpu instead of PuiKit's own passes. What differs:
 - `frame.clear` is what to clear the target to: the `backdrop` (opaque) for a
   background, transparent for a foreground. A foreground draws premultiplied
   colour, its alpha how much it covers; it never takes input.
-- `opacity` and the idle fade are the layer's opacity, applied by the
-  backend, so `draw` never sees them.
+- `opacity` and the idle fade are applied by the backend in a composite
+  pass after `draw` (a foreground's colour scaled, a background mixed over
+  its backdrop), so `draw` never sees them. The layer's own opacity is the
+  backend's (the render scale's fade-in).
 - At a render scale below 1 the frame is a smaller target, scaled up by the
-  compositor; `draw` always fills the whole of `frame.color`.
+  compositor; `draw` always fills the whole of `frame.color`. A full-size
+  frame at full opacity is drawn straight into the drawable.
 - A `draw` that raises stops the scene: the traceback goes to stderr once, a
   background shows its backdrop and a foreground goes away. Setting a new
   `Scene` (even with the same `draw`) starts it again.

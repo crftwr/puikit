@@ -8,14 +8,21 @@ parking and live-resize presentation as a Shader without the backend
 knowing which it draws. Where a Shader's frame is PuiKit's passes, a Scene's
 is the app's ``draw(frame)`` with puikit.gpu.
 
-Two things differ, because the app draws the frame:
+The app always draws a whole target, so two things a Shader does in its own
+passes happen in a composite pass here (:data:`COMPOSITE`), from a texture
+the frame was drawn into to the drawable:
 
-- The fade and ``opacity`` are the layer's opacity, not a uniform.
+- ``opacity`` and the idle fade. A foreground's premultiplied colour is
+  scaled by them; a background is mixed over its backdrop. The layer's own
+  opacity is not touched: the backend sets it every frame (the render
+  scale's fade-in, ScaleCalibration.opacity), and a scene's opacity set
+  there too alternated with it - the UI under a 0.7 foreground flickered.
 - A frame drawn at a fraction of the drawable (the render scale's
-  calibration) goes to a texture that size and is copied into the
-  drawable's top-left corner, which the layer then shows (contentsRect);
-  the app always draws a whole target. The layer is therefore not
-  framebuffer-only (:attr:`framebuffer_only`).
+  calibration) lands in the drawable's top-left corner, which the layer then
+  shows (contentsRect).
+
+A full-size frame at full opacity needs neither and is drawn straight into
+the drawable.
 """
 
 from __future__ import annotations
@@ -26,14 +33,38 @@ import traceback
 from typing import Any
 
 from ._frame_gate import FrameGate
-from ._metal import HAVE_METAL, GpuWatch, Metal
+from ._metal import HAVE_METAL, GpuWatch
+
+COMPOSITE_VERTEX = """#version 450
+void main() {
+    vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+#: The frame (``scene``, top-left of the drawable, pixel for pixel) times
+#: ``params.x`` (opacity x fade): premultiplied for a foreground
+#: (``params.y`` 1), over ``backdrop`` for a background. Outside the frame
+#: nothing (the layer's contentsRect does not show it).
+COMPOSITE = """#version 450
+layout(location = 0) out vec4 color;
+layout(set = 0, binding = 0) uniform Composite { vec4 backdrop; vec4 params; };
+layout(set = 0, binding = 1) uniform sampler2D scene;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    ivec2 size = textureSize(scene, 0);
+    if (p.x >= size.x || p.y >= size.y) { color = vec4(0.0); return; }
+    vec4 c = texelFetch(scene, p, 0) * params.x;
+    color = params.y > 0.5 ? c : vec4(backdrop.rgb * (1.0 - c.a) + c.rgb, 1.0);
+}
+"""
 
 
 class MetalSceneRenderer:
     """Draws one :class:`~puikit.background.Scene` into a layer's drawable."""
 
-    #: The layer must allow blits into its drawable (a fractional frame).
-    framebuffer_only = False
+    #: Only rendered into (the composite pass writes the drawable).
+    framebuffer_only = True
 
     def __init__(self) -> None:
         self._gpu = None
@@ -50,8 +81,9 @@ class MetalSceneRenderer:
         self._error: "str | None" = None
         self._gate = FrameGate()
         self._frames = 0
-        self._part: Any = None           # the colour texture of a fractional frame
+        self._frame_tex: Any = None      # what the frame is drawn into, before the composite
         self._depth: Any = None
+        self._composite: Any = None      # (pipeline, sampler), built on first use
         self.timed = False
         self.transparent = False
         self.drawn: "tuple[float, float]" = (0.0, 0.0)
@@ -95,20 +127,35 @@ class MetalSceneRenderer:
             setattr(self, name, tex)
         return tex
 
+    def _composite_pipeline(self) -> Any:
+        if self._composite is None:
+            from .. import gpu
+            pipeline = self._gpu.create_render_pipeline(
+                COMPOSITE_VERTEX, fragment_source=COMPOSITE, name="scene-composite",
+                targets=[gpu.ColorTarget("bgra8unorm")])
+            self._composite = (pipeline, self._gpu.create_sampler("nearest"))
+        return self._composite
+
+    def _clear(self) -> "tuple[float, float, float, float]":
+        if self.transparent:
+            return (0.0, 0.0, 0.0, 0.0)
+        backdrop = self._scene.backdrop
+        if backdrop is None:
+            return (0.08, 0.08, 0.08, 1.0)   # the renderer's default (_metal._rgba)
+        return tuple(c / 255.0 for c in backdrop[:3]) + (1.0,)
+
     def render_to_layer(self, layer: Any, elapsed: float, fade: float = 1.0,
                         wait: bool = False, seed: float = 0.0,
                         seed_prev: "float | None" = None, seed_mix: float = 1.0,
                         pixel_scale: float = 1.0, fraction: float = 1.0,
                         force: bool = False) -> bool:
         """One frame of the scene into ``layer``; as MetalBackground's."""
+        from .. import gpu
         from ..background import SceneFrame
         from ..gpu._metal import CommandEncoder, Texture
         scene = self._scene
         if scene is None or not self.available or self.gpu_watch.stopped is not None:
             return False
-        opacity = max(0.0, min(1.0, float(scene.opacity) * float(fade)))
-        if abs(float(layer.opacity()) - opacity) > 1e-4:
-            layer.setOpacity_(opacity)
         if not force and self._too_soon(fade):
             return True
         drawable = layer.nextDrawable()
@@ -117,22 +164,18 @@ class MetalSceneRenderer:
         full = Texture.wrap(drawable.texture(), "bgra8unorm")
         width = max(1, int(full.width * fraction))
         height = max(1, int(full.height * fraction))
-        partial = (width, height) != (full.width, full.height)
-        color = (self._target("_part", width, height, "bgra8unorm", ("render",))
-                 if partial else full)
+        opacity = max(0.0, min(1.0, float(scene.opacity) * float(fade)))
+        direct = (width, height) == (full.width, full.height) and opacity >= 1.0
+        color = full if direct else self._target("_frame_tex", width, height, "bgra8unorm",
+                                                 ("render", "sampled"))
         depth = (self._target("_depth", width, height, "depth32float", ("render",))
                  if scene.depth else None)
         context = {"time": round(elapsed, 3), "size": f"{width}x{height}"}
-        if partial or self.timed:
+        if fraction < 1.0 or self.timed:
             context["fraction"] = fraction
         command = self.gpu_watch.command_buffer(self._gpu._queue, "scene", **context)
         encoder = CommandEncoder(self._gpu, command)
-        if self.transparent:
-            clear = (0.0, 0.0, 0.0, 0.0)
-        elif scene.backdrop is not None:
-            clear = tuple(c / 255.0 for c in scene.backdrop[:3]) + (1.0,)
-        else:
-            clear = (0.08, 0.08, 0.08, 1.0)
+        clear = self._clear()
         frame = SceneFrame(device=self._gpu, encoder=encoder, color=color, depth=depth,
                            width=width, height=height, scale=pixel_scale,
                            time=elapsed * float(scene.speed), frame=self._frames,
@@ -140,15 +183,19 @@ class MetalSceneRenderer:
                            seed_mix=seed_mix, clear=clear)
         try:
             scene.draw(frame)
+            if not direct:
+                pipeline, sampler = self._composite_pipeline()
+                values = pipeline.pack("Composite", {
+                    "backdrop": list(clear),
+                    "params": [opacity, 1.0 if self.transparent else 0.0, 0.0, 0.0]})
+                rp = encoder.begin_render_pass([gpu.ColorAttachment(full, clear=(0, 0, 0, 0))])
+                rp.set_pipeline(pipeline)
+                rp.set_bindings({0: values, 1: (color, sampler)})
+                rp.draw(3)
+                rp.end()
         except Exception as e:  # an app's draw: stop the scene, keep the app
             self._stop(f"{type(e).__name__}: {e}")
             return False
-        if partial:
-            blit = command.blitCommandEncoder()
-            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_(
-                color.mtl, 0, 0, Metal.MTLOriginMake(0, 0, 0), Metal.MTLSizeMake(width, height, 1),
-                full.mtl, 0, 0, Metal.MTLOriginMake(0, 0, 0))
-            blit.endEncoding()
         self._frames += 1
         self.drawn = (float(width), float(height))
         if wait:
