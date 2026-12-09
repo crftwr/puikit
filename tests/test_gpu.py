@@ -147,16 +147,155 @@ def test_drawing_with_a_binding_unset_is_refused(device):
     rp.set_vertex_buffer(0, scene.vertices)
     rp.set_vertex_buffer(1, scene.instance_buffer)
     rp.set_index_buffer(scene.indices)
-    rp.set_bindings({0: scene.frame_buffer})
+    rp.set_bindings({0: scene.pipeline.pack("Frame", scene.uniforms(0.0, 1.0))})
     with pytest.raises(gpu.GpuError, match="binding 1"):
         rp.draw_indexed(scene.index_count)
     rp.set_bindings({0: device.create_buffer(size=16, usage="uniform"),
                      1: (scene.texture, scene.sampler)})
     with pytest.raises(gpu.GpuError, match="needs .* bytes"):
         rp.draw_indexed(scene.index_count)
-    rp.set_bindings({0: scene.frame_buffer, 1: (scene.texture, scene.sampler)})
+    rp.set_bindings({0: scene.pipeline.pack("Frame", {}), 1: (scene.texture, scene.sampler)})
     rp.draw_indexed(scene.index_count)
     rp.end()
+
+
+FILL = """#version 450
+layout(std140, set = 0, binding = 0) uniform Fill { vec4 value; };
+layout(location = 0) out vec4 color;
+void main() { color = value; }
+"""
+
+FULLSCREEN = """#version 450
+void main() {
+    vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+
+def _fill(device, pipeline, attachment, value):
+    enc = device.create_command_encoder()
+    rp = enc.begin_render_pass([attachment])
+    rp.set_pipeline(pipeline)
+    rp.set_bindings({0: pipeline.pack("Fill", {"value": value})})
+    rp.draw(3)
+    rp.end()
+    device.submit(enc)
+
+
+@needs_gpu
+def test_bytes_bind_a_uniform_block_per_draw(device):
+    # Two draws, two values, one submit: bytes go with each draw.
+    pipeline = device.create_render_pipeline(FULLSCREEN, fragment_source=FILL,
+                                             targets=[gpu.ColorTarget("rgba8unorm")])
+    a = device.create_texture(4, 4, "rgba8unorm", ("render",))
+    b = device.create_texture(4, 4, "rgba8unorm", ("render",))
+    enc = device.create_command_encoder()
+    for tex, v in ((a, [1, 0, 0, 1]), (b, [0, 0, 1, 1])):
+        rp = enc.begin_render_pass([gpu.ColorAttachment(tex)])
+        rp.set_pipeline(pipeline)
+        rp.set_bindings({0: pipeline.pack("Fill", {"value": v})})
+        rp.draw(3)
+        rp.end()
+    device.submit(enc)
+    assert device.read_texture(a)[:4] == bytes((255, 0, 0, 255))
+    assert device.read_texture(b)[:4] == bytes((0, 0, 255, 255))
+    rp = device.create_command_encoder().begin_render_pass([gpu.ColorAttachment(a)])
+    rp.set_pipeline(pipeline)
+    rp.set_bindings({0: b"\0" * 8})
+    with pytest.raises(gpu.GpuError, match="needs 16 bytes"):
+        rp.draw(3)
+    rp.set_bindings({0: b"\0" * 5000})
+    with pytest.raises(gpu.GpuError, match="use a buffer"):
+        rp.draw(3)
+    rp.set_bindings({0: b"\0" * 16})
+    rp.draw(3)
+    rp.end()
+
+
+@needs_gpu
+def test_a_3d_texture_renders_and_reads_back_slice_by_slice(device):
+    pipeline = device.create_render_pipeline(FULLSCREEN, fragment_source=FILL,
+                                             targets=[gpu.ColorTarget("rgba8unorm")])
+    vol = device.create_texture(4, 4, "rgba8unorm", ("render", "sampled"), depth=3)
+    assert vol.dimension == "3d"
+    for z in range(3):
+        _fill(device, pipeline, gpu.ColorAttachment(vol, slice=z), [z / 2, 0, 0, 1])
+    assert [device.read_texture(vol, slice=z)[0] for z in range(3)] == [0, 128, 255]
+    with pytest.raises(gpu.GpuError, match="slice 3 of 3"):
+        device.create_command_encoder().begin_render_pass([gpu.ColorAttachment(vol, slice=3)])
+    flat = device.create_texture(4, 4, "rgba8unorm", ("render",))
+    with pytest.raises(gpu.GpuError, match="2D texture"):
+        device.create_command_encoder().begin_render_pass([gpu.ColorAttachment(flat, slice=1)])
+
+
+@needs_gpu
+def test_a_sampler3d_takes_only_a_3d_texture(device):
+    source = """#version 450
+layout(set = 0, binding = 0) uniform sampler3D vol;
+layout(location = 0) out vec4 color;
+void main() { color = texture(vol, vec3(0.5)); }
+"""
+    pipeline = device.create_render_pipeline(FULLSCREEN, fragment_source=source,
+                                             targets=[gpu.ColorTarget("rgba8unorm")])
+    out = device.create_texture(2, 2, "rgba8unorm", ("render",))
+    rp = device.create_command_encoder().begin_render_pass([gpu.ColorAttachment(out)])
+    rp.set_pipeline(pipeline)
+    rp.set_bindings({0: (device.create_texture(2, 2), device.create_sampler())})
+    with pytest.raises(gpu.GpuError, match="sampler3D"):
+        rp.draw(3)
+    rp.set_bindings({0: (device.create_texture(2, 2, depth=2), device.create_sampler())})
+    rp.draw(3)
+    rp.end()
+
+
+@needs_gpu
+def test_mipmaps_are_generated_from_level_0(device):
+    data = bytes((255, 255, 255, 255, 0, 0, 0, 255) * 4 + (0, 0, 0, 255, 255, 255, 255, 255) * 4)
+    tex = device.create_texture(8, 2, "rgba8unorm", ("sampled",), data, mip_levels="full")
+    assert tex.mip_levels == 4                     # 8x2, 4x1, 2x1, 1x1
+    device.generate_mipmaps(tex)
+    one = device.read_texture(tex, level=1)
+    assert len(one) == 4 * 1 * 4
+    assert all(120 <= v <= 135 for i, v in enumerate(one) if i % 4 != 3)   # averaged grey
+    with pytest.raises(gpu.GpuError, match="mip levels"):
+        device.create_texture(8, 2, mip_levels=5)
+    with pytest.raises(gpu.GpuError, match="level 4"):
+        device.read_texture(tex, level=4)
+
+
+@needs_gpu
+def test_samplers_take_a_mode_per_axis_and_a_mip_filter(device):
+    device.create_sampler("linear", ("repeat", "clamp-to-edge"), mipmap_filter="linear")
+    with pytest.raises(gpu.GpuError, match="mipmap_filter"):
+        device.create_sampler(mipmap_filter="cubic")
+    with pytest.raises(gpu.GpuError, match="address"):
+        device.create_sampler("linear", ("repeat", "wrap"))
+
+
+@needs_gpu
+def test_points_take_their_size_from_the_shader(device):
+    source = """#version 450
+#ifdef VERTEX
+void main() { gl_PointSize = 6.0; gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }
+#else
+layout(location = 0) out vec4 color;
+void main() { color = vec4(1.0); }
+#endif
+"""
+    pipeline = device.create_render_pipeline(source, vertex_defines={"VERTEX": 1},
+                                             targets=[gpu.ColorTarget("rgba8unorm")],
+                                             primitive=gpu.Primitive("point-list"))
+    out = device.create_texture(16, 16, "rgba8unorm", ("render",))
+    enc = device.create_command_encoder()
+    rp = enc.begin_render_pass([gpu.ColorAttachment(out, clear=(0, 0, 0, 1))])
+    rp.set_pipeline(pipeline)
+    rp.draw(1)
+    rp.end()
+    device.submit(enc)
+    px = device.read_texture(out)
+    lit = sum(1 for i in range(0, len(px), 4) if px[i] == 255)
+    assert lit == 36                               # a 6x6 square in the middle
 
 
 @needs_gpu

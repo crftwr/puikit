@@ -26,8 +26,7 @@ pipeline = device.create_render_pipeline(
     depth_stencil=gpu.DepthStencil())
 
 vertices = device.create_buffer(vertex_bytes, "vertex")
-frame = device.create_buffer(size=pipeline.block_size("Frame"), usage="uniform")
-frame.write(pipeline.pack("Frame", {"view_proj": m, "time": t}))
+frame = pipeline.pack("Frame", {"view_proj": m, "time": t})   # bytes, with the draw
 
 enc = device.create_command_encoder()
 rp = enc.begin_render_pass([gpu.ColorAttachment(color)], gpu.DepthAttachment(depth))
@@ -78,14 +77,35 @@ panel.set_layout(VSplit(Item(title, size="content"), Item(SceneView(draw), weigh
   the half that is in.
 - If `draw` raises, the view stops. It shows the error where the picture was
   and writes the traceback to stderr once. The rest of the UI keeps running.
+  `view.restart(draw=None)` starts it again (with a new `draw` if given),
+  clock and frame count from zero: how a page switching scenes recovers.
 - Without the `scene_view` capability (a terminal, or a backend not done yet)
   the view shows its `fallback` text and `draw` is never called.
 
-`examples/gpu_demos/main.py` is the cube in a window:
+## The demos
+
+`examples/gpu_demos` holds the 3D demos. Each is a class built for a colour
+format and drawing one frame into a colour and a depth texture (the shape
+is in `common.py`), so the same demo runs in a window, in the demo catalog's
+**3D** page and offscreen in `tests/test_gpu_demos.py`.
 
 ```bash
-python examples/gpu_demos/main.py      # space pause, +/- cubes, d dialog, q quit
+python examples/gpu_demos/main.py      # left/right switch, 1-8 jump, space pause, d dialog, q quit
 ```
+
+Together they cover what XeFM's backgrounds are built from, so each of those
+techniques can be seen working on the new layer before the scenes move to it:
+
+| Demo | Exercises | As in XeFM's |
+|---|---|---|
+| Lit cubes | vertex + index buffers, a per-instance buffer, a uniform block, a sampled texture, depth, culling | (the general case) |
+| Ray-traced planet | a fullscreen pass with no vertex buffer, all shading per pixel | Earth, Pelagic |
+| Starfield | points from `gl_VertexIndex` (`gl_PointSize`, `gl_PointCoord`), `max` and additive blends | starfield (mesh) |
+| Wave mesh | a grid made in the vertex stage, triangles + lines, premultiplied over with `less-equal` and no depth writes | wave (mesh) |
+| HDR bloom | `rgba16float` targets, a half-size target, five passes, one pipeline with values per draw | Crystal, the lens passes |
+| Baked volume | a 3D texture rendered slice by slice once, sampled as `sampler3D` in a ray march | the baked 3D targets |
+| Fragment depth | quads from `gl_InstanceIndex`, spheres traced per pixel writing `gl_FragDepth` | Crystal's traced panels |
+| Textured globe | an `rgba8unorm-srgb` image, its mips generated on the GPU, repeat/clamp per axis, 32-bit indices | Earth's map |
 
 ## What the app chooses
 
@@ -99,8 +119,25 @@ python examples/gpu_demos/main.py      # space pause, +/- cubes, d dialog, q qui
   written column-major. Members left out are zero. `block_size(name)` is the
   buffer size to allocate.
 - **Bindings.** `set_bindings({binding: object})`: a buffer for a block, a
-  `(texture, sampler)` pair for a `sampler2D`, a texture or a sampler for the
-  separate kinds. The binding number is the slot on every backend.
+  `(texture, sampler)` pair for a `sampler2D` or `sampler3D`, a texture or a
+  sampler for the separate kinds. The binding number is the slot on every
+  backend.
+- **Per-draw values.** A uniform block can also be given as bytes - what
+  `pipeline.pack` returns, up to 4096 - and goes with the draw. Each draw
+  keeps its own, so one pipeline can be drawn several times in a frame with
+  different values; a buffer written twice before a submit would give every
+  draw the last write. Per-frame values are best passed this way, since the
+  GPU may still be reading a buffer for the frame before.
+- **Textures.** `create_texture(w, h, format, usage, data, depth=1,
+  mip_levels=1)`: `depth` > 1 makes it 3D; `mip_levels="full"` gives the
+  whole chain, which `generate_mipmaps(texture)` fills from level 0. A
+  render pass writes one slice and one level (`ColorAttachment(slice=,
+  level=)`); `write_texture` / `read_texture` take a level (and a slice to
+  read). `rgba8unorm-srgb` samples as linear values.
+- **Samplers.** `create_sampler(filter, address, mipmap_filter="none")`:
+  `address` is one mode or one per axis (`("repeat", "clamp-to-edge")`).
+- **Blends.** `ColorTarget(format, blend)`, with `BLEND_OVER`
+  (premultiplied), `BLEND_ADD` and `BLEND_MAX` ready made.
 
 ## What PuiKit checks
 
@@ -115,9 +152,9 @@ At pipeline creation:
   buffers).
 
 At each draw: a pipeline is set, every vertex buffer it reads is set, every
-binding is set with the right kind of object, and every uniform buffer is
-large enough. Errors are `gpu.GpuError` with a sentence that names the
-binding or location.
+binding is set with the right kind of object (a 3D texture for a
+`sampler3D`), and every uniform buffer or bytes is large enough. Errors are
+`gpu.GpuError` with a sentence that names the binding or location.
 
 ## Conventions
 

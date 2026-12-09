@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 __all__ = ["GpuError", "Device", "VertexAttribute", "VertexBufferLayout", "BlendComponent",
-           "Blend", "BLEND_OVER", "BLEND_ADD", "ColorTarget", "DepthStencil", "Primitive",
+           "Blend", "BLEND_OVER", "BLEND_ADD", "BLEND_MAX", "ColorTarget", "DepthStencil", "Primitive",
            "ColorAttachment", "DepthAttachment", "VERTEX_FORMATS", "TEXTURE_FORMATS",
            "available_backends"]
 
@@ -126,10 +126,11 @@ class Blend:
     alpha: BlendComponent = BlendComponent()
 
 
-#: Premultiplied "over", and plain addition.
+#: Premultiplied "over", plain addition, and the larger of the two.
 BLEND_OVER = Blend(BlendComponent("add", "one", "one-minus-src-alpha"),
                    BlendComponent("add", "one", "one-minus-src-alpha"))
 BLEND_ADD = Blend(BlendComponent("add", "one", "one"), BlendComponent("add", "one", "one"))
+BLEND_MAX = Blend(BlendComponent("max", "one", "one"), BlendComponent("max", "one", "one"))
 
 
 @dataclass(frozen=True)
@@ -156,11 +157,14 @@ class Primitive:
 @dataclass(frozen=True)
 class ColorAttachment:
     """Where a pass's colour output ``location`` goes (by position in the
-    pass's list): ``view``, cleared to ``clear`` or loaded, stored or not."""
+    pass's list): ``view``, cleared to ``clear`` or loaded, stored or not.
+    ``slice`` picks the depth slice of a 3D texture, ``level`` the mip level."""
     view: Any
     load: str = "clear"              # clear, load
     clear: "tuple[float, float, float, float]" = (0.0, 0.0, 0.0, 0.0)
     store: str = "store"             # store, discard
+    slice: int = 0
+    level: int = 0
 
 
 @dataclass(frozen=True)

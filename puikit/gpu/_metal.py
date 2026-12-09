@@ -95,13 +95,21 @@ class Buffer:
 
 
 class Texture:
-    """A 2D texture: sampled, rendered into, or both (``usage``)."""
+    """A 2D texture, or 3D when ``depth`` > 1: sampled, rendered into, or both
+    (``usage``), with ``mip_levels`` levels."""
 
     def __init__(self, device: "MetalDevice", width: int, height: int, format: str,
-                 usage: "frozenset[str]") -> None:
+                 usage: "frozenset[str]", depth: int = 1, mip_levels: int = 1) -> None:
         self.width, self.height, self.format, self.usage = width, height, format, usage
-        desc = Metal.MTLTextureDescriptor.texture2DDescriptorWithPixelFormat_width_height_mipmapped_(
-            _mtl("MTLPixelFormat", _TEXTURE_FORMATS[format]), width, height, False)
+        self.depth, self.mip_levels = depth, mip_levels
+        self.dimension = "3d" if depth > 1 else "2d"
+        desc = Metal.MTLTextureDescriptor.alloc().init()
+        desc.setTextureType_(Metal.MTLTextureType3D if depth > 1 else Metal.MTLTextureType2D)
+        desc.setPixelFormat_(_mtl("MTLPixelFormat", _TEXTURE_FORMATS[format]))
+        desc.setWidth_(width)
+        desc.setHeight_(height)
+        desc.setDepth_(depth)
+        desc.setMipmapLevelCount_(mip_levels)
         flags = 0
         if "sampled" in usage:
             flags |= Metal.MTLTextureUsageShaderRead
@@ -121,23 +129,35 @@ class Texture:
         self = cls.__new__(cls)
         self.width, self.height = int(mtl.width()), int(mtl.height())
         self.format, self.usage, self.mtl = format, frozenset(usage), mtl
+        self.depth, self.mip_levels, self.dimension = 1, 1, "2d"
         return self
 
 
+_MIP_FILTERS = {"none": "NotMipmapped", "nearest": "Nearest", "linear": "Linear"}
+
+
 class Sampler:
-    def __init__(self, device: "MetalDevice", filter: str, address: str) -> None:
+    def __init__(self, device: "MetalDevice", filter: str, address: Any,
+                 mipmap_filter: str = "none") -> None:
         if filter not in ("nearest", "linear"):
             raise GpuError(f"filter {filter!r} is not nearest or linear")
-        if address not in _ADDRESS:
-            raise GpuError(f"address {address!r} is not one of {', '.join(_ADDRESS)}")
+        if mipmap_filter not in _MIP_FILTERS:
+            raise GpuError(f"mipmap_filter {mipmap_filter!r} is not none, nearest or linear")
+        # One mode for every axis, or (u, v) or (u, v, w).
+        modes = (address,) * 3 if isinstance(address, str) else tuple(address)
+        modes = (modes + (modes[-1],) * 3)[:3]
+        for m in modes:
+            if m not in _ADDRESS:
+                raise GpuError(f"address {m!r} is not one of {', '.join(_ADDRESS)}")
         desc = Metal.MTLSamplerDescriptor.alloc().init()
         f = _mtl("MTLSamplerMinMagFilter", filter.capitalize())
         desc.setMinFilter_(f)
         desc.setMagFilter_(f)
-        a = _mtl("MTLSamplerAddressMode", _ADDRESS[address])
-        desc.setSAddressMode_(a)
-        desc.setTAddressMode_(a)
-        desc.setRAddressMode_(a)
+        desc.setMipFilter_(_mtl("MTLSamplerMipFilter", _MIP_FILTERS[mipmap_filter]))
+        u, v, w = (_mtl("MTLSamplerAddressMode", _ADDRESS[m]) for m in modes)
+        desc.setSAddressMode_(u)
+        desc.setTAddressMode_(v)
+        desc.setRAddressMode_(w)
         self.mtl = device._device.newSamplerStateWithDescriptor_(desc)
 
 
@@ -227,7 +247,19 @@ class RenderPass:
 
     def _bind_one(self, prefix: str, r: Any, obj: Any) -> None:
         enc = self._enc
-        if r.kind in ("uniform_buffer", "storage_buffer"):
+        if r.kind == "uniform_buffer" and isinstance(obj, (bytes, bytearray)):
+            # Small per-draw values (pipeline.pack's output) go with the
+            # command, not through a buffer: each draw keeps its own, where
+            # one buffer written twice before a submit would give both draws
+            # the last write.
+            if len(obj) < r.size:
+                raise GpuError(f"binding {r.binding} ({r.block}) needs {r.size} bytes; "
+                               f"{len(obj)} given")
+            if len(obj) > 4096:
+                raise GpuError(f"binding {r.binding} ({r.block}): {len(obj)} bytes is more "
+                               f"than a draw carries (4096); use a buffer")
+            getattr(enc, f"set{prefix}Bytes_length_atIndex_")(bytes(obj), len(obj), r.binding)
+        elif r.kind in ("uniform_buffer", "storage_buffer"):
             if not isinstance(obj, Buffer):
                 raise GpuError(f"binding {r.binding} ({r.block}) takes a buffer")
             if obj.size < r.size:
@@ -238,6 +270,10 @@ class RenderPass:
             if not (isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[0], Texture)
                     and isinstance(obj[1], Sampler)):
                 raise GpuError(f"binding {r.binding} ({r.name}) takes (texture, sampler)")
+            want = "3d" if "3D" in r.type else "2d"
+            if obj[0].dimension != want:
+                raise GpuError(f"binding {r.binding} ({r.name}) is a {r.type}; "
+                               f"the texture is {obj[0].dimension}")
             getattr(enc, f"set{prefix}Texture_atIndex_")(obj[0].mtl, r.binding)
             getattr(enc, f"set{prefix}SamplerState_atIndex_")(obj[1].mtl, r.binding)
         elif r.kind in ("texture", "storage_texture"):
@@ -291,6 +327,14 @@ class CommandEncoder:
                 raise GpuError(f"colour attachment {i} is not a texture made for rendering")
             att = desc.colorAttachments().objectAtIndexedSubscript_(i)
             att.setTexture_(a.view.mtl)
+            if a.slice and a.view.dimension != "3d":
+                raise GpuError(f"colour attachment {i}: slice {a.slice} of a 2D texture")
+            if not 0 <= a.slice < a.view.depth:
+                raise GpuError(f"colour attachment {i}: slice {a.slice} of {a.view.depth}")
+            if not 0 <= a.level < a.view.mip_levels:
+                raise GpuError(f"colour attachment {i}: level {a.level} of {a.view.mip_levels}")
+            att.setDepthPlane_(a.slice)
+            att.setLevel_(a.level)
             att.setLoadAction_(Metal.MTLLoadActionClear if a.load == "clear"
                                else Metal.MTLLoadActionLoad)
             att.setClearColor_(Metal.MTLClearColorMake(*(float(c) for c in a.clear)))
@@ -346,9 +390,13 @@ class MetalDevice:
         return buf
 
     def create_texture(self, width: int, height: int, format: str = "rgba8unorm",
-                       usage: "Iterable[str]" = ("sampled",), data: Any = None) -> Texture:
-        """A 2D texture; ``usage`` of ``sampled``, ``render``, ``storage``.
-        ``data``: its pixels, rows top first, tightly packed."""
+                       usage: "Iterable[str]" = ("sampled",), data: Any = None, *,
+                       depth: int = 1, mip_levels: "int | str" = 1) -> Texture:
+        """A texture; ``usage`` of ``sampled``, ``render``, ``storage``.
+        ``depth`` > 1 makes it 3D (``sampler3D``; a pass renders one slice).
+        ``mip_levels``: a count, or ``"full"`` for the whole chain down to 1x1.
+        ``data``: level 0's pixels, rows top first, tightly packed, slice
+        after slice; :meth:`generate_mipmaps` fills the levels below."""
         if format not in _TEXTURE_FORMATS:
             raise GpuError(f"texture format {format!r} is not one of "
                            f"{', '.join(_TEXTURE_FORMATS)}")
@@ -356,15 +404,25 @@ class MetalDevice:
         unknown = usage - {"sampled", "render", "storage"}
         if unknown:
             raise GpuError(f"texture usage {', '.join(sorted(unknown))} unknown")
-        if width <= 0 or height <= 0:
-            raise GpuError(f"a texture of {width}x{height}")
-        tex = Texture(self, int(width), int(height), format, usage)
+        if width <= 0 or height <= 0 or depth <= 0:
+            raise GpuError(f"a texture of {width}x{height}x{depth}")
+        if depth > 1 and format in DEPTH_FORMATS:
+            raise GpuError("a depth texture cannot be 3D")
+        full = max(int(width), int(height), int(depth)).bit_length()
+        levels = full if mip_levels == "full" else int(mip_levels)
+        if not 1 <= levels <= full:
+            raise GpuError(f"{mip_levels!r} mip levels for {width}x{height}x{depth} "
+                           f"(1..{full})")
+        tex = Texture(self, int(width), int(height), format, usage, int(depth), levels)
         if data is not None:
             self.write_texture(tex, data)
         return tex
 
-    def create_sampler(self, filter: str = "linear", address: str = "clamp-to-edge") -> Sampler:
-        return Sampler(self, filter, address)
+    def create_sampler(self, filter: str = "linear", address: Any = "clamp-to-edge",
+                       mipmap_filter: str = "none") -> Sampler:
+        """``address``: one mode, or one per axis ``(u, v)`` / ``(u, v, w)``.
+        ``mipmap_filter``: ``none`` (level 0 only), ``nearest``, ``linear``."""
+        return Sampler(self, filter, address, mipmap_filter)
 
     def create_render_pipeline(self, source: str, *, vertex_defines: Any = None,
                                fragment_defines: Any = None,
@@ -458,37 +516,58 @@ class MetalDevice:
         if wait:
             encoder.mtl.waitUntilCompleted()
 
-    def write_texture(self, texture: Texture, data: Any) -> None:
-        """Replace ``texture``'s pixels: rows top first, tightly packed."""
+    @staticmethod
+    def _level_size(texture: Texture, level: int) -> "tuple[int, int, int]":
+        if not 0 <= level < texture.mip_levels:
+            raise GpuError(f"level {level} of a texture with {texture.mip_levels}")
+        return (max(1, texture.width >> level), max(1, texture.height >> level),
+                max(1, texture.depth >> level))
+
+    def write_texture(self, texture: Texture, data: Any, level: int = 0) -> None:
+        """Replace one level's pixels: rows top first, tightly packed, slice
+        after slice for a 3D texture."""
         bpp = TEXTURE_FORMATS[texture.format]
+        w, h, d = self._level_size(texture, level)
         raw = _bytes(data)
-        want = texture.width * texture.height * bpp
+        want = w * h * d * bpp
         if len(raw) != want:
-            raise GpuError(f"{len(raw)} bytes for a {texture.width}x{texture.height} "
+            raise GpuError(f"{len(raw)} bytes for level {level} ({w}x{h}x{d}) of a "
                            f"{texture.format} texture, which takes {want}")
         staging = self._device.newBufferWithBytes_length_options_(
             raw, len(raw), Metal.MTLResourceStorageModeShared)
         cmd = self._queue.commandBuffer()
         blit = cmd.blitCommandEncoder()
         blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_(
-            staging, 0, texture.width * bpp, len(raw),
-            Metal.MTLSizeMake(texture.width, texture.height, 1), texture.mtl, 0, 0,
-            Metal.MTLOriginMake(0, 0, 0))
+            staging, 0, w * bpp, w * h * bpp, Metal.MTLSizeMake(w, h, d), texture.mtl, 0,
+            level, Metal.MTLOriginMake(0, 0, 0))
         blit.endEncoding()
         cmd.commit()
 
-    def read_texture(self, texture: Texture) -> bytes:
-        """``texture``'s pixels once the GPU has finished what was submitted
-        before: rows top first, tightly packed, in its own format."""
+    def generate_mipmaps(self, texture: Texture) -> None:
+        """Fill levels 1.. from level 0 (on the GPU, after what was submitted)."""
+        if texture.mip_levels < 2:
+            return
+        cmd = self._queue.commandBuffer()
+        blit = cmd.blitCommandEncoder()
+        blit.generateMipmapsForTexture_(texture.mtl)
+        blit.endEncoding()
+        cmd.commit()
+
+    def read_texture(self, texture: Texture, level: int = 0, slice: int = 0) -> bytes:
+        """One level's pixels (one slice of a 3D texture) once the GPU has
+        finished what was submitted before: rows top first, tightly packed,
+        in its own format."""
         bpp = TEXTURE_FORMATS[texture.format]
-        size = texture.width * texture.height * bpp
+        w, h, d = self._level_size(texture, level)
+        if not 0 <= slice < d:
+            raise GpuError(f"slice {slice} of {d}")
+        size = w * h * bpp
         out = self._device.newBufferWithLength_options_(size, Metal.MTLResourceStorageModeShared)
         cmd = self._queue.commandBuffer()
         blit = cmd.blitCommandEncoder()
         blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_(
-            texture.mtl, 0, 0, Metal.MTLOriginMake(0, 0, 0),
-            Metal.MTLSizeMake(texture.width, texture.height, 1), out, 0,
-            texture.width * bpp, size)
+            texture.mtl, 0, level, Metal.MTLOriginMake(0, 0, slice),
+            Metal.MTLSizeMake(w, h, 1), out, 0, w * bpp, size)
         blit.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()

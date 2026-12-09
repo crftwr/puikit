@@ -4,7 +4,8 @@ What it shows of :mod:`puikit.gpu`:
 
 - a vertex buffer (position, normal, uv) and a 16-bit index buffer;
 - a second vertex buffer stepped per instance (offset, spin, tint);
-- a std140 uniform block with matrices, filled by name (``pipeline.pack``);
+- a std140 uniform block with matrices, packed by name (``pipeline.pack``) and
+  bound as bytes with the draw;
 - a sampled texture made on the CPU, with a sampler;
 - a depth buffer, back faces culled.
 
@@ -125,8 +126,6 @@ class CubeScene:
         self.set_instances(instances)
         self.texture = device.create_texture(64, 64, "rgba8unorm", ("sampled",), checker())
         self.sampler = device.create_sampler("nearest", "repeat")
-        self.frame_buffer = device.create_buffer(size=self.pipeline.block_size("Frame"),
-                                                 usage="uniform")
 
     def set_instances(self, instances) -> None:
         data = b"".join(struct.pack("<8f", *place, *tint) for place, tint in instances)
@@ -145,14 +144,21 @@ class CubeScene:
     def frame(self, encoder, color, depth, time: float,
               clear=(0.05, 0.06, 0.09, 1.0)) -> None:
         """Record one frame into ``color`` (and ``depth``, same size)."""
-        self.frame_buffer.write(self.pipeline.pack("Frame", self.uniforms(
-            time, color.width / color.height)))
+        # The block goes with the draw (bytes), not through a buffer the GPU
+        # may still be reading for the frame before.
+        frame = self.pipeline.pack("Frame", self.uniforms(time, color.width / color.height))
         rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=clear)],
                                        gpu.DepthAttachment(depth))
         rp.set_pipeline(self.pipeline)
         rp.set_vertex_buffer(0, self.vertices)
         rp.set_vertex_buffer(1, self.instance_buffer)
         rp.set_index_buffer(self.indices, "uint16")
-        rp.set_bindings({0: self.frame_buffer, 1: (self.texture, self.sampler)})
+        rp.set_bindings({0: frame, 1: (self.texture, self.sampler)})
         rp.draw_indexed(self.index_count, self.instance_count)
         rp.end()
+
+
+class CubeDemo(CubeScene):
+    title = "Lit cubes"
+    elements = ("vertex + index buffers, a per-instance buffer, a uniform block, "
+                "a sampled texture, depth, back-face culling")

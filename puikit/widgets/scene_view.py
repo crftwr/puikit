@@ -57,6 +57,16 @@ class SceneView(Widget):
         self._ticking = False
         self._drawn = False
 
+    def restart(self, draw: "Callable[[SceneFrame], None] | None" = None) -> None:
+        """Start again - with a new ``draw`` if given - after a failure or to
+        show something else: the error is cleared, the clock and frame count
+        go back to zero, and the next render draws again."""
+        if draw is not None:
+            self.draw_callback = draw
+        self.error = None
+        self._start = None
+        self._frames = 0
+
     # --- the backend's side -------------------------------------------------
 
     def render_frame(self, frame_args: "dict[str, Any]") -> bool:

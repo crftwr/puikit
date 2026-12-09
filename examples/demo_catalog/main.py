@@ -2537,26 +2537,41 @@ def build_gpu_page(panel: Panel) -> VSplit:
     # puikit.shaderc), the backend gives it a GPU surface under the UI. A
     # backend without the scene_view capability (TUI, for now Windows and the
     # web) shows the view's fallback text instead; the page never branches.
-    # The scene is examples/gpu_demos/cube.py, the same one its own demo runs.
+    # The demos are examples/gpu_demos (the same ones its own window runs);
+    # together they cover what XeFM's backgrounds are built from. Picking one
+    # restarts the view, so one that fails does not stop the others.
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gpu_demos"))
-    import cube
+    import demos
 
+    switcher = demos.DemoSwitcher()
+    elements = Label("", DIM)
     status = Label("", DIM)
-    scenes: dict = {}
 
     def draw(f) -> None:
-        scene = scenes.get(f.color.format)
-        if scene is None:
-            scene = scenes[f.color.format] = cube.CubeScene(f.device, f.color.format)
-        scene.frame(f.encoder, f.color, f.depth, f.time)
+        switcher.draw(f)
         status.text = f"{f.width}x{f.height} px on {f.device.name}"
 
     view = SceneView(draw, fallback="(SceneView: needs the scene_view capability - macOS for now)")
+
+    def pick(index: int, _title: str) -> None:
+        switcher.select(index)
+        elements.text = "Uses: " + switcher.current.elements
+        view.restart()
+
+    listview = ListView([d.title for d in switcher.demos], on_change=pick)
+    pick(0, "")
     return VSplit(
-        Item(Label("SceneView - a lit, textured, instanced cube drawn with puikit.gpu", DIM), size=1),
-        Item(view, weight=1),
-        Item(status, size=1),
+        Item(Label("SceneView - 3D demos drawn with puikit.gpu; up/down picks one", DIM), size=1),
+        Item(
+            HSplit(
+                Item(listview, size=22),
+                Item(VSplit(Item(elements, size=1), Item(view, weight=1),
+                            Item(status, size=1), gap=1), weight=1),
+                gap=2,
+            ),
+            weight=1,
+        ),
         gap=1,
     )
 

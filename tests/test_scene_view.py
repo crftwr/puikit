@@ -87,6 +87,26 @@ def test_a_draw_that_raises_stops_the_view_and_shows_the_error(capsys):
     assert backend.ticks[0]() is False               # its tick unregisters
 
 
+def test_restart_clears_the_error_and_the_clock():
+    calls = []
+
+    def bad(frame):
+        raise ValueError("bad")
+
+    backend = GpuMemoryBackend(width=60, height=10)
+    view = SceneView(bad)
+    panel = _panel(backend, view)
+    args = dict(device=None, encoder=None, color=None, depth=None, width=1, height=1, scale=1.0)
+    view.render_frame(args)
+    assert view.error is not None
+    view.restart(calls.append)
+    assert view.error is None
+    assert view.render_frame(args) and calls[0].frame == 0
+    backend.scene_views.clear()
+    panel.render()
+    assert [v for *_, v in backend.scene_views] == [view]   # shown again
+
+
 # --- macOS: a layer per view, under the UI ------------------------------------
 
 def _macos():
