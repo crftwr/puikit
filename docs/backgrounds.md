@@ -252,6 +252,43 @@ pattern, text - sets `adaptive_scale=False`: it is not measured and always
 renders at its own `resolution_scale` / `pixel_density`, shown at once,
 whatever it costs. A post effect is never part of this budget.
 
+### 3.3b What each pass costs (`PUIKIT_PASS_TIMES=1`)
+
+The budget sees a frame's GPU time, not which pass spent it. To find out, set
+`PUIKIT_PASS_TIMES=1`. The Metal and Direct3D 11 renderers then time every
+frame pass and log the averages every three seconds (logger
+`puikit.backends._pass_times`, INFO):
+
+    pass times, ms (starfield, 180 frames): xm_clear -> sf 0.13 |
+    sf_star_vs/sf_star_fs -> sf 0.04 | sf_composite -> screen 0.14 | total 0.31
+
+A pass is named as in a GPU capture:
+
+- `entry -> target` for a full-screen pass;
+- `vertex/entry -> target` for a geometry pass;
+- `screen` for the frame's own output;
+- `#1`, `#2` added where two passes would be called alike.
+
+The once passes are not timed. Neither are the frames that measure the scale
+(§3.3a), so the times are of the scale the scene settled on.
+
+The two renderers time a pass differently:
+
+- **Metal** gives each pass a command buffer of its own and reads its GPU start
+  and end; a pass is timed from the later of its start and the end of the pass
+  before. Nothing waits on the CPU.
+- **Direct3D 11** waits for the GPU before the frame and after each pass, and
+  times the wall clock in between, as the GL ES backends do with `glFinish`.
+  - That time is an upper bound: each pass also carries the wait's round trip,
+    about 0.5 to 1 ms in a VMware guest.
+  - It works where timestamp queries do not; the VMware SVGA adapter reports
+    every interval disjoint.
+  - The waits slow the frames down.
+
+It is a development aid: off unless set, and it costs nothing then. A tool or
+a test can instead set a renderer's `pass_times` to a `PassTimes` of its own and
+read it with `take()`.
+
 ### 3.4 Compiling on Windows
 
 fxc (`d3dcompiler_47`) inlines every call, so a ray-marched scene takes it
