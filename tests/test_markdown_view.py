@@ -104,6 +104,22 @@ def test_parse_inline_escape():
     assert all("bold" not in roles for _, roles, _ in runs)
 
 
+def test_a_backslash_before_anything_but_punctuation_stays():
+    # CommonMark escapes ASCII punctuation alone: a Windows path in an agent's
+    # reply read "C:Userscraftprojectsxefm" (#309).
+    def shown(src):
+        return "".join(text for text, _, _ in _parse_inline(src))
+
+    assert shown(r"C:\Users\craft\projects\xefm here") == r"C:\Users\craft\projects\xefm here"
+    assert shown(r"a \* b \_ c \U d \日") == r"a * b _ c \U d \日"
+    assert shown(r"C:\\Users \[x\] \`") == r"C:\Users [x] `"
+    assert shown("end \\") == "end \\"
+    link = _parse_inline(r"see [C:\Users\craft](file:///C:/Users/craft) now")
+    assert [(t, h) for t, roles, h in link if "link" in roles] == [
+        (r"C:\Users\craft", "file:///C:/Users/craft")]
+    assert _table_key_cell(r"C:\Users") == [(r"C:\Users", frozenset())]
+
+
 def test_parse_blocks():
     sems = parse_markdown(
         "# Title\n\npara line\n\n- item one\n- item two\n\n> quoted\n\n---\n"

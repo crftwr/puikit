@@ -80,6 +80,7 @@ import copy
 import math
 import os
 import re
+import string
 import time
 import unicodedata
 from dataclasses import dataclass, field, replace
@@ -471,12 +472,22 @@ def _trim_url(url: str) -> str:
     return url
 
 
+#: What a backslash escapes: ASCII punctuation alone (CommonMark 2.4). Before
+#: anything else it is a literal backslash, so ``C:\Users`` reads as written.
+_ESCAPABLE = frozenset(string.punctuation)
+
+
+def _escaped(text: str, i: int) -> bool:
+    """Whether the ``\\`` at ``i`` escapes the character after it."""
+    return i + 1 < len(text) and text[i + 1] in _ESCAPABLE
+
+
 def _match_bracket(text: str, i: int) -> int:
     """Index just past the ``]`` matching the ``[`` at ``i`` (respecting nesting
     and backslash escapes), or ``-1`` if unbalanced."""
     depth, j, n = 0, i, len(text)
     while j < n:
-        if text[j] == "\\":
+        if text[j] == "\\" and _escaped(text, j):
             j += 2
             continue
         if text[j] == "[":
@@ -553,7 +564,7 @@ def _scan_inline(
 
     while i < n:
         c = text[i]
-        if c == "\\" and i + 1 < n:
+        if c == "\\" and _escaped(text, i):
             buf.append(text[i + 1])
             i += 2
             continue
