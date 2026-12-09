@@ -27,7 +27,7 @@ from .event import Event
 from .font import Font, FontMetrics
 
 if TYPE_CHECKING:
-    from .background import Shader, Wallpaper
+    from .background import Scene, Shader, Wallpaper
     from .posteffect import PostEffect
 
 
@@ -1116,7 +1116,7 @@ class Backend(ABC):
 
     # --- background behind the UI --------------------------------------------
 
-    def set_background(self, background: "Shader | Wallpaper | None") -> None:
+    def set_background(self, background: "Shader | Scene | Wallpaper | None") -> None:
         """Set what is drawn *behind* the display list — the app's one background,
         of three kinds (see ``puikit.background``):
 
@@ -1124,6 +1124,9 @@ class Backend(ABC):
         * a ``Shader`` → **shader**: a GPU fragment shader painted across the
           window, with its own redraw tick. Gated on the ``background_shader``
           capability; a backend without it no-ops on this kind alone.
+        * a ``Scene`` → the app's own ``draw(frame)`` with ``puikit.gpu``, run as
+          a Shader is (tick, idle rules, render scale). Gated on
+          ``background_scene``; @preview (#308).
         * a ``Wallpaper`` → **wallpaper**: a single static image, drawn (no tick).
           Gated on ``background``.
 
@@ -1133,7 +1136,7 @@ class Backend(ABC):
         call is always safe. A backend that implements it keeps a shader running
         and re-fits the background across window resizes on its own."""
 
-    def set_foreground(self, scene: "Shader | None") -> None:
+    def set_foreground(self, scene: "Shader | Scene | None") -> None:
         """Set a scene drawn *over* everything else - the UI and its post effect
         included - as ``set_background`` sets one behind it.
 

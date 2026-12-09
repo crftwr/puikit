@@ -65,9 +65,9 @@ class StarfieldDemo:
         self.puffs = pipeline(gpu.BLEND_MAX)
         self.stars = pipeline(gpu.BLEND_ADD)
 
-    def frame(self, encoder, color, depth, time: float) -> None:
+    def frame(self, encoder, color, depth, time: float, clear=None) -> None:
         aspect, scale = color.width / color.height, color.height / 700.0
-        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=(0.0, 0.0, 0.02, 1.0))])
+        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=clear or (0.0, 0.0, 0.02, 1.0))])
         for pipeline, count, puff in ((self.puffs, PUFFS, 1.0), (self.stars, STARS, 0.0)):
             rp.set_pipeline(pipeline)
             rp.set_bindings({0: pipeline.pack("Frame", {"view": [aspect, time, scale, puff]})})

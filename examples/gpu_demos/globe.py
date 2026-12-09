@@ -103,7 +103,7 @@ class GlobeDemo:
         self.sampler = device.create_sampler("linear", ("repeat", "clamp-to-edge"),
                                              mipmap_filter="linear")
 
-    def frame(self, encoder, color, depth, time: float) -> None:
+    def frame(self, encoder, color, depth, time: float, clear=None) -> None:
         distance = 2.4 + 9.0 * (0.5 - 0.5 * math.cos(time * 0.35))
         view_proj = mat.multiply(
             mat.perspective(math.radians(40), color.width / color.height, 0.1, 50.0),
@@ -112,7 +112,7 @@ class GlobeDemo:
                              mat.rotation((0.0, 1.0, 0.0), time * 0.3))
         light = (0.8, 0.3, 0.6)
         n = math.sqrt(sum(c * c for c in light))
-        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=(0.0, 0.0, 0.0, 1.0))],
+        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=clear or (0.0, 0.0, 0.0, 1.0))],
                                        gpu.DepthAttachment(depth))
         rp.set_pipeline(self.pipeline)
         rp.set_vertex_buffer(0, self.vertices)

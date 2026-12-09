@@ -14,28 +14,15 @@ from __future__ import annotations
 
 import sys
 import time
-from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..backend import DEFAULT_STYLE, Style
+from ..background import SceneFrame
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
 from .base import Widget
 
-
-@dataclass
-class SceneFrame:
-    """What :class:`SceneView`'s ``draw`` gets each frame."""
-
-    device: Any          #: the puikit.gpu device the view's surface belongs to
-    encoder: Any         #: a command encoder; the backend submits it and presents
-    color: Any           #: the colour target (``color.format`` for pipelines)
-    depth: Any           #: a depth32float texture of the same size, or None
-    width: int           #: pixels
-    height: int
-    scale: float         #: pixels per point
-    time: float          #: seconds since the view first drew
-    frame: int           #: frames drawn so far
+__all__ = ["SceneFrame", "SceneView"]   # SceneFrame is puikit.background's, shared
 
 
 class SceneView(Widget):

@@ -40,6 +40,7 @@ import functools
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .backend import Color
 
@@ -831,3 +832,86 @@ class Shader:
         if not self.source_glsl:
             return None
         return GLSL_PRELUDE + "\n" + self.source_glsl
+
+
+# --- Scene: an app's own puikit.gpu drawing as a background or foreground -----
+
+
+@dataclass
+class SceneFrame:
+    """What a scene's ``draw`` gets each frame (#308, @preview) - in a
+    :class:`~puikit.widgets.SceneView`, as a :class:`Scene` background or
+    foreground alike."""
+
+    device: Any          #: the puikit.gpu device the surface belongs to
+    encoder: Any         #: a command encoder; the backend submits it and presents
+    color: Any           #: the colour target (``color.format`` for pipelines)
+    depth: Any           #: a depth32float texture of the same size, or None
+    width: int           #: pixels
+    height: int
+    scale: float         #: render pixels per point
+    time: float          #: seconds of the scene's clock
+    frame: int = 0       #: frames drawn so far
+    #: A whole number 0..65535 drawn when the scene is set and again when the
+    #: user comes back to a scene that parked; ``seed_prev`` keeps the one
+    #: before and ``seed_mix`` eases 0 -> 1 from it (as Shader's ``seed``).
+    seed: float = 0.0
+    seed_prev: float = 0.0
+    seed_mix: float = 1.0
+    #: The colour to clear to: the scene's ``backdrop`` behind the UI, fully
+    #: transparent over it (a foreground), else the app's own choice.
+    clear: "tuple[float, float, float, float] | None" = None
+
+
+@dataclass(frozen=True, eq=False)
+class Scene:
+    """A background or foreground the app draws itself with :mod:`puikit.gpu`
+    (#308, @preview): ``draw(frame)`` records each frame into a
+    :class:`SceneFrame`, as a :class:`~puikit.widgets.SceneView`'s does, so one
+    scene class serves a view, the background and the foreground.
+
+    The backend runs it as it runs a :class:`Shader`: drawn with each UI frame
+    and by its tick between them, at most ``frame_rate`` times a second, at
+    ``resolution_scale`` / ``pixel_density`` and below when it costs more than
+    its share of the GPU (``adaptive_scale``), parked when the app is idle -
+    holding its last frame, or dissolving first (``idle="fade"``).
+
+    Unlike a Shader's, ``opacity`` and the idle fade are the backend's: the
+    surface itself is made translucent, so ``draw`` never sees them. In the
+    foreground, clear to ``frame.clear`` (transparent) and draw premultiplied
+    colour; what stays transparent shows the UI.
+
+    A ``draw`` that raises stops the scene: the backdrop shows instead and the
+    error is reported once, as a shader that fails on the GPU.
+    """
+
+    draw: Any
+    backdrop: Color | None = None
+    opacity: float = 1.0
+    speed: float = 1.0
+    resolution_scale: float = 1.0
+    pixel_density: float = 0.0
+    frame_rate: float = 0.0
+    idle: str = "freeze"
+    #: Give ``draw`` a depth texture with each frame.
+    depth: bool = True
+    adaptive_scale: bool = True
+    label: str = ""
+
+    def __post_init__(self) -> None:
+        v = self.opacity
+        object.__setattr__(self, "opacity", 0.0 if v < 0.0 else 1.0 if v > 1.0 else float(v))
+        s = self.resolution_scale
+        object.__setattr__(self, "resolution_scale",
+                           0.1 if s < 0.1 else 1.0 if s > 1.0 else float(s))
+        object.__setattr__(self, "frame_rate", max(0.0, float(self.frame_rate or 0.0)))
+        object.__setattr__(self, "pixel_density", max(0.0, float(self.pixel_density or 0.0)))
+        object.__setattr__(self, "idle", "fade" if self.idle == "fade" else "freeze")
+
+    render_scale = Shader.render_scale
+    fades_when_idle = Shader.fades_when_idle
+
+    @property
+    def is_noop(self) -> bool:
+        """True when nothing would show: fully transparent."""
+        return self.opacity <= 0.0

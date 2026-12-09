@@ -118,7 +118,8 @@ class BloomDemo:
         rp.draw(3)
         rp.end()
 
-    def frame(self, encoder, color, depth, time: float) -> None:
+    def frame(self, encoder, color, depth, time: float, clear=None) -> None:
+        # clear: unused - every pixel is painted.
         t = self.targets.get(self.device, color.width, color.height)
         rp = encoder.begin_render_pass([gpu.ColorAttachment(t["hdr"], clear=(0.01, 0.01, 0.03, 1))])
         rp.set_pipeline(self.scene)

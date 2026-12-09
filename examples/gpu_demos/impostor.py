@@ -92,12 +92,12 @@ class ImpostorDemo:
             SHADER, vertex_defines={"VERTEX": 1}, name="impostor.glsl",
             targets=[gpu.ColorTarget(color_format)], depth_stencil=gpu.DepthStencil())
 
-    def frame(self, encoder, color, depth, time: float) -> None:
+    def frame(self, encoder, color, depth, time: float, clear=None) -> None:
         a = time * 0.15
         eye = (3.2 * math.sin(a), 1.4, 3.2 * math.cos(a))
         view = mat.look_at(eye, (0.0, -0.3, 0.0))
         proj = mat.perspective(math.radians(45), color.width / color.height, 0.1, 30.0)
-        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=(0.03, 0.03, 0.05, 1.0))],
+        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=clear or (0.03, 0.03, 0.05, 1.0))],
                                        gpu.DepthAttachment(depth))
         rp.set_pipeline(self.pipeline)
         for spheres, count in ((0.0, 1), (1.0, SPHERES)):

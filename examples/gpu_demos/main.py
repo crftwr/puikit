@@ -1,12 +1,14 @@
-"""PuiKit's 3D demos in a window: a SceneView between two lines of UI (#308).
+"""PuiKit's 3D demos in a window: a SceneView between two lines of UI, or
+the same draw as the window's background or foreground (#308).
 
 Run from the repository root (macOS; needs glslang and spirv-cross on PATH):
 
     python examples/gpu_demos/main.py
 
 Keys: left / right (or n / p) switch demos · 1-8 jump to one · space pause ·
-d a dialog over the view (the UI stays on top) · q quit. In a terminal the
-view shows its fallback text instead.
+b where it runs (a SceneView, the background, the foreground) · d a dialog
+over the view (the UI stays on top) · q quit. In a terminal the view shows
+its fallback text instead.
 """
 
 from __future__ import annotations
@@ -18,10 +20,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from puikit import EventType, Panel, Style, TextAttribute  # noqa: E402
+from puikit import EventType, Panel, Scene, Style, TextAttribute  # noqa: E402
 from puikit.backends import create_backend  # noqa: E402
 from puikit.layout import Item, VSplit  # noqa: E402
-from puikit.widgets import Label, SceneView, show_message_box  # noqa: E402
+from puikit.widgets import Label, LayoutView, SceneView, show_message_box  # noqa: E402
 
 import demos  # noqa: E402
 
@@ -33,6 +35,10 @@ class Demo:
         self.title = Label("", Style(attr=TextAttribute.BOLD), padding_px=4)
         self.status = Label("", padding_px=4)
         self.view = SceneView(self.draw)
+        self.note = Label("", padding_px=4)
+        self.surface = LayoutView(VSplit(Item(self.view, weight=1)))
+        self.backend = None
+        self.where = 0                       # WHERE: a SceneView, background, foreground
         self.select(0)
 
     def draw(self, f) -> None:
@@ -48,7 +54,31 @@ class Demo:
         self.title.text = (f" {n + 1}/{len(self.switcher.demos)}  {demo.title}  -  "
                            f"{demo.elements}")
         self.paused_at = None
+        self.apply()
+
+    WHERE = ("in a SceneView", "as the background", "as the foreground")
+
+    def apply(self) -> None:
+        """Run the current demo where ``where`` says: the same draw in each."""
         self.view.restart()
+        if self.backend is None:
+            return
+        title = self.switcher.current.title
+        # A new Scene each time: one whose draw raised starts again.
+        self.backend.set_background(Scene(draw=self.draw, label=title)
+                                    if self.where == 1 else None)
+        self.backend.set_foreground(Scene(draw=self.draw, opacity=0.7, label=title)
+                                    if self.where == 2 else None)
+        self.backend.set_surface_opacity(0.35 if self.where == 1 else 1.0)
+        if self.where == 0:
+            self.surface.set_layout(VSplit(Item(self.view, weight=1)))
+        else:
+            self.note.text = f" Running {self.WHERE[self.where]} (b: next)"
+            self.surface.set_layout(VSplit(Item(self.note, size="content")))
+
+    def next_where(self) -> None:
+        self.where = (self.where + 1) % len(self.WHERE)
+        self.apply()
 
     def toggle_pause(self) -> None:
         # Pause holds the scene's time; the view keeps redrawing that frame.
@@ -72,9 +102,11 @@ def main() -> None:
     backend = create_backend(args.backend, **window)
     with backend:
         panel = Panel(backend)
-        keys = Label(" left/right switch · 1-8 jump · space pause · d dialog · q quit",
+        demo.backend = backend
+        demo.apply()
+        keys = Label(" left/right switch · 1-8 jump · space pause · b where · d dialog · q quit",
                      padding_px=4)
-        panel.set_layout(VSplit(Item(demo.title, size="content"), Item(demo.view, weight=1),
+        panel.set_layout(VSplit(Item(demo.title, size="content"), Item(demo.surface, weight=1),
                                 Item(demo.status, size="content"), Item(keys, size="content")))
         panel.render()
 
@@ -92,6 +124,8 @@ def main() -> None:
                     demo.select(int(event.char) - 1)
                 elif event.key == "space" or event.char == " ":
                     demo.toggle_pause()
+                elif event.char == "b":
+                    demo.next_where()
                 elif event.char == "d":
                     show_message_box(panel, "A dialog over the 3D view: the UI stays on top.",
                                      title="SceneView")

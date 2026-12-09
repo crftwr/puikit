@@ -142,12 +142,12 @@ class CubeScene:
                 "time": time}
 
     def frame(self, encoder, color, depth, time: float,
-              clear=(0.05, 0.06, 0.09, 1.0)) -> None:
+              clear=None) -> None:
         """Record one frame into ``color`` (and ``depth``, same size)."""
         # The block goes with the draw (bytes), not through a buffer the GPU
         # may still be reading for the frame before.
         frame = self.pipeline.pack("Frame", self.uniforms(time, color.width / color.height))
-        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=clear)],
+        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=clear or (0.05, 0.06, 0.09, 1.0))],
                                        gpu.DepthAttachment(depth))
         rp.set_pipeline(self.pipeline)
         rp.set_vertex_buffer(0, self.vertices)

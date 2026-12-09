@@ -36,6 +36,7 @@ from puikit import (
     Menu,
     MenuItem,
     Panel,
+    Scene,
     Style,
     TextAttribute,
     Theme,
@@ -2533,40 +2534,77 @@ def build_terminal_page(panel: Panel) -> VSplit:
 # wide-character accounting (puikit.text) keeps the labels column-aligned on
 # both backends, so no page branches on the backend for its own name.
 def build_gpu_page(panel: Panel) -> VSplit:
-    # A SceneView: the app draws it with puikit.gpu (GLSL 450 compiled by
-    # puikit.shaderc), the backend gives it a GPU surface under the UI. A
-    # backend without the scene_view capability (TUI, for now Windows and the
-    # web) shows the view's fallback text instead; the page never branches.
-    # The demos are examples/gpu_demos (the same ones its own window runs);
-    # together they cover what XeFM's backgrounds are built from. Picking one
-    # restarts the view, so one that fails does not stop the others.
+    # One draw, three surfaces: the app draws with puikit.gpu (GLSL 450
+    # compiled by puikit.shaderc) and the same draw runs in a SceneView, as
+    # the window's background (a Scene, under translucent panes) or as its
+    # foreground (a Scene over everything, cleared to transparent). A backend
+    # without the capability (TUI; for now Windows and the web) shows the
+    # view's fallback text, and set_background / set_foreground no-op; the
+    # page never branches. The demos are examples/gpu_demos (the same ones
+    # its own window runs); together they cover what XeFM's backgrounds are
+    # built from. Picking one restarts it, so one that fails does not stop
+    # the others. Leaving the page clears the background and foreground
+    # (show_page).
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gpu_demos"))
     import demos
 
+    backend = panel.backend
     switcher = demos.DemoSwitcher()
     elements = Label("", DIM)
     status = Label("", DIM)
+    mode = {"index": 0}
 
     def draw(f) -> None:
         switcher.draw(f)
         status.text = f"{f.width}x{f.height} px on {f.device.name}"
 
     view = SceneView(draw, fallback="(SceneView: needs the scene_view capability - macOS for now)")
+    note = Label("", DIM)
+    surface = LayoutView(VSplit())
+
+    def apply() -> None:
+        index = mode["index"]
+        title = switcher.current.title
+        # A new Scene each time: one whose draw raised starts again.
+        backend.set_background(Scene(draw=draw, label=title) if index == 1 else None)
+        backend.set_foreground(Scene(draw=draw, opacity=0.7, label=title) if index == 2 else None)
+        backend.set_surface_opacity(0.35 if index == 1 else 1.0)
+        if index == 0:
+            view.restart()
+            surface.set_layout(VSplit(Item(view, weight=1)))
+            return
+        need = "background_scene" if index == 1 else "foreground_scene"
+        if not backend.capabilities.supports(need):
+            note.text = f"(needs the {need} capability - macOS for now)"
+        elif index == 1:
+            note.text = "The scene is the window's background, under translucent panes."
+        else:
+            note.text = ("The scene is the window's foreground, over the UI at 70 %; "
+                         "clicks still reach the UI.")
+        surface.set_layout(VSplit(Item(note, size=1)))
 
     def pick(index: int, _title: str) -> None:
         switcher.select(index)
         elements.text = "Uses: " + switcher.current.elements
-        view.restart()
+        apply()
+
+    def pick_mode(index: int, _title: str) -> None:
+        mode["index"] = index
+        apply()
 
     listview = ListView([d.title for d in switcher.demos], on_change=pick)
+    where = RadioGroup(["In a SceneView", "As the background", "As the foreground"],
+                       on_change=pick_mode)
     pick(0, "")
     return VSplit(
-        Item(Label("SceneView - 3D demos drawn with puikit.gpu; up/down picks one", DIM), size=1),
+        Item(Label("3D demos drawn with puikit.gpu; up/down picks one, the radio where it runs",
+                   DIM), size=1),
         Item(
             HSplit(
-                Item(listview, size=22),
-                Item(VSplit(Item(elements, size=1), Item(view, weight=1),
+                Item(VSplit(Item(listview, weight=1), Item(where, size="content"), gap=1),
+                     size=22),
+                Item(VSplit(Item(elements, size=1), Item(surface, weight=1),
                             Item(status, size=1), gap=1), weight=1),
                 gap=2,
             ),
@@ -2666,6 +2704,10 @@ def main() -> None:
         def show_page(index: int, name: str) -> None:
             nonlocal page_index
             page_index = index
+            # The 3D page may have put a scene behind or over the window.
+            backend.set_background(None)
+            backend.set_foreground(None)
+            backend.set_surface_opacity(1.0)
             content.set_layout(PAGES[index][1](panel))
             update_status()
 

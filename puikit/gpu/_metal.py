@@ -314,9 +314,11 @@ class RenderPass:
 class CommandEncoder:
     """One command buffer's worth of passes, submitted with :meth:`MetalDevice.submit`."""
 
-    def __init__(self, device: "MetalDevice") -> None:
+    def __init__(self, device: "MetalDevice", command: Any = None) -> None:
         self._device = device
-        self.mtl = device._queue.commandBuffer()
+        # A command buffer made elsewhere (a backend's, watched for GPU
+        # failures and timed) may be handed in; else a plain one.
+        self.mtl = command if command is not None else device._queue.commandBuffer()
 
     def begin_render_pass(self, color: "Iterable[ColorAttachment]",
                           depth: "DepthAttachment | None" = None) -> RenderPass:

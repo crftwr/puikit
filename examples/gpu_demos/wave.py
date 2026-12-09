@@ -88,10 +88,10 @@ class WaveDemo:
             depth_stencil=gpu.DepthStencil(depth_write=False, depth_compare="less-equal"),
             **common)
 
-    def frame(self, encoder, color, depth, time: float) -> None:
+    def frame(self, encoder, color, depth, time: float, clear=None) -> None:
         view_proj, eye = orbit_camera(time, color.width / color.height, distance=3.6,
                                       height=1.6, speed=0.1)
-        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=(0.0, 0.02, 0.05, 1.0))],
+        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=clear or (0.0, 0.02, 0.05, 1.0))],
                                        gpu.DepthAttachment(depth))
         for pipeline, per, lines in ((self.surface, 6, 0.0), (self.lines, 4, 1.0)):
             rp.set_pipeline(pipeline)

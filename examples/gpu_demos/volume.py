@@ -94,7 +94,8 @@ class VolumeDemo:
         self.sampler = device.create_sampler("linear", "clamp-to-edge")
         self.baked = False
 
-    def frame(self, encoder, color, depth, time: float) -> None:
+    def frame(self, encoder, color, depth, time: float, clear=None) -> None:
+        # clear: unused - every pixel is painted.
         if not self.baked:
             # The bake: one pass per slice, recorded ahead of this frame's march.
             for z in range(SIZE):

@@ -67,3 +67,18 @@ def test_the_switcher_builds_each_demo_once_per_format(device):
         switcher.draw(f)
         device.submit(f.encoder)
     assert len(switcher._built) == 2 and switcher.index == 1
+
+
+@pytest.mark.parametrize("cls", [demos.CubeDemo, demos.StarfieldDemo, demos.WaveDemo,
+                                 demos.ImpostorDemo, demos.GlobeDemo],
+                         ids=lambda c: c.__name__)
+def test_as_a_foreground_a_demo_with_a_clear_colour_clears_to_nothing(device, cls):
+    # The foreground's clear (transparent): the UI shows where nothing is drawn.
+    color = device.create_texture(W, H, "rgba8unorm", ("render",))
+    depth = device.create_texture(W, H, "depth32float", ("render",))
+    enc = device.create_command_encoder()
+    cls(device, "rgba8unorm").frame(enc, color, depth, 1.0, clear=(0.0, 0.0, 0.0, 0.0))
+    device.submit(enc)
+    px = device.read_texture(color)
+    alphas = {px[i + 3] for i in range(0, len(px), 4)}
+    assert 0 in alphas and len(alphas) > 1          # transparent around what it draws

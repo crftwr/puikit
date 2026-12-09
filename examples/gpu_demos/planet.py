@@ -61,7 +61,8 @@ class PlanetDemo:
             FULLSCREEN_VERTEX, fragment_source=FRAGMENT, name="planet.glsl",
             targets=[gpu.ColorTarget(color_format)])
 
-    def frame(self, encoder, color, depth, time: float) -> None:
+    def frame(self, encoder, color, depth, time: float, clear=None) -> None:
+        # clear: unused - every pixel is painted.
         rp = encoder.begin_render_pass([gpu.ColorAttachment(color)])
         rp.set_pipeline(self.pipeline)
         rp.set_bindings({0: self.pipeline.pack(

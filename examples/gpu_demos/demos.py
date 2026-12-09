@@ -3,7 +3,12 @@
 Each covers part of the GPU layer; together they cover what XeFM's
 backgrounds are built from (see each module's docstring for which).
 ``python examples/gpu_demos/main.py`` and the demo catalog's 3D page both
-switch between them.
+switch between them, as a SceneView, the window's background or its
+foreground (a puikit Scene with ``DemoSwitcher.draw`` as its draw).
+
+A demo is a class with ``title`` and ``elements`` and
+``frame(encoder, color, depth, time, clear=None)``; ``clear`` overrides its
+own clear colour (the foreground's transparent one) where it has one.
 """
 
 from __future__ import annotations
@@ -27,8 +32,10 @@ DEMOS = [CubeDemo, PlanetDemo, StarfieldDemo, WaveDemo, BloomDemo, VolumeDemo,
 
 
 class DemoSwitcher:
-    """One demo at a time for a SceneView's ``draw``: built on first use for
-    the frame's colour format, kept while switching back and forth."""
+    """One demo at a time for a SceneView's or a Scene's ``draw``: built on
+    first use for the frame's colour format, kept while switching back and
+    forth. As a foreground (``frame.clear`` transparent) a demo clears to
+    nothing, so the UI shows around what it draws."""
 
     def __init__(self, demos=DEMOS) -> None:
         self.demos = list(demos)
@@ -47,4 +54,6 @@ class DemoSwitcher:
         demo = self._built.get(key)
         if demo is None:
             demo = self._built[key] = self.current(frame.device, frame.color.format)
-        demo.frame(frame.encoder, frame.color, frame.depth, frame.time)
+        clear = getattr(frame, "clear", None)
+        clear = clear if clear is not None and clear[3] == 0.0 else None
+        demo.frame(frame.encoder, frame.color, frame.depth, frame.time, clear=clear)

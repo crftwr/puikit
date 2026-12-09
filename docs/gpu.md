@@ -6,9 +6,9 @@ them. Shaders are GLSL 450, compiled by [`puikit.shaderc`](shaderc.md). The
 app decides every input format: vertex layouts, uniform blocks and bindings
 come from the Python code and the shader, not from PuiKit.
 
-So far the API runs on Metal, offscreen and in a `SceneView` on macOS.
-Direct3D 11, GL ES, the background and foreground surfaces, and layer 2 (the
-declarative scene) come next; #308 tracks the plan.
+So far the API runs on Metal, on macOS: offscreen, in a `SceneView`, and as
+the window's background or foreground (a `Scene`). Direct3D 11, GL ES and
+layer 2 (the declarative scene) come next; #308 tracks the plan.
 
 ## A frame
 
@@ -82,6 +82,44 @@ panel.set_layout(VSplit(Item(title, size="content"), Item(SceneView(draw), weigh
 - Without the `scene_view` capability (a terminal, or a backend not done yet)
   the view shows its `fallback` text and `draw` is never called.
 
+## Behind or over the window: `Scene`
+
+The same `draw(frame)` runs as the window's background or foreground when it
+is wrapped in a `puikit.Scene` and set as a `Shader` is:
+
+```python
+backend.set_background(Scene(draw=draw, backdrop=theme.background))
+backend.set_foreground(Scene(draw=overlay, opacity=0.7))
+backend.set_surface_opacity(0.35)            # let the background through the panes
+```
+
+The backend runs a `Scene` with a `Shader`'s machinery - its tick, the idle
+fade or freeze (`idle`), `frame_rate`, `resolution_scale` / `pixel_density`,
+the render scale calibration against the scene's share of the GPU
+(`adaptive_scale`, `set_scene_budget`), live resize - so XeFM-style scenes can
+be written with puikit.gpu instead of PuiKit's own passes. What differs:
+
+- `frame.time` is the scene's clock (`speed` applied, slowed and parked with
+  the idle rules), not seconds since the first frame. `frame.seed`,
+  `seed_prev` and `seed_mix` are a Shader's seeds.
+- `frame.clear` is what to clear the target to: the `backdrop` (opaque) for a
+  background, transparent for a foreground. A foreground draws premultiplied
+  colour, its alpha how much it covers; it never takes input.
+- `opacity` and the idle fade are the layer's opacity, applied by the
+  backend, so `draw` never sees them.
+- At a render scale below 1 the frame is a smaller target, scaled up by the
+  compositor; `draw` always fills the whole of `frame.color`.
+- A `draw` that raises stops the scene: the traceback goes to stderr once, a
+  background shows its backdrop and a foreground goes away. Setting a new
+  `Scene` (even with the same `draw`) starts it again.
+- Capabilities `background_scene` and `foreground_scene`; a backend without
+  them no-ops, as for a Shader.
+
+The demo catalog's **3D** page and `examples/gpu_demos/main.py` (`b`) run
+each demo in a view, as the background or as the foreground. A demo with a
+clear colour of its own takes `frame.clear` instead when it is transparent,
+so as a foreground the UI shows around what it draws.
+
 ## The demos
 
 `examples/gpu_demos` holds the 3D demos. Each is a class built for a colour
@@ -90,7 +128,7 @@ is in `common.py`), so the same demo runs in a window, in the demo catalog's
 **3D** page and offscreen in `tests/test_gpu_demos.py`.
 
 ```bash
-python examples/gpu_demos/main.py      # left/right switch, 1-8 jump, space pause, d dialog, q quit
+python examples/gpu_demos/main.py      # left/right switch, 1-8 jump, space pause, b where, d dialog, q quit
 ```
 
 Together they cover what XeFM's backgrounds are built from, so each of those

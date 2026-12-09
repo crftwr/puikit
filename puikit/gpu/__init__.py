@@ -36,8 +36,9 @@ triangle faces front. Matrices for these are in :mod:`puikit.gpu.mat`.
 
 Resources are bound by binding number (set 0). Buffers: ``vertex``, ``index``,
 ``uniform``, ``storage``. A ``sampler2D`` binding takes a ``(texture, sampler)``
-pair. Only the offscreen surface exists so far: draw into a texture and read
-it back; the view widget, background and foreground surfaces come next.
+pair. The same draw runs offscreen (into a texture, read back), in a
+``SceneView`` widget, and as the window's background or foreground (a
+:class:`puikit.Scene`); each hands it a :class:`puikit.SceneFrame`.
 """
 
 from __future__ import annotations
