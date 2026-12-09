@@ -10,6 +10,7 @@ from .container import Container
 from .dragbar import DragBar
 from .drawer import Drawer, show_drawer
 from .dropdown import DropDown
+from .gpu_view import GpuFrame, GpuView
 from .image import ImageView
 from .json_view import JsonView
 from .label import Label
@@ -38,6 +39,8 @@ __all__ = [
     "ComboBox",
     "Container",
     "DragBar",
+    "GpuFrame",
+    "GpuView",
     "Drawer",
     "DropDown",
     "ImageView",

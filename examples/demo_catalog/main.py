@@ -52,6 +52,7 @@ from puikit.widgets import (
     ComboBox,
     Container,
     DropDown,
+    GpuView,
     ImageView,
     Label,
     LayoutView,
@@ -2531,6 +2532,35 @@ def build_terminal_page(panel: Panel) -> VSplit:
 # full-color glyph on GUI and as a (wide) text glyph on TUI — the shared
 # wide-character accounting (puikit.text) keeps the labels column-aligned on
 # both backends, so no page branches on the backend for its own name.
+def build_gpu_page(panel: Panel) -> VSplit:
+    # A GpuView: the app draws it with puikit.gpu (GLSL 450 compiled by
+    # puikit.shaderc), the backend gives it a GPU surface under the UI. A
+    # backend without the gpu_view capability (TUI, for now Windows and the
+    # web) shows the view's fallback text instead; the page never branches.
+    # The scene is examples/gpu_demos/cube.py, the same one its own demo runs.
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gpu_demos"))
+    import cube
+
+    status = Label("", DIM)
+    scenes: dict = {}
+
+    def draw(f) -> None:
+        scene = scenes.get(f.color.format)
+        if scene is None:
+            scene = scenes[f.color.format] = cube.CubeScene(f.device, f.color.format)
+        scene.frame(f.encoder, f.color, f.depth, f.time)
+        status.text = f"{f.width}x{f.height} px on {f.device.name}"
+
+    view = GpuView(draw, fallback="(GpuView: needs the gpu_view capability - macOS for now)")
+    return VSplit(
+        Item(Label("GpuView - a lit, textured, instanced cube drawn with puikit.gpu", DIM), size=1),
+        Item(view, weight=1),
+        Item(status, size=1),
+        gap=1,
+    )
+
+
 PAGES = [
     ("🏷️ Label", build_label_page),
     ("⌨️ Keys", build_keys_page),
@@ -2561,6 +2591,7 @@ PAGES = [
     ("🖼️ Images", build_images_page),
     ("💧 Alpha", build_alpha_page),
     ("🌈 Blending", build_blending_page),
+    ("🧊 3D", build_gpu_page),
 ]
 
 

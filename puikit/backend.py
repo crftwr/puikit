@@ -909,6 +909,13 @@ class Backend(ABC):
         of the two a caller should reach for."""
         raise CapabilityNotSupported("images")
 
+    def draw_gpu_view(self, x: float, y: float, w: float, h: float, view: Any) -> None:
+        """Show a :class:`~puikit.widgets.GpuView` in the rect (capability
+        ``gpu_view``): the backend gives it a GPU surface under the UI, calls
+        ``view.render_frame`` once per frame with a target to draw into, and
+        leaves the rect of the UI transparent over it."""
+        raise CapabilityNotSupported("gpu_view")
+
     def image_size(self, source: Any) -> tuple[int, int] | None:
         """Natural ``(width, height)`` of the image in pixels, or None if
         unknown. Lets the layout size an ImageView to its aspect ratio

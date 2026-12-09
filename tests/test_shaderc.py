@@ -1,0 +1,183 @@
+"""The shader toolchain (puikit/shaderc, #308)."""
+
+import struct
+
+import pytest
+
+from puikit import shaderc
+from puikit.shaderc import _reflect
+
+HAVE_TOOLS = shaderc.missing() is None
+needs_tools = pytest.mark.skipif(not HAVE_TOOLS, reason="glslang / spirv-cross not installed")
+
+#: A lit, instanced, textured cube: a vertex buffer, a std140 block with a
+#: matrix, a std430 storage buffer and a sampled texture.
+CUBE = """#version 450
+layout(std140, set = 0, binding = 0) uniform Frame {
+    mat4 view_proj;
+    vec4 light_dir;
+    float time;
+};
+layout(std430, set = 0, binding = 1) readonly buffer Instances { vec4 offsets[]; };
+layout(set = 0, binding = 2) uniform sampler2D albedo;
+#ifdef VERTEX
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec3 normal;
+layout(location = 2) in vec2 uv;
+layout(location = 0) out vec3 v_normal;
+layout(location = 1) out vec2 v_uv;
+void main() {
+    vec4 o = offsets[gl_InstanceIndex];
+    v_normal = normal;
+    v_uv = uv;
+    gl_Position = view_proj * vec4(position + o.xyz, 1.0);
+}
+#else
+layout(location = 0) in vec3 v_normal;
+layout(location = 1) in vec2 v_uv;
+layout(location = 0) out vec4 color;
+void main() {
+    float lit = max(dot(normalize(v_normal), -light_dir.xyz), 0.0);
+    color = vec4(texture(albedo, v_uv).rgb * lit, 1.0);
+}
+#endif
+"""
+
+#: The same without the storage buffer: what GL ES 3.0 can run.
+PLAIN = """#version 450
+layout(std140, set = 0, binding = 0) uniform Frame { mat4 view_proj; vec4 tint; };
+#ifdef VERTEX
+layout(location = 0) in vec3 position;
+void main() { gl_Position = view_proj * vec4(position, 1.0); }
+#else
+layout(location = 0) out vec4 color;
+void main() { color = tint; }
+#endif
+"""
+
+#: Reflection JSON as spirv-cross prints it, cut down to a uniform block.
+REFLECT = {
+    "entryPoints": [{"name": "main", "mode": "frag"}],
+    "types": {"_9": {"name": "Frame", "members": [
+        {"name": "view_proj", "type": "mat4", "offset": 0, "matrix_stride": 16},
+        {"name": "light", "type": "vec3", "offset": 64},
+        {"name": "time", "type": "float", "offset": 76},
+        {"name": "weights", "type": "float", "array": [3], "array_size_is_literal": [True],
+         "offset": 80, "array_stride": 16},
+        {"name": "count", "type": "int", "offset": 128},
+    ]}},
+    "ubos": [{"type": "_9", "name": "Frame", "block_size": 132, "set": 0, "binding": 0}],
+    "textures": [{"type": "sampler3D", "name": "volume", "set": 0, "binding": 3}],
+    "outputs": [{"type": "vec4", "name": "a", "location": 0},
+                {"type": "vec4", "name": "b", "location": 1}],
+}
+
+
+def _floats(data, offset, n):
+    return struct.unpack_from(f"<{n}f", data, offset)
+
+
+# --- reflection and packing (no compiler needed) ---------------------------------------
+
+def test_reflection_reads_blocks_members_and_textures():
+    refl = _reflect.parse(REFLECT, "fragment")
+    frame = refl.by_name("Frame")
+    assert (frame.kind, frame.set, frame.binding, frame.size) == ("uniform_buffer", 0, 0, 132)
+    assert [m.name for m in frame.members] == ["view_proj", "light", "time", "weights", "count"]
+    assert frame.members[3].array == (3,) and frame.members[3].array_stride == 16
+    assert refl.resource(0, 3).type == "sampler3D"
+    assert [v.name for v in refl.outputs] == ["a", "b"]
+
+
+def test_values_go_to_the_offsets_reflection_gives():
+    frame = _reflect.parse(REFLECT, "fragment").by_name("Frame")
+    m = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]]   # m[row][col]
+    data = shaderc.pack(frame, {"view_proj": m, "light": (0.5, 0.25, 1.0), "time": 2.5,
+                                "weights": [1, 2, 3], "count": 7})
+    assert len(data) == 144                                   # 132 rounded up to 16
+    assert _floats(data, 0, 4) == (1, 5, 9, 13)               # first column
+    assert _floats(data, 48, 4) == (4, 8, 12, 16)             # last column
+    assert _floats(data, 64, 4) == (0.5, 0.25, 1.0, 2.5)      # vec3, then the float in its pad
+    assert [_floats(data, 80 + 16 * i, 1)[0] for i in range(3)] == [1, 2, 3]
+    assert struct.unpack_from("<i", data, 128) == (7,)
+
+
+def test_a_member_left_out_is_zero_and_a_wrong_one_is_refused():
+    frame = _reflect.parse(REFLECT, "fragment").by_name("Frame")
+    assert shaderc.pack(frame, {}) == bytes(144)
+    with pytest.raises(shaderc.PackError, match="no member 'tme'"):
+        shaderc.pack(frame, {"tme": 1.0})
+    with pytest.raises(shaderc.PackError, match="vec3 takes 3 values"):
+        shaderc.pack(frame, {"light": (1.0, 2.0)})
+    with pytest.raises(shaderc.PackError, match="4 elements for an array of 3"):
+        shaderc.pack(frame, {"weights": [1, 2, 3, 4]})
+
+
+def test_what_a_target_lacks_is_said_before_drawing():
+    refl = _reflect.parse({**REFLECT, "ssbos": [{"type": "_9", "name": "Data", "set": 0,
+                                                 "binding": 1, "block_size": 0}]}, "fragment")
+    assert shaderc.needs(refl) == {"storage_buffer", "texture3d", "multiple_outputs"}
+    assert shaderc.unsupported(refl, "msl") == []
+    assert shaderc.unsupported(refl, "essl") == [
+        "fragment stage needs storage_buffer, which essl lacks"]
+
+
+def test_the_key_changes_with_anything_that_changes_the_output():
+    base = shaderc.cache_key("src", "vertex", {"A": 1}, toolchain="t1")
+    assert base == shaderc.cache_key("src", "vertex", [("A", 1)], toolchain="t1")
+    for other in (shaderc.cache_key("src2", "vertex", {"A": 1}, toolchain="t1"),
+                  shaderc.cache_key("src", "fragment", {"A": 1}, toolchain="t1"),
+                  shaderc.cache_key("src", "vertex", {"A": 2}, toolchain="t1"),
+                  shaderc.cache_key("src", "vertex", {"A": 1}, ("msl",), toolchain="t1"),
+                  shaderc.cache_key("src", "vertex", {"A": 1}, toolchain="t2")):
+        assert other != base
+
+
+# --- compiling ---------------------------------------------------------------------------
+
+@needs_tools
+def test_a_stage_compiles_for_every_target_with_its_slots_from_the_bindings():
+    vs = shaderc.compile_stage(CUBE, "vertex", {"VERTEX": 1}, name="cube")
+    assert vs.spirv[:4] == b"\x03\x02\x23\x07"               # the SPIR-V magic number
+    kinds = {(r.binding, r.kind) for r in vs.reflection.resources}
+    assert kinds == {(0, "uniform_buffer"), (1, "storage_buffer"), (2, "sampled_texture")}
+    assert [v.name for v in vs.reflection.inputs] == ["position", "normal", "uv"]
+    assert [m.offset for m in vs.reflection.by_name("Frame").members] == [0, 64, 80]
+    msl, hlsl = vs.sources["msl"], vs.sources["hlsl"]
+    assert "[[buffer(0)]]" in msl and "[[buffer(1)]]" in msl and "vertex " in msl
+    assert "register(b0)" in hlsl and "register(t1)" in hlsl and "register(t2)" in hlsl
+    assert vs.entry == {"msl": "main0", "hlsl": "main", "essl": "main"}
+
+
+@needs_tools
+def test_gl_es_is_refused_a_storage_buffer_and_takes_the_rest():
+    vs = shaderc.compile_stage(CUBE, "vertex", {"VERTEX": 1})
+    assert shaderc.unsupported(vs, "essl") == [
+        "vertex stage needs storage_buffer, which essl lacks"]
+    plain = shaderc.compile_stage(PLAIN, "fragment")
+    assert shaderc.unsupported(plain, "essl") == []
+    assert plain.sources["essl"].startswith("#version 300 es")
+
+
+@needs_tools
+def test_a_compile_error_names_the_source_and_the_line():
+    with pytest.raises(shaderc.ShaderError) as e:
+        shaderc.compile_stage("#version 450\nvoid main() { undefined_thing(); }\n",
+                              "fragment", name="broken.glsl")
+    assert "broken.glsl" in str(e.value) and ":2:" in str(e.value)
+    assert "undefined_thing" in str(e.value)
+
+
+@needs_tools
+def test_the_metal_source_is_one_metal_compiles():
+    from puikit.backends._metal import HAVE_METAL
+    if not HAVE_METAL:
+        pytest.skip("Metal unavailable")
+    import Metal
+    device = Metal.MTLCreateSystemDefaultDevice()
+    for stage, defines in (("vertex", {"VERTEX": 1}), ("fragment", None)):
+        compiled = shaderc.compile_stage(CUBE, stage, defines)
+        library, error = device.newLibraryWithSource_options_error_(
+            compiled.sources["msl"], None, None)
+        assert library is not None, error
+        assert library.newFunctionWithName_(compiled.entry["msl"]) is not None

@@ -1282,6 +1282,23 @@ class DrawContext:
         gy = y + h // 2
         self.draw_text(gx, gy, glyph)
 
+    def draw_gpu_view(self, view: Any, fallback: str = "", style: Style = DEFAULT_STYLE) -> bool:
+        """Show ``view`` (a :class:`~puikit.widgets.GpuView`) over this whole
+        widget: the backend draws it on the GPU in a surface of its own, under
+        the UI, and leaves this rect of the UI transparent so it shows. Returns
+        whether it is drawn; without the ``gpu_view`` capability ``fallback``
+        is written in the middle instead, and False comes back."""
+        if self._caps.supports("gpu_view"):
+            r = self._rect
+            self._backend.draw_gpu_view(r.x, r.y, r.w, r.h, view)
+            return True
+        self.fill_rect(0, 0, self._rect.w, self._rect.h, style)
+        if fallback:
+            from .text import display_width
+            x = max(0, (self.width - display_width(fallback)) // 2)
+            self.draw_text(x, self.height // 2, fallback, style)
+        return False
+
     def fill_rect(
         self, x: float, y: float, w: float, h: float, style: Style = DEFAULT_STYLE,
         *, opacity: float | None = None,
