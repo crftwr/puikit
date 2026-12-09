@@ -45,7 +45,10 @@ vec2 box(vec3 ro, vec3 rd) {
     vec3 lo = min(t0, t1), hi = max(t0, t1);
     return vec2(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
 }
-float density(vec3 p) { return texture(volume, p * 0.5 + 0.5).r; }
+// textureLod, not texture: sampled in a loop of varying length, where an
+// implicit-gradient sample has no derivatives to take (Direct3D's compiler
+// refuses it; the volume has one level anyway).
+float density(vec3 p) { return textureLod(volume, p * 0.5 + 0.5, 0.0).r; }
 
 void main() {
     vec2 p = (uv * 2.0 - 1.0) * vec2(eye.w, -1.0);

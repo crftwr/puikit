@@ -98,14 +98,48 @@ For now the compilers are the command-line tools:
 
 Results are kept in memory, and on disk where `shader_cache_dir()` names a
 folder. The key is the source, stage, defines, targets and toolchain version
-(`shaderc.cache_key`), the same key a precompiled bundle will be looked up by.
+(`shaderc.cache_key`).
 
 Both tools are permissively licensed: glslang under BSD-3-Clause, SPIRV-Cross
 under Apache-2.0. The GPL-3.0 text in glslang's licence file is a Bison
 exception left from when glslang used Bison, which it no longer does.
 
-Two pieces are planned:
+What each target gets beyond the plain translation:
 
-- packaged apps ship their shaders precompiled, so they need no compiler;
-- the compiler libraries will be bundled per platform for compiling at run
-  time without the tools.
+- **ESSL vertex stages** are written with y negated (`--flip-vert-y`), so a
+  GL target's rows land as on Metal and Direct3D: row 0 at the top. A GL
+  executor draws the frame upside down onto its canvas and takes the other
+  winding as front-facing.
+- **HLSL** is written with SPIRV-Cross's compatibility option. Direct3D 11
+  has no point size: `gl_PointSize` is dropped, and `gl_PointCoord` reads
+  `(0.5, 0.5)`, so a points pass draws one-pixel dots. The `point_size`
+  capability (`CAPABILITIES`) says which targets size points.
+
+## Precompiled bundles
+
+A packaged app, or a platform without the tools (Android, a Windows machine
+without the Vulkan SDK), runs its shaders from a bundle: every stage it uses,
+compiled for every target ahead of time.
+
+- **Recording.** Run the app, or its tests, with
+  `PUIKIT_SHADER_BUNDLE_RECORD=<file>` on a machine with the tools. Every
+  stage compiled is compiled for all targets and written to the file at
+  exit, merged into what it holds.
+  `shaderc.write_bundle(path)` does the same from code.
+- **Loading.** `shaderc.add_bundle(path)` (or a mapping), or
+  `PUIKIT_SHADER_BUNDLE` (paths separated by `os.pathsep`). A bundle is
+  looked at before the tools.
+- **The key** (`shaderc.bundle_key`) is the source, stage, defines and
+  `shaderc.FORMAT`, not the toolchain, so a bundle made with one version of
+  the tools serves a machine with none. A bundle of another `FORMAT` is
+  ignored, with a warning.
+- **Without the tools**, a stage missing from the bundle raises
+  `ShaderError`, naming the stage.
+- `shaderc.available()` is true when the tools are there or an app bundle
+  is loaded; `shaderc.bundled()` lists what the bundles hold.
+
+PuiKit's own stages (a Scene's composite) ship in
+`puikit/shaderc/builtin.json`, made by `scripts/make_shader_bundle.py`.
+
+Planned: the compiler libraries bundled per platform, for compiling at run
+time without the tools.

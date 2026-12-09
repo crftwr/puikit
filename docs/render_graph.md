@@ -1,9 +1,15 @@
 # Layer 2: the render graph — Design (#308)
 
-Status: phase 1 (§11) is implemented, @preview: `puikit.gpu.graph`, run by
-the Python executor on Metal, in a `SceneView`, as the background and as the
-foreground on macOS. Phases 2-5 are not started. The decisions in §12 are
-taken. Layer 1 (`puikit.gpu`, `Scene(draw=)`, `SceneView`) is described in
+Status: phases 1-4 (§11) are implemented, @preview. `puikit.gpu.graph` runs
+on every GPU backend:
+
+- the Python executor on Metal (macOS) and Direct3D 11 (Windows): in a
+  `SceneView`, as the background and as the foreground;
+- the WebGL2 executor in the web client;
+- the GL ES 3 executor in XeFM Pocket (Android).
+
+The last two run the background and foreground only. Phase 5 is not started.
+The decisions in §12 are taken; §14 lists what phases 2-4 added. Layer 1 (`puikit.gpu`, `Scene(draw=)`, `SceneView`) is described in
 [`gpu.md`](gpu.md).
 
 The tie-breaker for every choice here: first, can XeFM's backgrounds be
@@ -335,12 +341,20 @@ The executors outside Python receive the graph as data:
   - Android: by path.
 
 Sent with the `background` / `foreground` messages that carry a `Shader`
-graph today. The `kind` field tells the two apart.
+graph today, with `kind: "rgraph"` and the document under `graph`.
+`puikit/gpu/_wire.py` (`graph_message`) makes it; its module docstring is
+the reference for the fields. A parameter change is a message of its own:
+`{"type": "scene_params", "layer", "values", "transition"}`.
 
 The Python side therefore needs the toolchain (glslang and SPIRV-Cross) or
-the precompiled bundle (#308) to make the ESSL. On Android, Python runs
-on the device without the tools, so **Android needs the precompiled bundle
-before Layer 2 runs there**.
+the precompiled bundle ([`shaderc.md`](shaderc.md)) to make the ESSL. On
+Android, Python runs on the device without the tools, so **an Android app
+ships the bundle of its graphs' stages**.
+
+The ESSL vertex stages are written with y negated (`--flip-vert-y`), so a
+GL target's rows land as on Metal and Direct3D: row 0 at the top, `v = 0`.
+The client's composite then draws the frame upside down onto the canvas,
+and its front face is the other winding.
 
 ## 8. Executors
 
@@ -360,14 +374,16 @@ The surface's composite pass applies opacity and the fade, as for a Layer 1
 
 | Executor | Where | Notes |
 |---|---|---|
-| Python | `puikit/gpu/graph.py`, on `puikit.gpu` | A `draw(frame)`. Runs on Metal now, on Direct3D 11 with `puikit.gpu`'s port. Also the offscreen runner: `g.render(device, graph, width, height, time=, params=)` returns a texture, for tests and thumbnails. |
-| JavaScript | the web client, beside `makeScene` | WebGL2. Checks `EXT_color_buffer_float` (§9). |
-| Kotlin | XeFM Pocket's `ShaderGraph.kt` successor | GL ES 3. |
+| Python | `puikit/gpu/graph.py`, on `puikit.gpu` | A `draw(frame)`. Runs on Metal and Direct3D 11. Also the offscreen runner: `g.render(device, graph, width, height, time=, params=)` returns a texture, for tests and thumbnails. |
+| JavaScript | the web client (`makeRenderGraph` in `client.js`) | WebGL2. Checks `EXT_color_buffer_float` (§9). |
+| Kotlin | XeFM Pocket's `RenderGraph.kt` | GL ES 3; a port of the JavaScript one. |
 
-`tests/` pins the executors to each other the way `tests/geometry_scenes.py`
-does for `Shader` today: one set of graphs, drawn offscreen by the Python
-executor, compared with reference images. The client executors are checked
-against the same images in their own tests.
+`tests/test_render_graph_webgl.py` pins the WebGL2 executor to the Python
+one on Metal. It runs the client's own code in headless Chrome
+(`tests/webgl_harness.py`) and compares pixels: orientation, parameters
+and colours, bakes, 3D slices, vertex and index buffers, and the demo
+graphs. The Kotlin executor is a line-for-line port of the JavaScript one
+and is checked by eye in the emulator.
 
 ## 9. Formats a GL ES client may not render to
 
@@ -400,10 +416,10 @@ reports it, as a compile error does today.
      `SceneView(graph=)`, `set_scene_params`, offscreen `g.render`.
    - Some of the demos rewritten as graphs: Globe, Bloom, Starfield.
    - One demo driven by parameters: the light follows the mouse.
-2. **Wire format and the WebGL2 executor.**
-3. **Precompiled bundle, then the GL ES executor on Android.**
+2. **Wire format and the WebGL2 executor.** Done.
+3. **Precompiled bundle, then the GL ES executor on Android.** Done.
 4. **Direct3D 11 for `puikit.gpu`**, which brings Layer 1 and Layer 2 to
-   Windows.
+   Windows. Done.
 5. **XeFM's first scene on `RenderGraph`** with parameters; `Shader` as a
    front end if still wanted.
 
@@ -412,8 +428,10 @@ Capabilities:
 - **Surface capabilities**: `background_scene`, `foreground_scene`,
   `scene_view` (as now).
 - **Content capabilities**:
-  - `scene_draw`: Layer 1, per-frame Python. macOS, later Windows.
-  - `scene_graph`: Layer 2. Every GPU backend, as phases land.
+  - `scene_draw`: Layer 1, per-frame Python. macOS and Windows.
+  - `scene_graph`: Layer 2. macOS, Windows and the web. On Android, when
+    the app says it runs graphs: its resize message carries
+    `"features": ["rgraph"]`.
 
 A backend takes a Scene on a surface when it has both the surface capability
 and the content capability. Otherwise it no-ops, as now.
@@ -454,3 +472,35 @@ Not yet, compared with `Shader`:
   3D bake over several frames.
 - Per-pass GPU timing (`PUIKIT_PASS_TIMES`) and per-pass labels in a GPU
   failure report.
+
+## 14. What phases 2-4 added
+
+- **The wire format** (`puikit/gpu/_wire.py`, §7). It refuses what GL ES
+  3.0 cannot run, such as storage buffers, with the reason.
+- **`graph.check_reflection`**: the binding checks of `GraphRunner`, shared
+  with the wire format, so a graph a client gets has passed the same
+  checks as one Python runs.
+- **The web backend** takes `Scene(graph=)` as the background and
+  foreground (`scene_graph`, no `scene_draw`). Buffers and raw images go
+  by URL (`/image/<token>`), as image files do.
+- **The Android backend** sends buffers and raw images as files. It turns
+  on `background_scene`, `foreground_scene` and `scene_graph` when the app
+  says it runs graphs.
+- **The precompiled shader bundle** ([`shaderc.md`](shaderc.md)). PuiKit's
+  own stages (the scene composite) ship in `puikit/shaderc/builtin.json`,
+  so a Scene's composite needs no tools on Windows.
+- **`puikit.gpu` on Direct3D 11** (`puikit/gpu/_d3d11.py`), the same API
+  as Metal, with the same checks; `Device("d3d11")`. The Windows backend
+  runs `Scene(draw=)` and `Scene(graph=)` with `D3DSceneRenderer`
+  (`puikit/backends/_d3d_scene.py`). Its limits ([`gpu.md`](gpu.md)):
+  - no storage buffers or textures yet;
+  - a point is one pixel, and `gl_PointCoord` reads the point's centre
+    (the device lacks the `point_size` capability);
+  - a texture sampled in a loop of varying length is sampled with
+    `textureLod`, which HLSL's compiler requires.
+
+Not yet:
+
+- A `SceneView` on the web and Android: those clients run a graph on a
+  surface only.
+- Per-pass GPU timing on the client executors.

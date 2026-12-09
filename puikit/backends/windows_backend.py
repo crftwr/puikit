@@ -45,11 +45,24 @@ from typing import Any
 from . import _screen_mark, _win32_dragdrop, _win32_ime
 from . import _win32_native as native
 from ._win32_keys import chord_glyph, chord_vk
+from ._d3d_scene import D3DSceneRenderer
 from ._d3d_shader import HAVE_D3D_SHADER, D3DShaderBackground
+
+#: What runs on the scene surfaces: a Shader, or a Scene (puikit.gpu, #308).
+_SCENES = (Shader, Scene)
+
+
+def _renderer_kind(scene: Any) -> type:
+    return D3DSceneRenderer if isinstance(scene, Scene) else D3DShaderBackground
+
+
+def _params_settled(renderer: Any) -> bool:
+    """No graph parameter still easing (a renderer without parameters is)."""
+    return bool(getattr(renderer, "params_settled", True))
 from ._render_scale import ScaleCalibration
 from ._scene_motion import SceneMotion, approach as _scene_approach, motion_alias as _motion_alias
 from ._scene_motion import smoothstep as _scene_smoothstep
-from ..background import Shader, Wallpaper
+from ..background import Scene, Shader, Wallpaper
 from ..backend import (_block_commands, _moved_command, 
     Backend, DEFAULT_STYLE, EventHandler, ScreenMarker, Style, TextAttribute,
     WindowHandle, WindowStyle, _run_tick_callbacks, is_transparent,
@@ -1284,6 +1297,10 @@ class WindowsBackend(Backend):
                                         # background; gated on HAVE_D3D_SHADER below.
             "foreground_shader": True,  # a scene over everything (set_foreground);
                                         # gated with the background's.
+            "background_scene": True,   # Scene (puikit.gpu on the D3D device) as the
+            "foreground_scene": True,   # background and the foreground (_d3d_scene),
+            "scene_draw": True,         # its content the app's draw(frame) (layer 1)
+            "scene_graph": True,        # or a RenderGraph (layer 2); gated below.
         }
     )
 
@@ -1294,7 +1311,9 @@ class WindowsBackend(Backend):
         # segment background or a solid color, same as the macOS Metal gate.
         if not HAVE_D3D_SHADER:
             return CapabilityProfile({**self.PROFILE, "background_shader": False,
-                                      "foreground_shader": False})
+                                      "foreground_shader": False, "background_scene": False,
+                                      "foreground_scene": False, "scene_draw": False,
+                                      "scene_graph": False})
         return self.PROFILE
 
     def __init__(
@@ -2796,7 +2815,7 @@ class WindowsBackend(Backend):
         Idempotent to re-set (a theme
         switch); survives resizes — the background re-fits to the live client area."""
         self._background = None if (background is None or background.is_noop) else background
-        if isinstance(self._background, Shader):
+        if isinstance(self._background, _SCENES):
             # A new background starts from the beginning of its own clock at full
             # rate and fully present — a theme switch is itself user activity, so it
             # should not arrive mid-coast or half faded out.
@@ -2837,7 +2856,7 @@ class WindowsBackend(Backend):
         freezing, and reduced motion is not overriding that. Picks which rate rule
         _background_tick follows (see MacOSBackend._bg_dissolves)."""
         background = self._background
-        return (isinstance(background, Shader) and background.fades_when_idle
+        return (isinstance(background, _SCENES) and background.fades_when_idle
                 and not self.reduced_motion)
 
     def _bg_target(self, now: float) -> float:
@@ -2860,7 +2879,7 @@ class WindowsBackend(Backend):
         motion never fades (a dissolve is itself motion, and the user is still
         there); see the macOS backend's ``_bg_fade_target`` — the two must agree."""
         background = self._background
-        if not isinstance(background, Shader) or not background.fades_when_idle:
+        if not isinstance(background, _SCENES) or not background.fades_when_idle:
             return 1.0
         if self.reduced_motion:
             return 1.0
@@ -2897,7 +2916,7 @@ class WindowsBackend(Backend):
     def _ensure_background_ticker(self) -> None:
         """Re-arm the background tick if it parked while idle. Cheap to call on
         every input: returns immediately once running."""
-        if self._bg_running or not isinstance(self._background, Shader):
+        if self._bg_running or not isinstance(self._background, _SCENES):
             return
         self._bg_motion.arm(time.monotonic())
         self.request_animation_ticks(self._background_tick)
@@ -2909,7 +2928,7 @@ class WindowsBackend(Backend):
         stop — re-armed from _dispatch on the next input. Mirrors
         MacOSBackend._background_tick; the _on_animation_tick repaint is what
         actually redraws the shader, whose texture is produced in the render pass."""
-        if not isinstance(self._background, Shader):
+        if not isinstance(self._background, _SCENES):
             self._bg_running = False
             return False
         now = time.monotonic()
@@ -2917,7 +2936,7 @@ class WindowsBackend(Backend):
         fade_target = self._bg_motion.step(now, self._background, self._bg_user_active(now),
                                            self.reduced_motion, _BG_RAMP_UP, _BG_RAMP_DOWN,
                                            fade_target=self._bg_fade_target(now))
-        if self._bg_motion.settled(fade_target):
+        if self._bg_motion.settled(fade_target) and _params_settled(self._d3d_shader):
             # Fully coasted and fully resolved: drop the callback. The frame left on
             # screen is the settled one — the frozen scene, or the bare backdrop for
             # a scene that fades. _on_animation_tick skips its repaint on the tick a
@@ -2937,13 +2956,17 @@ class WindowsBackend(Backend):
         reported and leaves the renderer with no pixel shader, so the frame shows
         the plain backdrop rather than a stale scene — at once for a graph that does
         not hold together, or when the background compile finishes."""
-        shader = self._background if isinstance(self._background, Shader) else None
+        shader = self._background if isinstance(self._background, _SCENES) else None
         if shader is None:
             return
         if not HAVE_D3D_SHADER or self._d3d_device is None:
             return
+        kind = _renderer_kind(shader)
+        if self._d3d_shader is not None and not isinstance(self._d3d_shader, kind):
+            self._d3d_shader.close()
+            self._d3d_shader = None
         if self._d3d_shader is None:
-            self._d3d_shader = D3DShaderBackground(self._d3d_device.addr)
+            self._d3d_shader = kind(self._d3d_device.addr)
             if not self._d3d_shader.available:
                 self._d3d_shader = None
                 return
@@ -3507,7 +3530,7 @@ class WindowsBackend(Backend):
         # context, and issuing D3D draws between BeginDraw/EndDraw is illegal. The
         # texture is then wrapped as a D2D bitmap and drawn as the backdrop below.
         shader_tex = None
-        if isinstance(self._background, Shader) and self._d3d_shader is not None:
+        if isinstance(self._background, _SCENES) and self._d3d_shader is not None:
             shader_tex = self._render_shader_texture(now)
         # The foreground likewise, before the batch opens; drawn last (_draw_frame,
         # or after the post effect's composite).
@@ -4384,7 +4407,7 @@ class WindowsBackend(Backend):
         bg = self._background
         if isinstance(bg, Wallpaper):
             self._render_wallpaper(bg)
-        elif isinstance(bg, Shader):
+        elif isinstance(bg, _SCENES):
             self._render_shader_backdrop(shader_tex)
 
     def _render_wallpaper(self, bg: Any) -> None:
@@ -4518,13 +4541,40 @@ class WindowsBackend(Backend):
     @_holds_render_lock
     def set_foreground(self, scene: Any | None) -> None:
         """See ``Backend.set_foreground``."""
-        scene = scene if isinstance(scene, Shader) and not scene.is_noop else None
+        scene = scene if isinstance(scene, _SCENES) and not scene.is_noop else None
         self._foreground = scene
         if scene is not None:
             self._fg_motion.scene_set()
             self._fg_scale.reset()
         self._sync_foreground_renderer()
         self._ensure_foreground_ticker()
+        if self._hwnd:
+            native.user32.InvalidateRect(self._hwnd, None, False)
+
+    @_holds_render_lock
+    def set_scene_params(self, layer: str, transition: "float | None" = None,
+                         **values: Any) -> None:
+        """See ``Backend.set_scene_params``: the running graph scene's
+        parameters change, and a parked scene wakes until they settle."""
+        if layer not in ("background", "foreground"):
+            raise ValueError(f"layer is background or foreground, not {layer!r}")
+        bg = layer == "background"
+        scene = self._background if bg else self._foreground
+        if not isinstance(scene, Scene):
+            return
+        if scene.graph is None:
+            raise ValueError(f"the {layer} scene is a draw, which has no parameters")
+        renderer = self._d3d_shader if bg else self._fg_d3d
+        state = getattr(renderer, "params", None)
+        if state is None:
+            return
+        state.set(values, transition)
+        if self.reduced_motion:
+            state.jump()
+        if bg:
+            self._ensure_background_ticker()
+        else:
+            self._ensure_foreground_ticker()
         if self._hwnd:
             native.user32.InvalidateRect(self._hwnd, None, False)
 
@@ -4545,8 +4595,12 @@ class WindowsBackend(Backend):
             return
         if not HAVE_D3D_SHADER or self._d3d_device is None:
             return
+        kind = _renderer_kind(scene)
+        if self._fg_d3d is not None and not isinstance(self._fg_d3d, kind):
+            self._fg_d3d.close()
+            self._fg_d3d = None
         if self._fg_d3d is None:
-            self._fg_d3d = D3DShaderBackground(self._d3d_device.addr)
+            self._fg_d3d = kind(self._d3d_device.addr)
             if not self._fg_d3d.available:
                 self._fg_d3d = None
                 return
@@ -4572,7 +4626,7 @@ class WindowsBackend(Backend):
         motion = self._fg_motion
         fade_target = motion.step(now, scene, self._bg_user_active(now), self.reduced_motion,
                                   _BG_RAMP_UP, _BG_RAMP_DOWN)
-        if motion.settled(fade_target):
+        if motion.settled(fade_target) and _params_settled(self._fg_d3d):
             motion.park()
             if self._hwnd:
                 native.user32.InvalidateRect(self._hwnd, None, False)

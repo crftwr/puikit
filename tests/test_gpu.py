@@ -12,7 +12,7 @@ from puikit.gpu import mat
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "gpu_demos"))
 import cube  # noqa: E402
 
-HAVE_GPU = bool(gpu.available_backends()) and shaderc.missing() is None
+HAVE_GPU = bool(gpu.available_backends()) and shaderc.available()
 needs_gpu = pytest.mark.skipif(not HAVE_GPU, reason="no GPU backend or shader tools here")
 
 W, H = 240, 160
@@ -295,7 +295,10 @@ void main() { color = vec4(1.0); }
     device.submit(enc)
     px = device.read_texture(out)
     lit = sum(1 for i in range(0, len(px), 4) if px[i] == 255)
-    assert lit == 36                               # a 6x6 square in the middle
+    if "point_size" in device.capabilities:
+        assert lit == 36                           # a 6x6 square in the middle
+    else:
+        assert lit == 1                            # Direct3D 11: a point is a pixel
 
 
 @needs_gpu

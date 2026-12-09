@@ -6,7 +6,7 @@ import pytest
 from puikit import Scene, gpu, shaderc
 from puikit.gpu import graph as g
 
-HAVE_GPU = bool(gpu.available_backends()) and shaderc.missing() is None
+HAVE_GPU = bool(gpu.available_backends()) and shaderc.available()
 needs_gpu = pytest.mark.skipif(not HAVE_GPU, reason="no GPU backend or shader tools here")
 
 FULL = """#version 450

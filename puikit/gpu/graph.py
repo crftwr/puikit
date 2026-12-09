@@ -662,6 +662,85 @@ class RenderGraph:
                 baked.update(ps.writes())
 
 
+def check_reflection(graph: "RenderGraph", reflections: "Mapping[str, Sequence[Any]]") -> None:
+    """Every binding a pipeline's stages declare is given, and every block
+    member fed: what reflection knows and the graph's own check could not.
+    ``reflections`` maps each pipeline's name to its stages' reflections
+    (``None`` for a stage it lacks); every executor checks with it."""
+    for i, ps in enumerate(graph.passes):
+        for d in ps.draws:
+            stages = reflections[d.pipeline]
+            where = f"pass {i}, draw of {d.pipeline!r}"
+            for refl in stages:
+                if refl is None:
+                    continue
+                for r in refl.resources:
+                    given = d.bindings.get(r.binding)
+                    name = r.block or r.name
+                    if given is None:
+                        raise GraphError(f"{where}: binding {r.binding} ({name}) is not given")
+                    if r.kind == "uniform_buffer" and isinstance(given, Block):
+                        have = {m.name for m in r.members}
+                        extra = set(given.values) - have
+                        if extra:
+                            raise GraphError(f"{where}: block {name} has no member "
+                                             f"{', '.join(sorted(extra))}")
+                        missing = have - set(given.values)
+                        if missing:
+                            raise GraphError(f"{where}: block {name}: nothing feeds "
+                                             f"{', '.join(sorted(missing))}")
+                        for m in r.members:
+                            _check_member(graph, m, given.values[m.name],
+                                          f"{where}: {name}.{m.name}")
+                    elif r.kind == "sampled_texture":
+                        if not isinstance(given, tuple):
+                            raise GraphError(f"{where}: binding {r.binding} ({name}) "
+                                             f"takes (texture, sampler)")
+                        t = graph.texture(given[0])
+                        want3d = "3D" in r.type
+                        is3d = isinstance(t, Target) and t.depth > 1
+                        if want3d != is3d:
+                            raise GraphError(f"{where}: binding {r.binding} ({name}) is a "
+                                             f"{r.type}; {given[0]!r} is "
+                                             f"{'3D' if is3d else '2D'}")
+                    elif r.kind == "uniform_buffer" and not isinstance(given, str):
+                        raise GraphError(f"{where}: binding {r.binding} ({name}) takes a "
+                                         f"Block or a uniform buffer")
+
+
+_SOURCE_SIZE = {"float": 1, "int": 1, "vec2": 2, "vec3": 3, "vec4": 4}
+
+
+def _check_member(graph: "RenderGraph", member: Any, src: Any, where: str) -> None:
+    """A value source's size against the member it feeds (scalars, vectors
+    and mat4; arrays and structs are the app's to get right)."""
+    if member.array or member.members:
+        return
+    t = member.type
+    base = t.lstrip("iub")
+    want = (16 if base == "mat4" else int(base[-1]) if base.startswith("vec")
+            else 1 if base in ("float", "int", "uint", "bool") else None)
+    if want is None:
+        return
+    if isinstance(src, ParamRef):
+        p = graph._by_name("params")[src.name]
+        have, what = PARAM_TYPES[p.type], f"parameter {src.name!r} ({p.type})"
+    elif isinstance(src, _Builtin):
+        have, what = _SOURCE_SIZE[src.type], f"{src!r} ({src.type})"
+    elif isinstance(src, (int, float)):
+        have, what = 1, f"the constant {src!r}"
+    else:
+        try:
+            have = len(src)
+        except TypeError:
+            return
+        if have == 4 and all(isinstance(r, (list, tuple)) for r in src):
+            have = 16                    # a matrix as rows
+        what = f"the constant {src!r}"
+    if have != want:
+        raise GraphError(f"{where} is a {t}; {what} gives {have} value(s)")
+
+
 # --- the Python executor -----------------------------------------------------------
 
 class _Images:
@@ -764,78 +843,9 @@ class GraphRunner:
         self._built = (device, screen_format)
 
     def _check_bindings(self) -> None:
-        """Every binding a pipeline's stages declare is given, and every block
-        member fed: what reflection knows and the graph's own check could not."""
-        for i, ps in enumerate(self.graph.passes):
-            for d in ps.draws:
-                pipe = self._pipelines[d.pipeline]
-                where = f"pass {i}, draw of {d.pipeline!r}"
-                for stage in (pipe.vertex, pipe.fragment):
-                    if stage is None:
-                        continue
-                    for r in stage.reflection.resources:
-                        given = d.bindings.get(r.binding)
-                        name = r.block or r.name
-                        if given is None:
-                            raise GraphError(f"{where}: binding {r.binding} ({name}) is not given")
-                        if r.kind == "uniform_buffer" and isinstance(given, Block):
-                            have = {m.name for m in r.members}
-                            extra = set(given.values) - have
-                            if extra:
-                                raise GraphError(f"{where}: block {name} has no member "
-                                                 f"{', '.join(sorted(extra))}")
-                            missing = have - set(given.values)
-                            if missing:
-                                raise GraphError(f"{where}: block {name}: nothing feeds "
-                                                 f"{', '.join(sorted(missing))}")
-                            for m in r.members:
-                                self._check_member(m, given.values[m.name],
-                                                   f"{where}: {name}.{m.name}")
-                        elif r.kind == "sampled_texture":
-                            if not isinstance(given, tuple):
-                                raise GraphError(f"{where}: binding {r.binding} ({name}) "
-                                                 f"takes (texture, sampler)")
-                            t = self.graph.texture(given[0])
-                            want3d = "3D" in r.type
-                            is3d = isinstance(t, Target) and t.depth > 1
-                            if want3d != is3d:
-                                raise GraphError(f"{where}: binding {r.binding} ({name}) is a "
-                                                 f"{r.type}; {given[0]!r} is "
-                                                 f"{'3D' if is3d else '2D'}")
-                        elif r.kind == "uniform_buffer" and not isinstance(given, str):
-                            raise GraphError(f"{where}: binding {r.binding} ({name}) takes a "
-                                             f"Block or a uniform buffer")
-
-    _SOURCE_SIZE = {"float": 1, "int": 1, "vec2": 2, "vec3": 3, "vec4": 4}
-
-    def _check_member(self, member: Any, src: Any, where: str) -> None:
-        """A value source's size against the member it feeds (scalars, vectors
-        and mat4; arrays and structs are the app's to get right)."""
-        if member.array or member.members:
-            return
-        t = member.type
-        base = t.lstrip("iub")
-        want = (16 if base == "mat4" else int(base[-1]) if base.startswith("vec")
-                else 1 if base in ("float", "int", "uint", "bool") else None)
-        if want is None:
-            return
-        if isinstance(src, ParamRef):
-            p = self.graph._by_name("params")[src.name]
-            have, what = PARAM_TYPES[p.type], f"parameter {src.name!r} ({p.type})"
-        elif isinstance(src, _Builtin):
-            have, what = self._SOURCE_SIZE[src.type], f"{src!r} ({src.type})"
-        elif isinstance(src, (int, float)):
-            have, what = 1, f"the constant {src!r}"
-        else:
-            try:
-                have = len(src)
-            except TypeError:
-                return
-            if have == 4 and all(isinstance(r, (list, tuple)) for r in src):
-                have = 16                    # a matrix as rows
-            what = f"the constant {src!r}"
-        if have != want:
-            raise GraphError(f"{where} is a {t}; {what} gives {have} value(s)")
+        check_reflection(self.graph, {name: (p.vertex.reflection if p.vertex else None,
+                                             p.fragment.reflection if p.fragment else None)
+                                      for name, p in self._pipelines.items()})
 
     def _upload_images(self, device: Any) -> None:
         for t in self.graph.textures:

@@ -218,7 +218,7 @@ def test_macos_draws_the_cube_through_a_view():
     import sys
     import pytest
     from puikit import shaderc
-    if shaderc.missing() is not None:
+    if not shaderc.available():
         pytest.skip("glslang / spirv-cross not installed")
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "gpu_demos"))
     import cube

@@ -11,7 +11,7 @@ from puikit import gpu, shaderc
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "gpu_demos"))
 import demos  # noqa: E402
 
-HAVE_GPU = bool(gpu.available_backends()) and shaderc.missing() is None
+HAVE_GPU = bool(gpu.available_backends()) and shaderc.available()
 pytestmark = pytest.mark.skipif(not HAVE_GPU, reason="no GPU backend or shader tools here")
 
 W, H = 120, 80

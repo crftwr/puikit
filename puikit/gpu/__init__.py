@@ -251,6 +251,10 @@ def available_backends() -> "list[str]":
         from ._metal import HAVE_METAL
         if HAVE_METAL:
             out.append("metal")
+    elif sys.platform == "win32":
+        from ._d3d11 import HAVE_D3D11
+        if HAVE_D3D11:
+            out.append("d3d11")
     return out
 
 
@@ -259,12 +263,15 @@ def Device(backend: "str | None" = None) -> Any:
     names = available_backends()
     name = backend or (names[0] if names else None)
     if name is None:
-        raise GpuError("no GPU backend here yet (Metal on macOS so far; "
-                       "Direct3D 11 and GL ES are planned)")
+        raise GpuError("no GPU backend here (Metal on macOS and Direct3D 11 on Windows "
+                       "so far; GL ES is planned)")
     if name not in names:
         raise GpuError(f"GPU backend {name!r} is not available here "
                        f"(available: {', '.join(names) or 'none'})")
     if name == "metal":
         from ._metal import MetalDevice
         return MetalDevice()
+    if name == "d3d11":
+        from ._d3d11 import D3D11Device
+        return D3D11Device()
     raise GpuError(f"unknown GPU backend {name!r}")

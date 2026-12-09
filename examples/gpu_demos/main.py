@@ -45,6 +45,19 @@ class Demo:
         self.surface = LayoutView(VSplit(Item(self.view, weight=1)))
         self.backend = None
         self.where = 0                       # WHERE: a SceneView, background, foreground
+        self.wheres = (0, 1, 2)              # the places this backend runs a scene
+        self.select(0)
+
+    def adapt(self, caps) -> None:
+        """Keep to what the backend runs: the web runs graphs only (no Python
+        per frame there), as the background or the foreground (no SceneView)."""
+        if not caps.supports("scene_draw"):
+            self.switcher.demos = [d for d in self.switcher.demos if demos.is_graph(d)]
+        if not caps.supports("scene_view"):
+            self.wheres = tuple(w for w in (1, 2) if caps.supports(
+                "background_scene" if w == 1 else "foreground_scene"))
+        if self.wheres and self.where not in self.wheres:
+            self.where = self.wheres[0]
         self.select(0)
 
     def draw(self, f) -> None:
@@ -114,7 +127,8 @@ class Demo:
             self.surface.set_layout(VSplit(Item(self.note, weight=1)))
 
     def next_where(self) -> None:
-        self.where = (self.where + 1) % len(self.WHERE)
+        if self.where in self.wheres:
+            self.where = self.wheres[(self.wheres.index(self.where) + 1) % len(self.wheres)]
         self.apply()
 
     def toggle_pause(self) -> None:
@@ -140,7 +154,7 @@ def main() -> None:
     with backend:
         panel = Panel(backend)
         demo.backend = backend
-        demo.apply()
+        demo.adapt(backend.capabilities)
         keys = Label(" left/right switch · 1-9 jump · space pause · b where · d dialog · q quit",
                      padding_px=4)
         panel.set_layout(VSplit(Item(demo.title, size="content"), Item(demo.surface, weight=1),
@@ -148,7 +162,7 @@ def main() -> None:
         panel.render()
 
         def on_event(event) -> None:
-            if event.type is EventType.KEY and not panel.has_layers():
+            if event.type is EventType.KEY and not panel.has_layers:
                 count = len(demo.switcher.demos)
                 if event.key in ("q", "escape"):
                     backend.quit()

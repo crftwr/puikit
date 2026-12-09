@@ -694,6 +694,7 @@ into a busy loop.
 | `post_effects` | `True` | a Direct2D effect graph over the UI bitmap, macOS's look ([`post_effects.md`](post_effects.md) §4) |
 | `background` | `True` | wallpaper image drawn under the UI |
 | `background_shader` | `True`\* | D3D11 + HLSL; \*gated on `HAVE_D3D_SHADER` at runtime |
+| `background_scene`, `foreground_scene`, `scene_draw`, `scene_graph` | `True`\* | a `Scene` (`puikit.gpu` on D3D11, [`gpu.md`](gpu.md)) run by `D3DSceneRenderer` into the same backdrop texture a `Shader` uses; \*gated on `HAVE_D3D_SHADER` |
 | `system_tray` | `True` | `set_tray`: `Shell_NotifyIconW` icon (from the host exe or a `.ico` path) + click menu |
 | `system_notifications` | `True` | `post_notification`: the tray icon's info balloon (`NIF_INFO`), shown as a toast on Windows 10 and later. Returns False with no tray icon. `on_click` runs on `NIN_BALLOONUSERCLICK`, which names no notification, so only the latest one's runs |
 | `clipboard_files` | `True` | `CF_HDROP` + "Preferred DropEffect", as Explorer's Copy / Cut (see [`drag_drop.md`](drag_drop.md)) |

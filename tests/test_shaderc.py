@@ -181,3 +181,57 @@ def test_the_metal_source_is_one_metal_compiles():
             compiled.sources["msl"], None, None)
         assert library is not None, error
         assert library.newFunctionWithName_(compiled.entry["msl"]) is not None
+
+
+# --- precompiled bundles -----------------------------------------------------------
+
+PLAIN = """#version 450
+layout(location = 0) out vec4 color;
+void main() { color = vec4(0.25); }
+"""
+
+
+@pytest.fixture
+def clean_bundles(monkeypatch):
+    """The module's bundle state, put back after the test."""
+    monkeypatch.setattr(shaderc, "_bundled", dict(shaderc._bundled))
+    monkeypatch.setattr(shaderc, "_recorded", {})
+    shaderc._compile.cache_clear()
+    yield
+    shaderc._compile.cache_clear()
+
+
+@needs_tools
+def test_a_recorded_bundle_runs_where_the_tools_are_not(tmp_path, monkeypatch, clean_bundles):
+    path = tmp_path / "shaders.json"
+    monkeypatch.setenv("PUIKIT_SHADER_BUNDLE_RECORD", str(path))
+    made = shaderc.compile_stage(PLAIN, "fragment", {"X": 1}, targets=("msl",))
+    assert shaderc.write_bundle(path) == 1
+    monkeypatch.delenv("PUIKIT_SHADER_BUNDLE_RECORD")
+    # Every target recorded, whichever the call asked for.
+    monkeypatch.setattr(shaderc, "_bundled", {})
+    assert shaderc.add_bundle(path) == 1
+    assert shaderc.bundled(PLAIN, "fragment", {"X": 1})
+    shaderc._compile.cache_clear()
+    from puikit.shaderc import _tools
+    monkeypatch.setattr(_tools, "glslang", lambda: None)
+    monkeypatch.setattr(_tools, "spirv_cross", lambda: None)
+    got = shaderc.compile_stage(PLAIN, "fragment", {"X": 1}, targets=("hlsl", "essl"))
+    assert got.sources["essl"].startswith("#version 300 es")
+    assert got.reflection.outputs == made.reflection.outputs
+    with pytest.raises(shaderc.ShaderError, match="not in the shader bundle"):
+        shaderc.compile_stage(PLAIN + "\n", "fragment", targets=("hlsl",))
+
+
+def test_a_bundle_of_another_format_is_ignored(clean_bundles):
+    assert shaderc.add_bundle({"format": -1, "stages": {"x": {}}}) == 0
+
+
+def test_puikit_ships_its_own_shaders_precompiled():
+    """scripts/make_shader_bundle.py made builtin.json from these sources."""
+    from puikit.backends import _scene_composite
+    for source, stage, defines in _scene_composite.STAGES:
+        key = shaderc.bundle_key(source, stage, defines)
+        entry = shaderc._bundled.get(key)
+        assert entry is not None, "run scripts/make_shader_bundle.py"
+        assert set(entry["sources"]) == set(shaderc.TARGETS)

@@ -29,7 +29,12 @@ STAGE_FLAGS = {"vertex": "vert", "fragment": "frag", "compute": "comp"}
 #: ``[[sampler(n)]]``; HLSL's ``b``/``t``/``s``/``u`` registers), so the slots
 #: are the app's binding numbers, not the order SPIRV-Cross met them in.
 #: ESSL takes Direct3D's and Metal's depth range in clip space (0..w) and maps
-#: it onto GL's (-w..w) at the end of a vertex stage.
+#: it onto GL's (-w..w) at the end of a vertex stage, and negates y there too:
+#: GL puts clip-space +y at a texture's last row, Metal and Direct3D at its
+#: first, so with the flip a pass writes the same rows on every API and a
+#: shader samples them with the same coordinates (row 0 at v = 0). A GL
+#: executor shows its frame flipped (it draws it to the window upside down,
+#: as docs/render_graph.md §8 says) and swaps the front face it culls by.
 TARGET_OPTIONS = {
     "msl": ("--msl", "--msl-version", "20100", "--msl-decoration-binding"),
     "hlsl": ("--hlsl", "--shader-model", "50"),
@@ -145,7 +150,14 @@ def cross(spirv: bytes, stage: str, target: str) -> str:
         raise ToolError(f"unknown target {target!r} (one of {', '.join(TARGET_OPTIONS)})")
     args = TARGET_OPTIONS[target]
     if target == "essl" and stage == "vertex":
-        args = (*args, "--fixup-clipspace")
+        args = (*args, "--fixup-clipspace", "--flip-vert-y")
+    if target == "hlsl":
+        # Direct3D 11 has no point size (a point is a pixel): with the compat
+        # option gl_PointSize is written to a dropped variable and
+        # gl_PointCoord reads (0.5, 0.5), the point's centre, rather than
+        # either being refused - a points pass draws, as dots. (Masking the
+        # output builtin does not reach the HLSL backend.)
+        args = (*args, "--hlsl-enable-compat")
     return _cross(spirv, args, target)
 
 

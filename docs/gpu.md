@@ -6,9 +6,11 @@ them. Shaders are GLSL 450, compiled by [`puikit.shaderc`](shaderc.md). The
 app decides every input format: vertex layouts, uniform blocks and bindings
 come from the Python code and the shader, not from PuiKit.
 
-So far the API runs on Metal, on macOS: offscreen, in a `SceneView`, and as
-the window's background or foreground (a `Scene`). Direct3D 11, GL ES and
-layer 2 (the declarative scene) come next; #308 tracks the plan.
+The API runs on Metal (macOS) and Direct3D 11 (Windows): offscreen, in a
+`SceneView`, and as the window's background or foreground (a `Scene`).
+`gpu.Device()` picks the platform's; `gpu.available_backends()` lists them.
+Layer 2 (the declarative scene) also runs on the web and Android, where
+there is no layer 1; see [`render_graph.md`](render_graph.md).
 
 ## A frame
 
@@ -130,7 +132,7 @@ so the UI stays readable under it.
 `puikit.gpu.graph` describes a scene as data: resources, pipelines, passes,
 and which built-in value or app-declared parameter feeds each uniform block
 member. The backend runs it with no per-frame Python, which is what lets
-web and Android clients run it later. `Scene(graph=...)` and
+web and Android clients run it. `Scene(graph=...)` and
 `SceneView(graph=...)` take one. `backend.set_scene_params(...)` and
 `view.set_params(...)` change parameters at event rate, eased on the side
 that draws. See [`render_graph.md`](render_graph.md).
@@ -220,6 +222,22 @@ The same as WebGPU, Metal and Direct3D, on every backend:
 `puikit.gpu.mat` holds the plain-Python 4x4 helpers: `perspective`,
 `orthographic`, `look_at`, `translation`, `rotation`, `scale`, `multiply`,
 `transform`.
+
+## Direct3D 11 notes
+
+`puikit/gpu/_d3d11.py` drives Direct3D 11 through ctypes on the backend's
+device. Shaders are compiled to HLSL 5.0 by `shaderc` and to bytecode by
+`D3DCompile`, cached. The checks are Metal's, word for word, so a graph that
+runs on one runs on the other. What differs:
+
+- No storage buffers or storage textures yet (`device.capabilities`).
+- A point is one pixel wide; `gl_PointCoord` reads the point's centre
+  (no `point_size` capability).
+- HLSL's compiler refuses an implicit-gradient sample (`texture`) in a loop
+  of varying length. Sample with `textureLod` there, as a ray march should
+  anyway.
+- Without glslang and SPIRV-Cross, the app's stages come from a precompiled
+  bundle ([`shaderc.md`](shaderc.md)).
 
 ## Metal notes
 

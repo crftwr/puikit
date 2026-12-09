@@ -49,6 +49,14 @@ PROFILE_ANDROID = CapabilityProfile(
         # set_post_effect: the app draws the main window into a texture and
         # composites the web client's CRT pass over it and the background.
         "post_effects": True,
+        # Scene(graph=) (puikit.gpu.graph): the app runs the web client's
+        # message (gpu._wire) on GL ES 3 - when its View says it can (the
+        # "rgraph" feature in its resize; AndroidBackend.capabilities). A
+        # Scene's draw (Python every frame) is not run here.
+        "background_scene": False,
+        "foreground_scene": False,
+        "scene_graph": False,
+        "scene_draw": False,
         "ime": False,
         "hover": False,
         "pointer_shape": False,
@@ -186,6 +194,16 @@ def deliver(text: str, window_id: str | None = None) -> None:
 
 class AndroidBackend(WebBackend):
     PROFILE = PROFILE_ANDROID
+
+    #: What the app's View said it runs (its resize's ``features``).
+    _client_features: "frozenset[str]" = frozenset()
+
+    @property
+    def capabilities(self) -> CapabilityProfile:
+        if "rgraph" in self._client_features:
+            return CapabilityProfile({**self.PROFILE, "background_scene": True,
+                                      "foreground_scene": True, "scene_graph": True})
+        return self.PROFILE
 
     @property
     def tap_height(self) -> float:
@@ -427,6 +445,8 @@ class AndroidBackend(WebBackend):
         # arrives on the input thread, possibly while a secondary window is the
         # render target, whose live size must not be overwritten.
         new_px = (float(msg.get("w", 0)) or 1.0, float(msg.get("h", 0)) or 1.0)
+        if "features" in msg:
+            self._client_features = frozenset(str(f) for f in msg.get("features") or ())
         changed = new_px != self._main_surface.canvas_px
         self._main_surface.canvas_px = new_px
         if self._active is None:
@@ -686,6 +706,19 @@ class AndroidBackend(WebBackend):
 
     def _texture_source(self, path: str) -> dict:
         # The app reads the file itself: it runs on the same device.
+        return {"path": path}
+
+    def _blob_source(self, data: bytes) -> dict:
+        """A graph's buffer or raw image as a file the app reads: one per
+        content, kept for the backend's life (as the web's tokens are)."""
+        import hashlib
+        key = hashlib.sha256(data).hexdigest()
+        path = self._blob_tokens.get(key)
+        if path is None or not os.path.exists(path):
+            fd, path = tempfile.mkstemp(prefix="puikit-graph-", suffix=".bin")
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            self._blob_tokens[key] = path
         return {"path": path}
 
     def _key_event(self, msg: dict) -> Event | None:

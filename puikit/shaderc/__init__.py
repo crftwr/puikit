@@ -26,17 +26,28 @@ out at the offsets it gives. :func:`unsupported` says what a target cannot run
 
 The compilers are found as described in :mod:`puikit.shaderc._tools`; results
 are kept in memory and, where :func:`puikit.background.shader_cache_dir` names
-one, on disk, under the key :func:`cache_key` makes - the same key a
-precompiled bundle is looked up by.
+one, on disk, under the key :func:`cache_key` makes.
+
+A machine with no compilers - Android, a Windows or Linux install without the
+Vulkan SDK, a packaged app - runs from a **precompiled bundle**: each stage
+for every target, made where the tools are and looked up by the source, the
+stage and the defines (:func:`bundle_key`), never by the toolchain. Make one
+by running the app (or its tests) with ``PUIKIT_SHADER_BUNDLE_RECORD=<file>``
+set, which writes every stage compiled, for every target, to that file at
+exit; or with :func:`write_bundle`. Load it with :func:`add_bundle`, or name
+it in ``PUIKIT_SHADER_BUNDLE`` (several, ``os.pathsep`` apart). A bundled
+stage is used before the compilers are asked.
 """
 
 from __future__ import annotations
 
+import atexit
 import base64
 import functools
 import hashlib
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
@@ -47,7 +58,8 @@ from ._tools import ToolError, missing
 
 __all__ = ["TARGETS", "STAGES", "ShaderError", "PackError", "ToolError", "Compiled",
            "Reflection", "Resource", "Member", "Variable", "compile_stage", "cache_key",
-           "needs", "unsupported", "CAPABILITIES", "pack", "block_size", "missing"]
+           "needs", "unsupported", "CAPABILITIES", "pack", "block_size", "missing",
+           "bundle_key", "add_bundle", "write_bundle", "bundled", "available"]
 
 logger = logging.getLogger(__name__)
 
@@ -55,17 +67,19 @@ TARGETS = ("msl", "hlsl", "essl")
 STAGES = tuple(_tools.STAGE_FLAGS)
 
 #: Bump when what this module writes for the same source and compilers changes.
-FORMAT = 1
+FORMAT = 4
 
 #: What each target can run, as :func:`needs` names it. GL ES 3.0 / WebGL2
 #: have no storage buffers, storage images or compute stage; every target here
-#: takes 3D textures and several colour outputs.
+#: takes 3D textures and several colour outputs. ``point_size``: a point is
+#: gl_PointSize pixels across, with gl_PointCoord over it; Direct3D 11 draws
+#: every point one pixel wide and reads gl_PointCoord as its centre.
 CAPABILITIES: "dict[str, frozenset[str]]" = {
     "msl": frozenset({"storage_buffer", "storage_texture", "compute", "texture3d",
-                      "multiple_outputs"}),
+                      "multiple_outputs", "point_size"}),
     "hlsl": frozenset({"storage_buffer", "storage_texture", "compute", "texture3d",
                        "multiple_outputs"}),
-    "essl": frozenset({"texture3d", "multiple_outputs"}),
+    "essl": frozenset({"texture3d", "multiple_outputs", "point_size"}),
 }
 
 
@@ -164,6 +178,94 @@ def _cache_folder():
     return None if base is None else base / "shaderc"
 
 
+# --- precompiled bundles --------------------------------------------------------
+
+#: Bundled stages by bundle_key (add_bundle).
+_bundled: "dict[str, dict[str, Any]]" = {}
+#: The keys PuiKit's own bundle brought (not the app's).
+_builtin_keys: "set[str]" = set()
+#: Stages compiled in this process, for every target, by bundle_key: what
+#: write_bundle and PUIKIT_SHADER_BUNDLE_RECORD write.
+_recorded: "dict[str, dict[str, Any]]" = {}
+
+
+def bundle_key(source: str, stage: str, defines: Any = None) -> str:
+    """The key a stage is bundled under: its source, stage and defines and
+    this module's :data:`FORMAT` - not the toolchain, which the machine that
+    reads a bundle need not have."""
+    h = hashlib.sha256()
+    for part in (source, stage, json.dumps(_defines(defines)), str(FORMAT)):
+        h.update(part.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def add_bundle(bundle: Any) -> int:
+    """Use the stages in ``bundle`` (a path, or the mapping
+    :func:`write_bundle` writes) from now on; returns how many it held. A
+    bundle of another :data:`FORMAT` is ignored, with a warning."""
+    if not isinstance(bundle, Mapping):
+        try:
+            with open(os.fspath(bundle), encoding="utf-8") as f:
+                bundle = json.load(f)
+        except (OSError, ValueError) as e:
+            logger.warning("shader bundle %s not read: %s", bundle, e)
+            return 0
+    if bundle.get("format") != FORMAT:
+        logger.warning("shader bundle of format %r ignored (this PuiKit reads %d)",
+                       bundle.get("format"), FORMAT)
+        return 0
+    entries = bundle.get("stages", {})
+    _bundled.update(entries)
+    _compile.cache_clear()
+    return len(entries)
+
+
+def available() -> bool:
+    """Whether stages can be had here at all: the compilers are installed, or
+    a bundle is loaded (which may still lack a stage asked for)."""
+    return missing() is None or bool(set(_bundled) - _builtin_keys)
+
+
+def bundled(source: str, stage: str, defines: Any = None) -> bool:
+    """Whether a bundle holds this stage."""
+    return bundle_key(source, stage, _defines(defines)) in _bundled
+
+
+def write_bundle(path: Any, merge: bool = True) -> int:
+    """Write every stage compiled in this process so far, for every target,
+    to ``path`` (merged into what is there, unless ``merge`` is false);
+    returns how many the file holds."""
+    stages: "dict[str, Any]" = {}
+    if merge:
+        try:
+            with open(os.fspath(path), encoding="utf-8") as f:
+                old = json.load(f)
+            if old.get("format") == FORMAT:
+                stages.update(old.get("stages", {}))
+        except (OSError, ValueError):
+            pass
+    stages.update(_recorded)
+    tmp = f"{os.fspath(path)}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"format": FORMAT, "stages": stages}, f, sort_keys=True)
+    os.replace(tmp, os.fspath(path))
+    return len(stages)
+
+
+def _record_path() -> "str | None":
+    return os.environ.get("PUIKIT_SHADER_BUNDLE_RECORD") or None
+
+
+def _write_record() -> None:
+    path = _record_path()
+    if path and _recorded:
+        try:
+            write_bundle(path)
+        except OSError as e:
+            logger.warning("shader bundle %s not written: %s", path, e)
+
+
 def _entry(stage: str, key: str, data: "dict[str, Any]") -> Compiled:
     return Compiled(stage=stage, key=key, spirv=base64.b64decode(data["spirv"]),
                     reflection=parse(data["reflection"], stage),
@@ -173,18 +275,57 @@ def _entry(stage: str, key: str, data: "dict[str, Any]") -> Compiled:
 
 @functools.lru_cache(maxsize=256)
 def _compile(source: str, stage: str, defines: tuple, targets: tuple, name: str) -> Compiled:
-    key = cache_key(source, stage, defines, targets)
+    bkey = bundle_key(source, stage, defines)
+    data = _bundled.get(bkey)
+    if data is not None and all(t in data["sources"] for t in targets):
+        return _entry(stage, bkey, data)
+    recording = _record_path() is not None
+    # Recorded for a bundle: every target, whichever this call asked for.
+    want = TARGETS if recording else targets
+    key = cache_key(source, stage, defines, want)
     data = _from_disk(key)
     if data is None:
+        if _tools.missing() is not None and _bundled:
+            raise ShaderError(f"{name} ({stage}) is not in the shader bundle, and "
+                              f"{_tools.missing()}")
         try:
             spirv = _tools.to_spirv(source, stage, defines, name)
+            sources = {}
+            for t in want:
+                try:
+                    sources[t] = _tools.cross(spirv, stage, t)
+                except ToolError:
+                    if t in targets:
+                        raise
+                    # Recorded for a bundle: a target this stage cannot
+                    # be written for is left out (the bundle lacks it).
+                    logger.info("%s (%s) has no %s translation", name, stage, t)
             data = {"spirv": base64.b64encode(spirv).decode("ascii"),
-                    "reflection": _tools.reflect(spirv),
-                    "sources": {t: _tools.cross(spirv, stage, t) for t in targets}}
+                    "reflection": _tools.reflect(spirv), "sources": sources}
         except ToolError as e:
             raise ShaderError(str(e)) from e
         _to_disk(key, data)
+    if recording:
+        _recorded[bkey] = data
     return _entry(stage, key, data)
+
+
+#: PuiKit's own stages (the Scene composite), precompiled: made by
+#: scripts/make_shader_bundle.py, checked by tests/test_shaderc.py.
+BUILTIN = os.path.join(os.path.dirname(__file__), "builtin.json")
+
+
+def _load_env_bundles() -> None:
+    if os.path.exists(BUILTIN):
+        before = set(_bundled)
+        add_bundle(BUILTIN)
+        _builtin_keys.update(set(_bundled) - before)
+    for path in filter(None, os.environ.get("PUIKIT_SHADER_BUNDLE", "").split(os.pathsep)):
+        add_bundle(path)
+
+
+_load_env_bundles()
+atexit.register(_write_record)
 
 
 def compile_stage(source: str, stage: str, defines: Any = None,
