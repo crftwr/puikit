@@ -1966,8 +1966,8 @@ class MacOSBackend(Backend):
                                         # _HAS_METAL in `capabilities` below.
             "foreground_shader": True,  # a scene over everything (set_foreground);
                                         # gated with the background's.
-            "gpu_view": True,        # GpuView: a CAMetalLayer per view under the UI,
-                                     # the UI transparent over it (draw_gpu_view).
+            "scene_view": True,        # SceneView: a CAMetalLayer per view under the UI,
+                                     # the UI transparent over it (draw_scene_view).
         }
     )
 
@@ -1985,7 +1985,7 @@ class MacOSBackend(Backend):
             # composited, so declare it unsupported and let the app fall back.
             overrides["background_shader"] = False
             overrides["foreground_shader"] = False
-            overrides["gpu_view"] = False
+            overrides["scene_view"] = False
         if overrides:
             return CapabilityProfile({**self.PROFILE, **overrides})
         return self.PROFILE
@@ -2132,9 +2132,9 @@ class MacOSBackend(Backend):
         self._fg_pixel_scale = 1.0
         self._fg_ui_drawn_at = 0.0
         self._fg_from_ui = False
-        # GpuViews (draw_gpu_view): id(view) -> {"view", "layer", "depth"}, a
+        # SceneViews (draw_scene_view): id(view) -> {"view", "layer", "depth"}, a
         # CAMetalLayer each under the UI view, and the puikit.gpu device they share.
-        self._gpu_views: dict[int, dict] = {}
+        self._scene_views: dict[int, dict] = {}
         self._gpu_device: Any = None
         # True for the span of a live window resize (delegate bracket). While set,
         # the GPU layer presents inside the resize's CA transaction — see
@@ -3446,11 +3446,11 @@ class MacOSBackend(Backend):
         # because it does not repaint the UI — but the tick is now the *only* thing
         # advancing it, so leaving it out drops it to the idle rate and it animates
         # at 10fps.
-        # A GpuView that animates likewise: its tick re-renders, but at the idle
+        # A SceneView that animates likewise: its tick re-renders, but at the idle
         # rate it would draw 10 frames a second (smooth only while pointer moves
         # brought renders of their own).
         fast = (bool(self._animations) or self._bg_running or self._fg_motion.running
-                or self._gpu_views_animating())
+                or self._scene_views_animating())
         interval = self._ANIM_INTERVAL if fast else self._IDLE_TICK_INTERVAL
         if self._anim_timer is not None and self._anim_timer_interval == interval:
             return
@@ -3548,8 +3548,8 @@ class MacOSBackend(Backend):
     def draw_image(self, x: int, y: int, source: Any, hints: dict[str, Any] | None = None) -> None:
         self._back.append(("image", x, y, source, hints or {}))
 
-    def draw_gpu_view(self, x: float, y: float, w: float, h: float, view: Any) -> None:
-        self._back.append(("gpu_view", x, y, w, h, view))
+    def draw_scene_view(self, x: float, y: float, w: float, h: float, view: Any) -> None:
+        self._back.append(("scene_view", x, y, w, h, view))
 
     def present(self) -> None:
         old, self._front = self._front, self._back
@@ -3560,7 +3560,7 @@ class MacOSBackend(Backend):
             # so the two overlap (_background_with_ui); the foreground's likewise.
             self._background_with_ui()
             self._foreground_with_ui()
-            self._gpu_views_with_ui()
+            self._scene_views_with_ui()
         if view is not None:
             # A list the view shows already is not drawn again.
             if not self._frame_unchanged(old, self._front):
@@ -3678,8 +3678,8 @@ class MacOSBackend(Backend):
                     self._render_scrollbar(*command[1:])
                 elif kind == "image":
                     self._render_image(*command[1:])
-                elif kind == "gpu_view":
-                    self._render_gpu_hole(*command[1:])
+                elif kind == "scene_view":
+                    self._render_scene_hole(*command[1:])
                 elif kind == "fill":
                     self._render_fill(*command[1:])
                 elif kind == "round_rect":
@@ -4934,7 +4934,7 @@ class MacOSBackend(Backend):
             layer.setPresentsWithTransaction_(self._in_live_resize)
             self._container.setWantsLayer_(True)
             self._container.layer().insertSublayer_atIndex_(layer, 0)
-            layer.setZPosition_(-2.0)      # under everything, GpuView layers (-1) included
+            layer.setZPosition_(-2.0)      # under everything, SceneView layers (-1) included
             self._metal_layer = layer
         if self._container is not None and self._container.layer() is not None:
             # The container's own layer wears the scene's backdrop color. It only
@@ -4965,7 +4965,7 @@ class MacOSBackend(Backend):
         # skews any before/after comparison between kinds. Kept while the
         # effect's layer lives in it (_sync_effect_layer).
         if (self._container is not None and self._fx_layer is None and self._fg_layer is None
-                and not self._gpu_views):
+                and not self._scene_views):
             self._container.setWantsLayer_(False)
         self._sync_effect_layer()
 
@@ -5263,31 +5263,31 @@ class MacOSBackend(Backend):
             self._fg_layer = layer
         self._fit_foreground_layer()
 
-    # --- GpuView (draw_gpu_view) ------------------------------------------------
+    # --- SceneView (draw_scene_view) ------------------------------------------------
     # Each view gets a CAMetalLayer in the container, just under the UI view's
     # layer (over a shader background's), framed to the view's rect. present()
     # draws them before the UI is rasterized, and the raster clears the view's
-    # rect to transparent (_render_gpu_hole), so the layer shows through there
+    # rect to transparent (_render_scene_hole), so the layer shows through there
     # and anything the UI draws later in the list - a popup, a menu - covers it.
     # The hole is cut under the current clip, so a view scrolled half out of
     # its pane shows only the half that is in.
 
-    def _gpu_views_animating(self) -> bool:
-        """Whether a GpuView on screen redraws every frame (the frame timer's rate)."""
+    def _scene_views_animating(self) -> bool:
+        """Whether a SceneView on screen redraws every frame (the frame timer's rate)."""
         return any(e["view"].animate and e["view"].error is None
-                   for e in self._gpu_views.values())
+                   for e in self._scene_views.values())
 
-    def _gpu_views_with_ui(self) -> None:
-        animating = self._gpu_views_animating()
-        self._update_gpu_views()
-        if self._gpu_views_animating() != animating:
+    def _scene_views_with_ui(self) -> None:
+        animating = self._scene_views_animating()
+        self._update_scene_views()
+        if self._scene_views_animating() != animating:
             self._ensure_animation_timer()     # to 60fps, or back to the idle rate
 
-    def _update_gpu_views(self) -> None:
-        ops = [c for c in self._front if c[0] == "gpu_view"]
+    def _update_scene_views(self) -> None:
+        ops = [c for c in self._front if c[0] == "scene_view"]
         live = {id(c[5]) for c in ops}
-        for key in [k for k in self._gpu_views if k not in live]:
-            self._gpu_views.pop(key)["layer"].removeFromSuperlayer()
+        for key in [k for k in self._scene_views if k not in live]:
+            self._scene_views.pop(key)["layer"].removeFromSuperlayer()
         if not ops or self._container is None or not _HAS_METAL or CAMetalLayer is None:
             return
         if self._gpu_device is None:
@@ -5295,19 +5295,25 @@ class MacOSBackend(Backend):
             try:
                 self._gpu_device = MetalDevice()
             except Exception as e:  # no device: the views stay empty, said once
-                sys.stderr.write(f"[puikit] GpuView has no Metal device: {e}\n")
+                sys.stderr.write(f"[puikit] SceneView has no Metal device: {e}\n")
                 self._gpu_device = False
         if not self._gpu_device:
             return
         self._container.setWantsLayer_(True)
         root = self._container.layer()
         scale = self._window.backingScaleFactor() if self._window is not None else 1.0
+        now = time.monotonic()
+        gap = self._scene_view_gap()
+        # One transaction for the geometry and the frames: while the window is
+        # resized live, the layers present with it (presentsWithTransaction,
+        # as the shader background does), so a view's new size, place and
+        # picture land in the commit that moves the window edge.
         if CATransaction is not None:
             CATransaction.begin()
             CATransaction.setDisableActions_(True)
         try:
             for _, x, y, w, h, view in ops:
-                entry = self._gpu_views.get(id(view))
+                entry = self._scene_views.get(id(view))
                 if entry is None:
                     layer = CAMetalLayer.layer()
                     layer.setDevice_(self._gpu_device._device)
@@ -5318,36 +5324,61 @@ class MacOSBackend(Backend):
                     # background (-2). AppKit adds the view's layer when it
                     # likes, so sublayer order alone would not hold.
                     layer.setZPosition_(-1.0)
-                    entry = self._gpu_views[id(view)] = {"view": view, "layer": layer,
-                                                         "depth": None}
+                    entry = self._scene_views[id(view)] = {"view": view, "layer": layer,
+                                                         "depth": None, "size": None,
+                                                         "drawn_at": 0.0}
                 layer = entry["layer"]
                 if layer.superlayer() is not root:
                     # New, or the container's layer was replaced.
                     layer.removeFromSuperlayer()
                     root.addSublayer_(layer)
+                if bool(layer.presentsWithTransaction()) != self._in_live_resize:
+                    layer.setPresentsWithTransaction_(self._in_live_resize)
                 rect = self._view.convertRect_toView_(self._unit_rect(x, y, w, h),
                                                       self._container)
                 layer.setFrame_(rect)
                 layer.setContentsScale_(scale)
-                layer.setDrawableSize_(NSMakeSize(max(1.0, round(rect.size.width * scale)),
-                                                  max(1.0, round(rect.size.height * scale))))
+                size = (max(1.0, round(rect.size.width * scale)),
+                        max(1.0, round(rect.size.height * scale)))
+                resized = size != entry["size"]
+                if resized:
+                    entry["size"] = size
+                    layer.setDrawableSize_(NSMakeSize(*size))
+                # A frame drawn sooner than the display can show the last one
+                # waits in nextDrawable, on this thread, for a drawable to come
+                # free - an event's render and the tick's in the same refresh,
+                # every step of a live resize. So one is skipped then, unless
+                # the size changed (the picture would stretch until the next).
+                if resized or now - entry["drawn_at"] >= gap:
+                    if self._draw_scene_view(entry, scale, wait=self._in_live_resize):
+                        entry["drawn_at"] = now
         finally:
             if CATransaction is not None:
                 CATransaction.commit()
-        for _, x, y, w, h, view in ops:
-            entry = self._gpu_views.get(id(view))
-            if entry is not None:
-                self._draw_gpu_view(entry, scale)
 
-    def _draw_gpu_view(self, entry: dict, scale: float) -> None:
-        """One frame of one view: its draw into the layer's next drawable."""
+    def _scene_view_gap(self) -> float:
+        """Least seconds between two frames of a view: most of a display
+        refresh, and while a live resize steps, a 30fps beat for frames that
+        do not change size (the steps draw the ones that do)."""
+        if self._in_live_resize:
+            return 1 / 30
+        fps = 60.0
+        screen = self._window.screen() if self._window is not None else None
+        if screen is not None and hasattr(screen, "maximumFramesPerSecond"):
+            fps = float(screen.maximumFramesPerSecond()) or 60.0
+        return 0.7 / fps
+
+    def _draw_scene_view(self, entry: dict, scale: float, wait: bool = False) -> bool:
+        """One frame of one view: its draw into the layer's next drawable.
+        ``wait`` presents with the transaction (a live resize). Whether a
+        frame was drawn."""
         from ..gpu._metal import Texture
         view, layer, device = entry["view"], entry["layer"], self._gpu_device
         if view.error is not None:
-            return
+            return False
         drawable = layer.nextDrawable()
         if drawable is None:
-            return
+            return False
         color = Texture.wrap(drawable.texture(), "bgra8unorm")
         depth = None
         if view.depth:
@@ -5360,17 +5391,23 @@ class MacOSBackend(Backend):
                                   "depth": depth, "width": color.width,
                                   "height": color.height, "scale": scale}):
             # The view shows its error from the next render on, without a layer.
-            self._gpu_views.pop(id(view), None)
+            self._scene_views.pop(id(view), None)
             layer.removeFromSuperlayer()
             if self._view is not None:
                 self._view.setNeedsDisplay_(True)
-            return
-        encoder.mtl.presentDrawable_(drawable)
-        device.submit(encoder)
+            return False
+        if wait:
+            encoder.mtl.commit()
+            encoder.mtl.waitUntilScheduled()
+            drawable.present()
+        else:
+            encoder.mtl.presentDrawable_(drawable)
+            device.submit(encoder)
+        return True
 
-    def _render_gpu_hole(self, x: float, y: float, w: float, h: float, view: Any) -> None:
+    def _render_scene_hole(self, x: float, y: float, w: float, h: float, view: Any) -> None:
         """Clear the view's rect to transparent, so its layer shows."""
-        if id(view) not in self._gpu_views:
+        if id(view) not in self._scene_views:
             return
         context = NSGraphicsContext.currentContext()
         context.setCompositingOperation_(NSCompositingOperationCopy)

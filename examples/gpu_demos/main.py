@@ -1,4 +1,4 @@
-"""The cube demo in a window: a GpuView between two lines of UI (#308).
+"""The cube demo in a window: a SceneView between two lines of UI (#308).
 
 Run from the repository root (macOS; needs glslang and spirv-cross on PATH):
 
@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from puikit import EventType, Panel, Style, TextAttribute  # noqa: E402
 from puikit.backends import create_backend  # noqa: E402
 from puikit.layout import Item, VSplit  # noqa: E402
-from puikit.widgets import GpuView, Label, show_message_box  # noqa: E402
+from puikit.widgets import Label, SceneView, show_message_box  # noqa: E402
 
 import cube  # noqa: E402
 
@@ -49,7 +49,7 @@ class Demo:
         self.paused_at: "float | None" = None
         self.offset = 0.0
         self.status = Label("", padding_px=4)
-        self.view = GpuView(self.draw)
+        self.view = SceneView(self.draw)
 
     def draw(self, f) -> None:
         if self.scene is None or self.scene.pipeline.targets[0].format != f.color.format:
@@ -108,7 +108,7 @@ def main() -> None:
                     demo.set_count(demo.count - 1)
                 elif event.char == "d":
                     show_message_box(panel, "A dialog over the 3D view: the UI stays on top.",
-                                     title="GpuView")
+                                     title="SceneView")
                     panel.render()
                     return
             panel.dispatch_event(event)

@@ -1,12 +1,12 @@
 """A widget the app draws into with :mod:`puikit.gpu` (@preview, #308).
 
-``GpuView(draw)`` takes the rect layout gives it; once per frame the backend
-hands ``draw`` a :class:`GpuFrame` (device, command encoder, colour and depth
+``SceneView(draw)`` takes the rect layout gives it; once per frame the backend
+hands ``draw`` a :class:`SceneFrame` (device, command encoder, colour and depth
 textures the size of the view in pixels, the time) and shows what it drew.
 The UI stays on top: a popup or menu over the view covers it as it covers any
 widget.
 
-Without the ``gpu_view`` capability (a terminal, a backend not done yet) the
+Without the ``scene_view`` capability (a terminal, a backend not done yet) the
 view shows its ``fallback`` text instead, and ``draw`` is never called.
 """
 
@@ -24,8 +24,8 @@ from .base import Widget
 
 
 @dataclass
-class GpuFrame:
-    """What :class:`GpuView`'s ``draw`` gets each frame."""
+class SceneFrame:
+    """What :class:`SceneView`'s ``draw`` gets each frame."""
 
     device: Any          #: the puikit.gpu device the view's surface belongs to
     encoder: Any         #: a command encoder; the backend submits it and presents
@@ -38,11 +38,11 @@ class GpuFrame:
     frame: int           #: frames drawn so far
 
 
-class GpuView(Widget):
+class SceneView(Widget):
     """A rect the app draws into on the GPU. ``draw(frame)`` records the frame;
     ``animate`` redraws every display frame, else only when the UI renders."""
 
-    def __init__(self, draw: "Callable[[GpuFrame], None]", *, animate: bool = True,
+    def __init__(self, draw: "Callable[[SceneFrame], None]", *, animate: bool = True,
                  depth: bool = True, fallback: str = "(3D view needs a GPU backend)",
                  style: Style = DEFAULT_STYLE) -> None:
         self.draw_callback = draw
@@ -67,12 +67,12 @@ class GpuView(Widget):
             return False
         if self._start is None:
             self._start = time.monotonic()
-        frame = GpuFrame(time=time.monotonic() - self._start, frame=self._frames, **frame_args)
+        frame = SceneFrame(time=time.monotonic() - self._start, frame=self._frames, **frame_args)
         try:
             self.draw_callback(frame)
         except Exception as e:  # an app's draw: keep the UI alive, say why once
             self.error = f"{type(e).__name__}: {e}"
-            sys.stderr.write(f"[puikit] GpuView draw failed, view stopped: {self.error}\n")
+            sys.stderr.write(f"[puikit] SceneView draw failed, view stopped: {self.error}\n")
             import traceback
             traceback.print_exc()
             return False
@@ -89,7 +89,7 @@ class GpuView(Widget):
             ctx.fill_rect(0, 0, ctx.width, ctx.height, self.style)
             ctx.draw_text(1, ctx.height // 2, self.error[:max(0, ctx.width - 2)], self.style)
             return
-        shown = ctx.draw_gpu_view(self, self.fallback, self.style)
+        shown = ctx.draw_scene_view(self, self.fallback, self.style)
         if (shown and self.animate and not self._ticking
                 and ctx.panel is not None):
             self._ticking = ctx.panel.request_animation_ticks(self._tick)

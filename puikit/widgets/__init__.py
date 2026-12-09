@@ -10,7 +10,6 @@ from .container import Container
 from .dragbar import DragBar
 from .drawer import Drawer, show_drawer
 from .dropdown import DropDown
-from .gpu_view import GpuFrame, GpuView
 from .image import ImageView
 from .json_view import JsonView
 from .label import Label
@@ -22,6 +21,7 @@ from .menu import MenuBar, MenuPopup
 from .message_box import MessageBox, show_message_box
 from .progress_bar import ProgressBar
 from .radio import RadioGroup
+from .scene_view import SceneFrame, SceneView
 from .scroll_bar import ScrollBar
 from .scroll_view import ScrollView
 from .splitter import Splitter
@@ -39,8 +39,6 @@ __all__ = [
     "ComboBox",
     "Container",
     "DragBar",
-    "GpuFrame",
-    "GpuView",
     "Drawer",
     "DropDown",
     "ImageView",
@@ -55,6 +53,8 @@ __all__ = [
     "MessageBox",
     "ProgressBar",
     "RadioGroup",
+    "SceneFrame",
+    "SceneView",
     "ScrollBar",
     "ScrollView",
     "Splitter",

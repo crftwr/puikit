@@ -52,7 +52,6 @@ from puikit.widgets import (
     ComboBox,
     Container,
     DropDown,
-    GpuView,
     ImageView,
     Label,
     LayoutView,
@@ -62,6 +61,7 @@ from puikit.widgets import (
     MenuBar,
     ProgressBar,
     RadioGroup,
+    SceneView,
     ScrollBar,
     ScrollView,
     Splitter,
@@ -2533,9 +2533,9 @@ def build_terminal_page(panel: Panel) -> VSplit:
 # wide-character accounting (puikit.text) keeps the labels column-aligned on
 # both backends, so no page branches on the backend for its own name.
 def build_gpu_page(panel: Panel) -> VSplit:
-    # A GpuView: the app draws it with puikit.gpu (GLSL 450 compiled by
+    # A SceneView: the app draws it with puikit.gpu (GLSL 450 compiled by
     # puikit.shaderc), the backend gives it a GPU surface under the UI. A
-    # backend without the gpu_view capability (TUI, for now Windows and the
+    # backend without the scene_view capability (TUI, for now Windows and the
     # web) shows the view's fallback text instead; the page never branches.
     # The scene is examples/gpu_demos/cube.py, the same one its own demo runs.
     import sys
@@ -2552,9 +2552,9 @@ def build_gpu_page(panel: Panel) -> VSplit:
         scene.frame(f.encoder, f.color, f.depth, f.time)
         status.text = f"{f.width}x{f.height} px on {f.device.name}"
 
-    view = GpuView(draw, fallback="(GpuView: needs the gpu_view capability - macOS for now)")
+    view = SceneView(draw, fallback="(SceneView: needs the scene_view capability - macOS for now)")
     return VSplit(
-        Item(Label("GpuView - a lit, textured, instanced cube drawn with puikit.gpu", DIM), size=1),
+        Item(Label("SceneView - a lit, textured, instanced cube drawn with puikit.gpu", DIM), size=1),
         Item(view, weight=1),
         Item(status, size=1),
         gap=1,

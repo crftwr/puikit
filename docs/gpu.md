@@ -6,7 +6,7 @@ them. Shaders are GLSL 450, compiled by [`puikit.shaderc`](shaderc.md). The
 app decides every input format: vertex layouts, uniform blocks and bindings
 come from the Python code and the shader, not from PuiKit.
 
-So far the API runs on Metal, offscreen and in a `GpuView` on macOS.
+So far the API runs on Metal, offscreen and in a `SceneView` on macOS.
 Direct3D 11, GL ES, the background and foreground surfaces, and layer 2 (the
 declarative scene) come next; #308 tracks the plan.
 
@@ -43,10 +43,10 @@ pixels = device.read_texture(color)         # RGBA rows, top first
 [`examples/gpu_demos/cube.py`](../examples/gpu_demos/cube.py) is the whole
 version: a lit, textured cube drawn twice through a per-instance buffer.
 
-## On screen: `GpuView`
+## On screen: `SceneView`
 
-`puikit.widgets.GpuView(draw)` is a widget that takes the rect layout gives
-it. Once per frame the backend calls `draw(frame)` with a `GpuFrame`:
+`puikit.widgets.SceneView(draw)` is a widget that takes the rect layout gives
+it. Once per frame the backend calls `draw(frame)` with a `SceneFrame`:
 `device`, `encoder`, `color` (the size of the view in pixels; build pipelines
 for `color.format`), `depth` (depth32float, or None with `depth=False`),
 `width`, `height`, `scale`, `time` (seconds since the first frame) and `frame`.
@@ -62,11 +62,15 @@ def draw(f):
         scene = CubeScene(f.device, f.color.format)
     scene.frame(f.encoder, f.color, f.depth, f.time)
 
-panel.set_layout(VSplit(Item(title, size="content"), Item(GpuView(draw), weight=1)))
+panel.set_layout(VSplit(Item(title, size="content"), Item(SceneView(draw), weight=1)))
 ```
 
 - `animate=True` (the default) redraws every display frame. With
-  `animate=False` it redraws only when the UI renders.
+  `animate=False` it redraws only when the UI renders. Either way a view is
+  drawn at most once per display refresh, unless its size changed: a second
+  frame in one refresh would wait on the UI thread for a drawable. While the
+  window is resized live, frames present with the resize's Core Animation
+  transaction, so the picture keeps up with the edge.
 - The UI stays on top. On macOS each view has a CAMetalLayer of its own
   under the UI view (over a shader background), and the UI's raster leaves the
   view's rect transparent. A popup, a menu or a dialog over the view covers it
@@ -74,7 +78,7 @@ panel.set_layout(VSplit(Item(title, size="content"), Item(GpuView(draw), weight=
   the half that is in.
 - If `draw` raises, the view stops. It shows the error where the picture was
   and writes the traceback to stderr once. The rest of the UI keeps running.
-- Without the `gpu_view` capability (a terminal, or a backend not done yet)
+- Without the `scene_view` capability (a terminal, or a backend not done yet)
   the view shows its `fallback` text and `draw` is never called.
 
 `examples/gpu_demos/main.py` is the cube in a window:
