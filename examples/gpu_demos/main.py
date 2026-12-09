@@ -5,7 +5,10 @@ Run from the repository root (macOS; needs glslang and spirv-cross on PATH):
 
     python examples/gpu_demos/main.py
 
-Keys: left / right (or n / p) switch demos · 1-8 jump to one · space pause ·
+The "(graph)" demos are layer-2 render graphs: the pointer and the wheel
+set their parameters, wherever they run.
+
+Keys: left / right (or n / p) switch demos · 1-9 jump to one · space pause ·
 b where it runs (a SceneView, the background, the foreground) · d a dialog
 over the view (the UI stays on top) · q quit. In a terminal the view shows
 its fallback text instead.
@@ -34,8 +37,11 @@ class Demo:
         self.paused_at: "float | None" = None
         self.title = Label("", Style(attr=TextAttribute.BOLD), padding_px=4)
         self.status = Label("", padding_px=4)
-        self.view = SceneView(self.draw)
-        self.note = Label("", padding_px=4)
+        self.draw_view = SceneView(self.draw)
+        self.view = self.draw_view
+        self.values: dict = {}
+        self.note = demos.PointerPad("", Style(), on_pointer=self.on_pointer,
+                                     on_scroll=self.on_scroll, padding_px=4)
         self.surface = LayoutView(VSplit(Item(self.view, weight=1)))
         self.backend = None
         self.where = 0                       # WHERE: a SceneView, background, foreground
@@ -54,28 +60,58 @@ class Demo:
         self.title.text = (f" {n + 1}/{len(self.switcher.demos)}  {demo.title}  -  "
                            f"{demo.elements}")
         self.paused_at = None
+        self.values.clear()
         self.apply()
+
+    def send(self, params: dict) -> None:
+        if not params:
+            return
+        self.values.update(params)
+        if self.where == 0:
+            if self.view.graph is not None:
+                self.view.set_params(**params)
+        elif self.backend is not None:
+            self.backend.set_scene_params("background" if self.where == 1 else "foreground",
+                                          **params)
+        self.status.text = " parameters: " + ", ".join(
+            f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}"
+            for k, v in sorted(self.values.items()))
+
+    def on_pointer(self, u: float, v: float) -> None:
+        if demos.is_graph(self.switcher.current):
+            self.send(self.switcher.current.pointer_params(u, v))
+
+    def on_scroll(self, steps: int) -> None:
+        if demos.is_graph(self.switcher.current):
+            self.send(self.switcher.current.scroll_params(steps, self.values))
 
     WHERE = ("in a SceneView", "as the background", "as the foreground")
 
     def apply(self) -> None:
-        """Run the current demo where ``where`` says: the same draw in each."""
-        self.view.restart()
+        """Run the current demo where ``where`` says: the same scene in each."""
+        demo = self.switcher.current
+        graph = demo.graph() if demos.is_graph(demo) else None
+        if graph is not None:
+            self.view = SceneView(graph=graph, on_pointer=self.on_pointer,
+                                  on_scroll=self.on_scroll)
+        else:
+            self.view = self.draw_view
+            self.view.restart()
         if self.backend is None:
             return
-        title = self.switcher.current.title
+        content = {"graph": graph} if graph is not None else {"draw": self.draw}
         # A new Scene each time: one whose draw raised starts again.
-        self.backend.set_background(Scene(draw=self.draw, label=title)
+        self.backend.set_background(Scene(**content, label=demo.title)
                                     if self.where == 1 else None)
-        self.backend.set_foreground(Scene(draw=self.draw, opacity=self.switcher.foreground_opacity,
-                                          label=title)
+        self.backend.set_foreground(Scene(**content, opacity=self.switcher.foreground_opacity,
+                                          label=demo.title)
                                     if self.where == 2 else None)
         self.backend.set_surface_opacity(0.35 if self.where == 1 else 1.0)
         if self.where == 0:
             self.surface.set_layout(VSplit(Item(self.view, weight=1)))
         else:
             self.note.text = f" Running {self.WHERE[self.where]} (b: next)"
-            self.surface.set_layout(VSplit(Item(self.note, size="content")))
+            self.surface.set_layout(VSplit(Item(self.note, weight=1)))
 
     def next_where(self) -> None:
         self.where = (self.where + 1) % len(self.WHERE)
@@ -105,7 +141,7 @@ def main() -> None:
         panel = Panel(backend)
         demo.backend = backend
         demo.apply()
-        keys = Label(" left/right switch · 1-8 jump · space pause · b where · d dialog · q quit",
+        keys = Label(" left/right switch · 1-9 jump · space pause · b where · d dialog · q quit",
                      padding_px=4)
         panel.set_layout(VSplit(Item(demo.title, size="content"), Item(demo.surface, weight=1),
                                 Item(demo.status, size="content"), Item(keys, size="content")))
@@ -121,7 +157,7 @@ def main() -> None:
                     demo.select(demo.switcher.index + 1)
                 elif event.key in ("left", "p"):
                     demo.select(demo.switcher.index - 1)
-                elif event.char and event.char.isdigit() and 1 <= int(event.char) <= count:
+                elif event.char and event.char.isdigit() and 1 <= int(event.char) <= min(9, count):
                     demo.select(int(event.char) - 1)
                 elif event.key == "space" or event.char == " ":
                     demo.toggle_pause()

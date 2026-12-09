@@ -84,6 +84,7 @@ class MetalSceneRenderer:
         self._frame_tex: Any = None      # what the frame is drawn into, before the composite
         self._depth: Any = None
         self._composite: Any = None      # (pipeline, sampler), built on first use
+        self._runner: Any = None         # a graph scene's GraphRunner
         self.timed = False
         self.transparent = False
         self.drawn: "tuple[float, float]" = (0.0, 0.0)
@@ -107,14 +108,32 @@ class MetalSceneRenderer:
         return self._scene is not None and self.available
 
     def set_shader(self, scene: Any) -> bool:
-        """Take ``scene`` (the name is the renderer contract's)."""
+        """Take ``scene`` (the name is the renderer contract's). A scene with a
+        graph is drawn by a :class:`~puikit.gpu.graph.GraphRunner` of its own,
+        which holds its parameters."""
         if scene is not self._scene:
             self._scene = scene
             self._frames = 0
             self._gate.reset()
             self.gpu_watch.reset(getattr(scene, "label", "") or "scene")
+            self._runner = None
+            if getattr(scene, "graph", None) is not None:
+                from ..gpu.graph import GraphRunner, ParamState
+                self._runner = GraphRunner(scene.graph, ParamState(scene.graph.params,
+                                                                   scene.params))
         self._error = None
         return self.available
+
+    @property
+    def params(self) -> Any:
+        """The running scene's :class:`~puikit.gpu.graph.ParamState`, or None
+        (a draw scene has no parameters)."""
+        return self._runner.params if self._runner is not None else None
+
+    @property
+    def params_settled(self) -> bool:
+        """No parameter still easing toward a value just set."""
+        return self._runner is None or self._runner.params.settled
 
     def _too_soon(self, fade: float) -> bool:
         rate = float(getattr(self._scene, "frame_rate", 0.0) or 0.0)
@@ -182,7 +201,7 @@ class MetalSceneRenderer:
                            seed=seed, seed_prev=seed if seed_prev is None else seed_prev,
                            seed_mix=seed_mix, clear=clear)
         try:
-            scene.draw(frame)
+            (self._runner.draw if self._runner is not None else scene.draw)(frame)
             if not direct:
                 pipeline, sampler = self._composite_pipeline()
                 values = pipeline.pack("Composite", {

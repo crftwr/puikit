@@ -26,9 +26,52 @@ from planet import PlanetDemo  # noqa: E402
 from starfield import StarfieldDemo  # noqa: E402
 from volume import VolumeDemo  # noqa: E402
 from wave import WaveDemo  # noqa: E402
+from graphs import GRAPH_DEMOS  # noqa: E402
+
+from puikit.widgets import Label  # noqa: E402
 
 DEMOS = [CubeDemo, PlanetDemo, StarfieldDemo, WaveDemo, BloomDemo, VolumeDemo,
-         ImpostorDemo, GlobeDemo]
+         ImpostorDemo, GlobeDemo] + GRAPH_DEMOS
+
+
+def is_graph(demo) -> bool:
+    """A layer-2 demo (graphs.py): it runs as ``Scene(graph=)`` /
+    ``SceneView(graph=)``, its parameters set by pointer and scroll."""
+    return getattr(demo, "graph_factory", None) is not None
+
+
+class PointerPad(Label):
+    """A label that passes pointer motion ((u, v) 0..1 over it) and scroll
+    steps on: where the pointer drives a background or foreground graph's
+    parameters, as a SceneView's ``on_pointer`` / ``on_scroll`` do its own."""
+
+    def __init__(self, text: str, style, on_pointer=None, on_scroll=None, **kw) -> None:
+        super().__init__(text, style, **kw)
+        self.on_pointer, self.on_scroll = on_pointer, on_scroll
+        self._size = (1.0, 1.0)
+
+    def draw(self, ctx) -> None:
+        super().draw(ctx)
+        self._size = (max(1e-6, float(ctx.width)), max(1e-6, float(ctx.height)))
+        if self.on_pointer is not None:
+            ctx.request_pointer_motion(self._pointer)
+
+    def _pointer(self, event) -> bool:
+        if event.x is not None and event.y is not None:
+            self.on_pointer(min(1.0, max(0.0, event.x / self._size[0])),
+                            min(1.0, max(0.0, event.y / self._size[1])))
+        return False
+
+    def handle_event(self, event) -> bool:
+        from puikit import EventType
+        if event.type is EventType.MOUSE_SCROLL and self.on_scroll is not None and event.scroll:
+            self.on_scroll(int(event.scroll))
+            return True
+        return super().handle_event(event)
+
+    def measure(self, ctx, axis, available):
+        from puikit.layout import SizeRequest
+        return SizeRequest(min=1.0, preferred=max(1.0, available))
 
 
 class DemoSwitcher:

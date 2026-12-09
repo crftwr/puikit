@@ -88,5 +88,5 @@ def test_a_foreground_is_opaque_unless_the_demo_paints_every_pixel():
     switcher = demos.DemoSwitcher()
     for i, cls in enumerate(switcher.demos):
         switcher.select(i)
-        painted = cls in (demos.PlanetDemo, demos.VolumeDemo, demos.BloomDemo)
+        painted = cls.__name__ in ("PlanetDemo", "VolumeDemo", "BloomDemo", "BloomGraphDemo")
         assert switcher.foreground_opacity == (0.7 if painted else 1.0), cls.__name__

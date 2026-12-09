@@ -866,9 +866,15 @@ class SceneFrame:
 @dataclass(frozen=True, eq=False)
 class Scene:
     """A background or foreground the app draws itself with :mod:`puikit.gpu`
-    (#308, @preview): ``draw(frame)`` records each frame into a
-    :class:`SceneFrame`, as a :class:`~puikit.widgets.SceneView`'s does, so one
-    scene class serves a view, the background and the foreground.
+    (#308, @preview). The content is one of:
+
+    - ``draw(frame)`` (layer 1): the app's Python records each frame into a
+      :class:`SceneFrame`, as a :class:`~puikit.widgets.SceneView`'s does, so
+      one scene class serves a view, the background and the foreground.
+    - ``graph`` (layer 2): a :class:`puikit.gpu.graph.RenderGraph`, data the
+      backend runs with no per-frame Python - on any GPU backend, as the web
+      and Android clients will. ``params`` sets its parameters' first values;
+      ``set_scene_params`` changes them while it runs.
 
     The backend runs it as it runs a :class:`Shader`: drawn with each UI frame
     and by its tick between them, at most ``frame_rate`` times a second, at
@@ -885,7 +891,7 @@ class Scene:
     error is reported once, as a shader that fails on the GPU.
     """
 
-    draw: Any
+    draw: Any = None
     backdrop: Color | None = None
     opacity: float = 1.0
     speed: float = 1.0
@@ -897,8 +903,20 @@ class Scene:
     depth: bool = True
     adaptive_scale: bool = True
     label: str = ""
+    graph: Any = None
+    params: Any = None
 
     def __post_init__(self) -> None:
+        if (self.draw is None) == (self.graph is None):
+            raise ValueError("a Scene takes a draw or a graph, one of them")
+        if self.graph is not None:
+            from .gpu.graph import ParamState, RenderGraph
+            if not isinstance(self.graph, RenderGraph):
+                raise ValueError(f"graph must be a RenderGraph, not {type(self.graph).__name__}")
+            ParamState(self.graph.params, self.params)     # checks the names and values
+            object.__setattr__(self, "depth", False)       # a graph has its own targets
+        elif self.params:
+            raise ValueError("params are a graph's; a draw has none")
         v = self.opacity
         object.__setattr__(self, "opacity", 0.0 if v < 0.0 else 1.0 if v > 1.0 else float(v))
         s = self.resolution_scale

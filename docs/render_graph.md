@@ -1,7 +1,13 @@
-# Layer 2: the render graph — Design (#308, draft)
+# Layer 2: the render graph — Design (#308)
 
-Status: proposal, nothing implemented. Layer 1 (`puikit.gpu`, `Scene(draw=)`,
-`SceneView`) is described in [`gpu.md`](gpu.md).
+Status: phase 1 (§11) is implemented, @preview: `puikit.gpu.graph`, run by
+the Python executor on Metal, in a `SceneView`, as the background and as the
+foreground on macOS. Phases 2-5 are not started. The decisions in §12 are
+taken. Layer 1 (`puikit.gpu`, `Scene(draw=)`, `SceneView`) is described in
+[`gpu.md`](gpu.md).
+
+The tie-breaker for every choice here: first, can XeFM's backgrounds be
+built on it; second, does it close off a later extension.
 
 ## 1. Why a second layer
 
@@ -195,18 +201,39 @@ Reflection names the block and its members. A member nobody feeds, or a
 value of the wrong shape, is an error when the graph is made, not when it
 draws.
 
-### 4.4 Checks when the graph is made
+### 4.4 Checks
 
-Everything Layer 1 checks, plus everything `_bg_graph` checks for `Shader`.
-Each of these raises `GraphError`, which says what does not fit:
+Names are per kind: a texture and a sampler may share one, since where a
+name is used says which kind it is. Each check raises `GraphError`, which
+says what does not fit.
 
-- unknown names;
+**When the graph is made** (`RenderGraph(...)`, no GPU and no compiler):
+
+- unknown names, or names used as the wrong kind;
 - a pass reading what nothing wrote this frame or in a bake;
 - a pass reading its own output;
 - a `"frame"` pass writing a bake's output;
-- `SCREEN` written by a pass other than the last of the frame passes;
-- a `"once"` pass writing a screen-sized target;
-- formats and layouts that disagree with the reflection.
+- `SCREEN` written by a pass other than the last of the frame passes, or
+  not written at all;
+- a bake writing `SCREEN` or a screen-sized target, or reading a target no
+  earlier bake wrote;
+- a `"change"` bake that reads no parameter;
+- a draw whose pipeline disagrees with its pass (target count and formats,
+  depth, vertex buffer count);
+- counts that are not whole numbers or `int` parameters.
+
+**When the executor first builds the graph for a device** (it compiles the
+shaders, so reflection is known):
+
+- everything `device.create_render_pipeline` checks;
+- a binding a stage declares that the draw does not give;
+- a block member nothing feeds, or a value given for a member the block
+  does not have;
+- a value source whose size does not match its member (a `vec3` parameter
+  for a `vec4`);
+- a 2D texture bound where the shader samples a 3D one, or the reverse.
+
+A failure there stops the scene as a draw that raises does.
 
 Version 1 keeps `Shader`'s rule that the screen is written once, last.
 
@@ -391,20 +418,39 @@ Capabilities:
 A backend takes a Scene on a surface when it has both the surface capability
 and the content capability. Otherwise it no-ops, as now.
 
-## 12. Open questions
+## 12. Decisions (2026-12-09)
 
-1. **The name.** `RenderGraph` is the industry's term for a pass graph.
-   Alternatives: `SceneGraph` (usually means a node hierarchy, so
-   misleading), `Pipeline` (taken by Layer 1).
-2. **CPU expressions.** Should version 1 also have a few value sources
-   computed per frame on the side that draws, such as `perspective(fovy,
-   ASPECT, …)` or `look_at(orbit(TIME), …)`? Every executor would have to
-   implement them identically in three languages. The proposal leaves them
-   out: shaders and `mat4` parameters cover the cases.
-3. **Changing buffers.** Static buffers only, or also a buffer the app may
-   replace at event rate (a mesh edited by the user)? On web and Android
-   that means sending binary at event rate.
-4. **More than one screen write.** Should version 1 allow a pass to draw
-   over `SCREEN` after another (UI-style layering inside the graph), or keep
-   `Shader`'s rule (one screen pass, last)?
-5. **`Shader` as a front end** (§10). Decide after phase 3.
+All taken as proposed.
+
+1. **The name is `RenderGraph`**, the industry's term for a pass graph.
+2. **No CPU expressions in version 1.** Cameras and the like are computed in
+   shaders from `TIME` (as XeFM's Earth computes its camera in a pass), or
+   come in as `mat4` parameters. Adding value sources later is additive: a
+   new kind of value source in `Block`, implemented by each executor.
+3. **Static buffers only.** XeFM's scenes make their geometry from vertex
+   and instance ids, so none needs more. A buffer the app replaces at event
+   rate can come later as a new parameter type (a buffer parameter) without
+   changing what is there.
+4. **One screen write, last.** The surface's composite applies opacity
+   after it. Several screen passes can be allowed later by relaxing the
+   check, since nothing else depends on it.
+5. **`Shader` as a front end** is decided after phase 3.
+
+## 13. What phase 1 added beyond the design
+
+- `SceneView(on_pointer=, on_scroll=)`: the pointer's place over the view
+  (0..1) and wheel steps, which a graph's parameters usually follow.
+- `GraphRunner` and `render(device, graph, w, h, time=, params=)` are
+  public, for tests, thumbnails and an app's own surfaces.
+- The demos have three graphs (`examples/gpu_demos/graphs.py`): a globe
+  whose light and distance follow the pointer and the wheel, a starfield
+  whose star count is an `int` parameter, and an HDR bloom whose glow
+  follows the pointer. They run in the catalog's **3D** page and in
+  `gpu_demos/main.py`, in a view, as the background and as the foreground.
+
+Not yet, compared with `Shader`:
+
+- A `slices` bake runs every slice in its first frame; `Shader` spreads a
+  3D bake over several frames.
+- Per-pass GPU timing (`PUIKIT_PASS_TIMES`) and per-pass labels in a GPU
+  failure report.

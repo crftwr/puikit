@@ -1946,6 +1946,12 @@ class MacScreenMarker(ScreenMarker):
         """lazydocs: ignore"""
         return self._closed
 
+def _params_settled(renderer: Any) -> bool:
+    """Whether a scene's parameters have reached what was set (a graph
+    scene's renderer); a scene without them always has."""
+    return bool(getattr(renderer, "params_settled", True))
+
+
 def _renderer_kind(scene: Any) -> type:
     """The renderer class that draws ``scene`` on a GPU layer."""
     return MetalSceneRenderer if isinstance(scene, Scene) else MetalBackground
@@ -1978,6 +1984,8 @@ class MacOSBackend(Backend):
                                         # gated with the background's.
             "background_scene": True,  # Scene (app-drawn puikit.gpu) as the background
             "foreground_scene": True,  # ... and as the foreground; gated with the shader's.
+            "scene_draw": True,        # a Scene's content as the app's draw(frame) (layer 1)
+            "scene_graph": True,       # ... or as a RenderGraph (layer 2, puikit.gpu.graph)
             "scene_view": True,        # SceneView: a CAMetalLayer per view under the UI,
                                      # the UI transparent over it (draw_scene_view).
         }
@@ -2000,6 +2008,8 @@ class MacOSBackend(Backend):
             overrides["scene_view"] = False
             overrides["background_scene"] = False
             overrides["foreground_scene"] = False
+            overrides["scene_draw"] = False
+            overrides["scene_graph"] = False
         if overrides:
             return CapabilityProfile({**self.PROFILE, **overrides})
         return self.PROFILE
@@ -5084,7 +5094,7 @@ class MacOSBackend(Backend):
         # scene still in it.
         drawn = self._render_shader(background, now)
 
-        if self._bg_motion.settled(fade_target):
+        if self._bg_motion.settled(fade_target) and _params_settled(self._metal):
             # Fully coasted and fully resolved: drop the callback so the frame
             # timer can fall back to the idle rate (or stop). The frame just drawn
             # stays on screen — the shader's layer keeps its last drawable — so
@@ -5246,6 +5256,30 @@ class MacOSBackend(Backend):
         self._sync_foreground_layer()
         self._ensure_foreground_ticker()
 
+    def set_scene_params(self, layer: str, transition: "float | None" = None,
+                         **values: Any) -> None:
+        """See ``Backend.set_scene_params``: the running graph scene's
+        parameters change, and a parked scene wakes until they settle."""
+        if layer not in ("background", "foreground"):
+            raise ValueError(f"layer is background or foreground, not {layer!r}")
+        bg = layer == "background"
+        scene = self._background if bg else self._foreground
+        renderer = self._metal if bg else self._fg_metal
+        if not isinstance(scene, Scene):
+            return                          # no scene there: nothing to change
+        if scene.graph is None:
+            raise ValueError(f"the {layer} scene is a draw, which has no parameters")
+        state = getattr(renderer, "params", None)
+        if state is None:
+            return                          # not running (no Metal, or it stopped)
+        state.set(values, transition)
+        if self.reduced_motion:
+            state.jump()                    # no easing under reduced motion
+        if bg:
+            self._ensure_background_ticker()
+        else:
+            self._ensure_foreground_ticker()
+
     def set_scene_budget(self, background: float = 0.25, foreground: float = 0.25) -> None:
         """See ``Backend.set_scene_budget``."""
         self._bg_scale.set_budget(background)
@@ -5299,7 +5333,7 @@ class MacOSBackend(Backend):
 
     def _scene_views_animating(self) -> bool:
         """Whether a SceneView on screen redraws every frame (the frame timer's rate)."""
-        return any(e["view"].animate and e["view"].error is None
+        return any(e["view"].moving and e["view"].error is None
                    for e in self._scene_views.values())
 
     def _scene_views_with_ui(self) -> None:
@@ -5552,7 +5586,7 @@ class MacOSBackend(Backend):
         fade_target = motion.step(now, scene, self._bg_user_active(now), self.reduced_motion,
                                   _BG_RAMP_UP, _BG_RAMP_DOWN)
         drawn = self._render_foreground(now)
-        if motion.settled(fade_target):
+        if motion.settled(fade_target) and _params_settled(self._fg_metal):
             if drawn or motion.park_retries >= _BG_PARK_RETRIES:
                 motion.park()
                 return False

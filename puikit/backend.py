@@ -1164,6 +1164,19 @@ class Backend(ABC):
         GPU is idle and the look matters. A post effect is never counted.
         Provisional, as ``set_foreground``."""
 
+    def set_scene_params(self, layer: str, transition: "float | None" = None,
+                         **values: Any) -> None:
+        """Change parameters of the running ``layer`` (``"background"`` or
+        ``"foreground"``) scene, a ``Scene(graph=...)`` (#308, @preview).
+
+        Values take effect on the next frame, approached over each
+        parameter's ``smooth`` seconds or ``transition`` if given (``0``
+        jumps). Calls between two frames fold into one. A change wakes a
+        parked scene until it has settled. A name the graph does not declare,
+        or a value of the wrong shape, raises ``ValueError``. A backend that
+        runs no scene there takes the call and does nothing, so an app never
+        branches on the backend."""
+
     def set_clear_color(self, color: "Color | None") -> None:
         """The color the window is cleared to before anything is drawn, for the
         window being drawn (the main one, or the one a Panel bound to another

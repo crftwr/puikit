@@ -2534,16 +2534,17 @@ def build_terminal_page(panel: Panel) -> VSplit:
 # wide-character accounting (puikit.text) keeps the labels column-aligned on
 # both backends, so no page branches on the backend for its own name.
 def build_gpu_page(panel: Panel) -> VSplit:
-    # One draw, three surfaces: the app draws with puikit.gpu (GLSL 450
-    # compiled by puikit.shaderc) and the same draw runs in a SceneView, as
-    # the window's background (a Scene, under translucent panes) or as its
-    # foreground (a Scene over everything, cleared to transparent). A backend
-    # without the capability (TUI; for now Windows and the web) shows the
-    # view's fallback text, and set_background / set_foreground no-op; the
-    # page never branches. The demos are examples/gpu_demos (the same ones
-    # its own window runs); together they cover what XeFM's backgrounds are
-    # built from. Picking one restarts it, so one that fails does not stop
-    # the others. Leaving the page clears the background and foreground
+    # One scene, three surfaces: a SceneView, the window's background (a
+    # Scene, under translucent panes) or its foreground (a Scene over
+    # everything, cleared to transparent). Two kinds of demo
+    # (examples/gpu_demos): layer 1, the app's draw with puikit.gpu every
+    # frame; and layer 2 ("(graph)"), a RenderGraph the backend runs with no
+    # per-frame Python, whose parameters the pointer and the wheel set
+    # (SceneView.set_params / backend.set_scene_params). A backend without
+    # the capability (TUI; for now Windows and the web) shows the view's
+    # fallback text, and set_background / set_foreground no-op; the page
+    # never branches. Picking a demo restarts it, so one that fails does not
+    # stop the others. Leaving the page clears the background and foreground
     # (show_page).
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gpu_demos"))
@@ -2554,26 +2555,60 @@ def build_gpu_page(panel: Panel) -> VSplit:
     elements = Label("", DIM)
     status = Label("", DIM)
     mode = {"index": 0}
+    values: dict = {}               # the parameters this page set, for the wheel's steps
+    fallback = "(SceneView: needs the scene_view capability - macOS for now)"
 
     def draw(f) -> None:
         switcher.draw(f)
         status.text = f"{f.width}x{f.height} px on {f.device.name}"
 
-    view = SceneView(draw, fallback="(SceneView: needs the scene_view capability - macOS for now)")
-    note = Label("", DIM)
+    def send(params: dict) -> None:
+        if not params:
+            return
+        values.update(params)
+        if mode["index"] == 0:
+            if state["view"].graph is not None:
+                state["view"].set_params(**params)
+        else:
+            backend.set_scene_params("background" if mode["index"] == 1 else "foreground",
+                                     **params)
+        status.text = "parameters: " + ", ".join(
+            f"{k}={_short(v)}" for k, v in sorted(values.items()))
+
+    def on_pointer(u: float, v: float) -> None:
+        if demos.is_graph(switcher.current):
+            send(switcher.current.pointer_params(u, v))
+
+    def on_scroll(steps: int) -> None:
+        if demos.is_graph(switcher.current):
+            send(switcher.current.scroll_params(steps, values))
+
+    draw_view = SceneView(draw, fallback=fallback)
+    state = {"view": draw_view}
+    note = demos.PointerPad("", DIM, on_pointer=on_pointer, on_scroll=on_scroll)
     surface = LayoutView(VSplit())
 
     def apply() -> None:
         index = mode["index"]
-        title = switcher.current.title
+        demo = switcher.current
+        title = demo.title
+        graph = demo.graph() if demos.is_graph(demo) else None
+        content = {"graph": graph} if graph is not None else {"draw": draw}
         # A new Scene each time: one whose draw raised starts again.
-        backend.set_background(Scene(draw=draw, label=title) if index == 1 else None)
-        backend.set_foreground(Scene(draw=draw, opacity=switcher.foreground_opacity, label=title)
-                               if index == 2 else None)
+        backend.set_background(Scene(**content, label=title) if index == 1 else None)
+        backend.set_foreground(Scene(**content, opacity=switcher.foreground_opacity,
+                                     label=title) if index == 2 else None)
         backend.set_surface_opacity(0.35 if index == 1 else 1.0)
+        if graph is not None:
+            status.text = "layer 2: move the pointer / scroll over the scene"
         if index == 0:
-            view.restart()
-            surface.set_layout(VSplit(Item(view, weight=1)))
+            if graph is not None:
+                state["view"] = SceneView(graph=graph, fallback=fallback,
+                                          on_pointer=on_pointer, on_scroll=on_scroll)
+            else:
+                state["view"] = draw_view
+                draw_view.restart()
+            surface.set_layout(VSplit(Item(state["view"], weight=1)))
             return
         need = "background_scene" if index == 1 else "foreground_scene"
         if not backend.capabilities.supports(need):
@@ -2583,15 +2618,19 @@ def build_gpu_page(panel: Panel) -> VSplit:
         else:
             note.text = (f"Over the UI at {switcher.foreground_opacity:.0%}; "
                          "clicks reach the UI.")
-        surface.set_layout(VSplit(Item(note, size=1)))
+        if graph is not None:
+            note.text += " Pointer and wheel here set its parameters."
+        surface.set_layout(VSplit(Item(note, weight=1)))
 
     def pick(index: int, _title: str) -> None:
         switcher.select(index)
+        values.clear()
         elements.text = "Uses: " + switcher.current.elements
         apply()
 
     def pick_mode(index: int, _title: str) -> None:
         mode["index"] = index
+        values.clear()
         apply()
 
     listview = ListView([d.title for d in switcher.demos], on_change=pick)
@@ -2613,6 +2652,14 @@ def build_gpu_page(panel: Panel) -> VSplit:
         ),
         gap=1,
     )
+
+
+def _short(v) -> str:
+    if isinstance(v, float):
+        return f"{v:.2f}"
+    if isinstance(v, (tuple, list)):
+        return "(" + ", ".join(_short(x) for x in v) + ")"
+    return str(v)
 
 
 PAGES = [

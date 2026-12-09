@@ -125,6 +125,16 @@ so as a foreground the UI shows around what it draws; it runs opaque. One
 that paints every pixel (`paints_all`: planet, volume, bloom) runs at 0.7,
 so the UI stays readable under it.
 
+## Layer 2: `RenderGraph`
+
+`puikit.gpu.graph` describes a scene as data: resources, pipelines, passes,
+and which built-in value or app-declared parameter feeds each uniform block
+member. The backend runs it with no per-frame Python, which is what lets
+web and Android clients run it later. `Scene(graph=...)` and
+`SceneView(graph=...)` take one. `backend.set_scene_params(...)` and
+`view.set_params(...)` change parameters at event rate, eased on the side
+that draws. See [`render_graph.md`](render_graph.md).
+
 ## The demos
 
 `examples/gpu_demos` holds the 3D demos. Each is a class built for a colour
