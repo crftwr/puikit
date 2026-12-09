@@ -83,6 +83,8 @@ void main() {
 
 class BloomDemo:
     title = "HDR bloom"
+    #: Paints every pixel: as a foreground it is drawn translucent (DemoSwitcher).
+    paints_all = True
     elements = ("rgba16float targets, a half-size target, five passes, one pipeline "
                 "drawn twice with values per draw, render targets sampled")
 

@@ -78,6 +78,8 @@ void main() {
 
 class VolumeDemo:
     title = "Baked volume"
+    #: Paints every pixel: as a foreground it is drawn translucent (DemoSwitcher).
+    paints_all = True
     elements = ("a 3D texture written slice by slice once (render to slice), "
                 "then sampled as sampler3D in a ray march")
 

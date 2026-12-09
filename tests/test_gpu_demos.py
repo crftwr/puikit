@@ -82,3 +82,11 @@ def test_as_a_foreground_a_demo_with_a_clear_colour_clears_to_nothing(device, cl
     px = device.read_texture(color)
     alphas = {px[i + 3] for i in range(0, len(px), 4)}
     assert 0 in alphas and len(alphas) > 1          # transparent around what it draws
+
+
+def test_a_foreground_is_opaque_unless_the_demo_paints_every_pixel():
+    switcher = demos.DemoSwitcher()
+    for i, cls in enumerate(switcher.demos):
+        switcher.select(i)
+        painted = cls in (demos.PlanetDemo, demos.VolumeDemo, demos.BloomDemo)
+        assert switcher.foreground_opacity == (0.7 if painted else 1.0), cls.__name__

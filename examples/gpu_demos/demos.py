@@ -46,6 +46,13 @@ class DemoSwitcher:
     def current(self):
         return self.demos[self.index]
 
+    @property
+    def foreground_opacity(self) -> float:
+        """The opacity to run the current demo at as a foreground: opaque for
+        one that clears around what it draws (the UI shows there), 0.7 for one
+        that paints every pixel, so the UI stays readable under it."""
+        return 0.7 if getattr(self.current, "paints_all", False) else 1.0
+
     def select(self, index: int) -> None:
         self.index = index % len(self.demos)
 

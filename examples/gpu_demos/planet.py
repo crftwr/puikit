@@ -54,6 +54,8 @@ void main() {
 
 class PlanetDemo:
     title = "Ray-traced planet"
+    #: Paints every pixel: as a foreground it is drawn translucent (DemoSwitcher).
+    paints_all = True
     elements = "a fullscreen pass with no vertex buffer (gl_VertexIndex), all shading per pixel"
 
     def __init__(self, device, color_format: str) -> None:

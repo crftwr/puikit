@@ -118,7 +118,9 @@ be written with puikit.gpu instead of PuiKit's own passes. What differs:
 The demo catalog's **3D** page and `examples/gpu_demos/main.py` (`b`) run
 each demo in a view, as the background or as the foreground. A demo with a
 clear colour of its own takes `frame.clear` instead when it is transparent,
-so as a foreground the UI shows around what it draws.
+so as a foreground the UI shows around what it draws; it runs opaque. One
+that paints every pixel (`paints_all`: planet, volume, bloom) runs at 0.7,
+so the UI stays readable under it.
 
 ## The demos
 

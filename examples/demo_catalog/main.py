@@ -2568,7 +2568,8 @@ def build_gpu_page(panel: Panel) -> VSplit:
         title = switcher.current.title
         # A new Scene each time: one whose draw raised starts again.
         backend.set_background(Scene(draw=draw, label=title) if index == 1 else None)
-        backend.set_foreground(Scene(draw=draw, opacity=0.7, label=title) if index == 2 else None)
+        backend.set_foreground(Scene(draw=draw, opacity=switcher.foreground_opacity, label=title)
+                               if index == 2 else None)
         backend.set_surface_opacity(0.35 if index == 1 else 1.0)
         if index == 0:
             view.restart()
@@ -2578,10 +2579,10 @@ def build_gpu_page(panel: Panel) -> VSplit:
         if not backend.capabilities.supports(need):
             note.text = f"(needs the {need} capability - macOS for now)"
         elif index == 1:
-            note.text = "The scene is the window's background, under translucent panes."
+            note.text = "Behind the UI; panes at 35 %."
         else:
-            note.text = ("The scene is the window's foreground, over the UI at 70 %; "
-                         "clicks still reach the UI.")
+            note.text = (f"Over the UI at {switcher.foreground_opacity:.0%}; "
+                         "clicks reach the UI.")
         surface.set_layout(VSplit(Item(note, size=1)))
 
     def pick(index: int, _title: str) -> None:

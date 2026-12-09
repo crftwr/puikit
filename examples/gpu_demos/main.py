@@ -67,7 +67,8 @@ class Demo:
         # A new Scene each time: one whose draw raised starts again.
         self.backend.set_background(Scene(draw=self.draw, label=title)
                                     if self.where == 1 else None)
-        self.backend.set_foreground(Scene(draw=self.draw, opacity=0.7, label=title)
+        self.backend.set_foreground(Scene(draw=self.draw, opacity=self.switcher.foreground_opacity,
+                                          label=title)
                                     if self.where == 2 else None)
         self.backend.set_surface_opacity(0.35 if self.where == 1 else 1.0)
         if self.where == 0:
