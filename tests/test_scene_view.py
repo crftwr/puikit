@@ -1,9 +1,16 @@
 """SceneView (#308): the widget's side, on the memory backend - the fallback where
 there is no ``scene_view``, the op a capable backend gets, and a failing draw."""
 
+import pytest
+
 from puikit import PROFILE_GUI_DESKTOP, CapabilityProfile, Item, Panel, VSplit
 from puikit.backends.memory_backend import MemoryBackend
-from puikit.widgets import SceneFrame, SceneView, Label
+from puikit.background import SceneFrame
+from puikit.widgets import SceneView, Label
+
+# The draw path stays until PuiKit 1.56: tested here, its warning in
+# test_gpu_deprecations.py.
+pytestmark = pytest.mark.filterwarnings("ignore:.*draw.*is deprecated:DeprecationWarning")
 
 
 class GpuMemoryBackend(MemoryBackend):
@@ -220,8 +227,8 @@ def test_macos_draws_the_cube_through_a_view():
     from puikit import shaderc
     if not shaderc.available():
         pytest.skip("glslang / spirv-cross not installed")
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "gpu_demos"))
-    import cube
+    sys.path.insert(0, os.path.dirname(__file__))
+    import gpu_cube as cube
     mb, be = _macos()
     scenes = []
 

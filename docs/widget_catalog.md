@@ -43,7 +43,7 @@ One implementation each, running unchanged on every backend.
 | `ScrollBar` | `scroll_bar.py` | Backend-fixed-width thumb/track |
 | `ScrollView` | `scroll_view.py` | Scrollable viewport; cycles focusable children |
 | `ImageView` | `image.py` | Image on GUI; text/no-op fallback on TUI |
-| `SceneView` | `scene_view.py` | The app draws into it with `puikit.gpu` (@preview, #308): a GPU surface under the UI on macOS, fallback text elsewhere |
+| `SceneView` | `scene_view.py` | Runs a render graph in the layout (@preview, #308; [`gpu.md`](gpu.md)): a GPU surface under the UI on macOS, fallback text elsewhere |
 | `LayoutView` | `layout_view.py` | Demo host for the layout system |
 
 ---

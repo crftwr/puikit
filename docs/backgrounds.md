@@ -16,7 +16,7 @@ also [`post_effects.md`](post_effects.md), the same model applied *over* the UI.
 backend.set_background(None)                 # solid — surfaces' own color only
 backend.set_background(Wallpaper("~/pic.png", fit="fill", opacity=0.6))
 backend.set_background(Shader(source=MSL, source_hlsl=HLSL, source_glsl=GLSL))
-backend.set_background(Scene(draw=draw))     # the app's own puikit.gpu draw (@preview)
+backend.set_background(Scene(graph=graph))   # a render graph (@preview)
 ```
 
 | Kind | Capability | What it is |
@@ -24,7 +24,7 @@ backend.set_background(Scene(draw=draw))     # the app's own puikit.gpu draw (@p
 | `None` | — | Nothing behind the UI but the surfaces' own color |
 | `Wallpaper` | `background` | One static image scaled to fill the window, no tick |
 | `Shader` | `background_shader` | A fragment shader painted across the window by the GPU, with its own redraw tick |
-| `Scene` | `background_scene` | The app's `draw(frame)` with [`puikit.gpu`](gpu.md), run with a Shader's tick, idle rules and render scale (@preview, #308) |
+| `Scene` | `background_scene` | A [render graph](render_graph.md) the backend runs with a Shader's tick, idle rules and render scale (@preview, #308; [`gpu.md`](gpu.md)) |
 
 A backend lacking the matching capability inherits the base no-op, so the call
 is always safe — and the gate is per *kind*: a backend with `background` but not
@@ -625,9 +625,9 @@ of the UI). It is provisional in this release.
   says whether it may be softened (`adaptive_scale`), the app how much GPU it
   may use. A post effect is never counted.
 - Capability `foreground_shader`; a backend without it no-ops.
-- A `Scene` (the app's puikit.gpu draw, [`gpu.md`](gpu.md)) is a foreground
-  too, under `foreground_scene`: `frame.clear` is transparent, and a
-  composite pass scales its colour by `opacity` times the idle fade.
+- A `Scene` (a render graph, [`gpu.md`](gpu.md)) is a foreground too, under
+  `foreground_scene`: its screen starts transparent, and a composite pass
+  scales its colour by `opacity` times the idle fade.
 
 | Backend | Realization |
 |---|---|

@@ -1,4 +1,5 @@
-"""puikit.gpu, layer 1 (#308): the cube demo drawn offscreen, and validation."""
+"""puikit.gpu layer 1, internal since PuiKit 1.54 (#308): a cube drawn
+offscreen (gpu_cube.py), and validation."""
 
 import math
 import os
@@ -8,11 +9,12 @@ import pytest
 
 from puikit import gpu, shaderc
 from puikit.gpu import mat
+from puikit.gpu import _device
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples", "gpu_demos"))
-import cube  # noqa: E402
+sys.path.insert(0, os.path.dirname(__file__))
+import gpu_cube as cube  # noqa: E402
 
-HAVE_GPU = bool(gpu.available_backends()) and shaderc.available()
+HAVE_GPU = bool(_device.available_backends()) and shaderc.available()
 needs_gpu = pytest.mark.skipif(not HAVE_GPU, reason="no GPU backend or shader tools here")
 
 W, H = 240, 160
@@ -21,7 +23,7 @@ CLEAR = (0.05, 0.06, 0.09, 1.0)
 
 @pytest.fixture(scope="module")
 def device():
-    return gpu.Device()
+    return _device.Device()
 
 
 def render(device, scene, time=0.6):
@@ -125,7 +127,7 @@ def test_an_attribute_of_the_wrong_width_is_refused(device):
 
 def test_an_attribute_past_its_stride_is_refused():
     with pytest.raises(gpu.GpuError, match="stride"):
-        gpu.validate_pipeline([gpu.VertexBufferLayout(8, (gpu.VertexAttribute(0, "float32x3", 0),))],
+        _device.validate_pipeline([gpu.VertexBufferLayout(8, (gpu.VertexAttribute(0, "float32x3", 0),))],
                               [gpu.ColorTarget("rgba8unorm")], gpu.Primitive(), None)
 
 
@@ -142,7 +144,7 @@ def test_drawing_with_a_binding_unset_is_refused(device):
     color = device.create_texture(8, 8, "rgba8unorm", ("render",))
     depth = device.create_texture(8, 8, "depth32float", ("render",))
     rp = device.create_command_encoder().begin_render_pass(
-        [gpu.ColorAttachment(color)], gpu.DepthAttachment(depth))
+        [_device.ColorAttachment(color)], _device.DepthAttachment(depth))
     rp.set_pipeline(scene.pipeline)
     rp.set_vertex_buffer(0, scene.vertices)
     rp.set_vertex_buffer(1, scene.instance_buffer)
@@ -192,7 +194,7 @@ def test_bytes_bind_a_uniform_block_per_draw(device):
     b = device.create_texture(4, 4, "rgba8unorm", ("render",))
     enc = device.create_command_encoder()
     for tex, v in ((a, [1, 0, 0, 1]), (b, [0, 0, 1, 1])):
-        rp = enc.begin_render_pass([gpu.ColorAttachment(tex)])
+        rp = enc.begin_render_pass([_device.ColorAttachment(tex)])
         rp.set_pipeline(pipeline)
         rp.set_bindings({0: pipeline.pack("Fill", {"value": v})})
         rp.draw(3)
@@ -200,7 +202,7 @@ def test_bytes_bind_a_uniform_block_per_draw(device):
     device.submit(enc)
     assert device.read_texture(a)[:4] == bytes((255, 0, 0, 255))
     assert device.read_texture(b)[:4] == bytes((0, 0, 255, 255))
-    rp = device.create_command_encoder().begin_render_pass([gpu.ColorAttachment(a)])
+    rp = device.create_command_encoder().begin_render_pass([_device.ColorAttachment(a)])
     rp.set_pipeline(pipeline)
     rp.set_bindings({0: b"\0" * 8})
     with pytest.raises(gpu.GpuError, match="needs 16 bytes"):
@@ -220,13 +222,13 @@ def test_a_3d_texture_renders_and_reads_back_slice_by_slice(device):
     vol = device.create_texture(4, 4, "rgba8unorm", ("render", "sampled"), depth=3)
     assert vol.dimension == "3d"
     for z in range(3):
-        _fill(device, pipeline, gpu.ColorAttachment(vol, slice=z), [z / 2, 0, 0, 1])
+        _fill(device, pipeline, _device.ColorAttachment(vol, slice=z), [z / 2, 0, 0, 1])
     assert [device.read_texture(vol, slice=z)[0] for z in range(3)] == [0, 128, 255]
     with pytest.raises(gpu.GpuError, match="slice 3 of 3"):
-        device.create_command_encoder().begin_render_pass([gpu.ColorAttachment(vol, slice=3)])
+        device.create_command_encoder().begin_render_pass([_device.ColorAttachment(vol, slice=3)])
     flat = device.create_texture(4, 4, "rgba8unorm", ("render",))
     with pytest.raises(gpu.GpuError, match="2D texture"):
-        device.create_command_encoder().begin_render_pass([gpu.ColorAttachment(flat, slice=1)])
+        device.create_command_encoder().begin_render_pass([_device.ColorAttachment(flat, slice=1)])
 
 
 @needs_gpu
@@ -239,7 +241,7 @@ void main() { color = texture(vol, vec3(0.5)); }
     pipeline = device.create_render_pipeline(FULLSCREEN, fragment_source=source,
                                              targets=[gpu.ColorTarget("rgba8unorm")])
     out = device.create_texture(2, 2, "rgba8unorm", ("render",))
-    rp = device.create_command_encoder().begin_render_pass([gpu.ColorAttachment(out)])
+    rp = device.create_command_encoder().begin_render_pass([_device.ColorAttachment(out)])
     rp.set_pipeline(pipeline)
     rp.set_bindings({0: (device.create_texture(2, 2), device.create_sampler())})
     with pytest.raises(gpu.GpuError, match="sampler3D"):
@@ -288,7 +290,7 @@ void main() { color = vec4(1.0); }
                                              primitive=gpu.Primitive("point-list"))
     out = device.create_texture(16, 16, "rgba8unorm", ("render",))
     enc = device.create_command_encoder()
-    rp = enc.begin_render_pass([gpu.ColorAttachment(out, clear=(0, 0, 0, 1))])
+    rp = enc.begin_render_pass([_device.ColorAttachment(out, clear=(0, 0, 0, 1))])
     rp.set_pipeline(pipeline)
     rp.draw(1)
     rp.end()

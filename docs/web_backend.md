@@ -364,9 +364,9 @@ background), just as a missing `source_hlsl` does on Windows.
   an `rgraph` message: the graph as data (`puikit/gpu/_wire.py`), its stages
   already GLSL ES 3.00, buffers and raw images by URL like textures. The
   client's `makeRenderGraph` runs it (`scene_graph`); `set_scene_params` sends
-  a `scene_params` message and the client eases the values. A
-  `Scene(draw=)` runs Python every frame, so it does not run here
-  (`scene_draw` is false).
+  a `scene_params` message and the client eases the values. The
+  deprecated `Scene(draw=)` runs Python every frame, so it does not run
+  here (`scene_draw` is false).
 - **Showing through** — the UI canvas clears transparent, so the scene shows
   wherever the UI doesn't paint. `set_surface_opacity(<1)` dissolves the flat
   **surface fills** (`fill_rect`) to that alpha so the scene shows through the

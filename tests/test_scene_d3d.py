@@ -4,9 +4,12 @@ import sys
 
 import pytest
 
-from puikit import Scene, SceneFrame
+from puikit import Scene
+from puikit.background import SceneFrame
+from puikit.gpu import _device
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Direct3D 11 is Windows'")
+pytestmark = [pytest.mark.skipif(sys.platform != "win32", reason="Direct3D 11 is Windows'"),
+              pytest.mark.filterwarnings("ignore:.*draw.*is deprecated:DeprecationWarning")]
 
 
 def _renderer(scene, **attrs):
@@ -23,7 +26,7 @@ def _renderer(scene, **attrs):
 def _fill(rgba):
     def draw(frame):
         from puikit import gpu
-        frame.encoder.begin_render_pass([gpu.ColorAttachment(frame.color, clear=rgba)]).end()
+        frame.encoder.begin_render_pass([_device.ColorAttachment(frame.color, clear=rgba)]).end()
     return draw
 
 

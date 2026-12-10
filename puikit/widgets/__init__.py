@@ -21,7 +21,7 @@ from .menu import MenuBar, MenuPopup
 from .message_box import MessageBox, show_message_box
 from .progress_bar import ProgressBar
 from .radio import RadioGroup
-from .scene_view import SceneFrame, SceneView
+from .scene_view import SceneView
 from .scroll_bar import ScrollBar
 from .scroll_view import ScrollView
 from .splitter import Splitter
@@ -53,7 +53,6 @@ __all__ = [
     "MessageBox",
     "ProgressBar",
     "RadioGroup",
-    "SceneFrame",
     "SceneView",
     "ScrollBar",
     "ScrollView",
@@ -70,3 +69,16 @@ __all__ = [
     "show_message_box",
     "MultiClickTracker",
 ]
+
+# SceneFrame left the public API in 1.54: it is what a layer-1 draw gets, and
+# layer 1 is internal (puikit.gpu._device).
+def _scene_frame():
+    from ..background import SceneFrame
+    return SceneFrame
+
+
+from .._deprecation import module_getattr as _module_getattr  # noqa: E402
+
+__getattr__ = _module_getattr("puikit.widgets", {
+    "SceneFrame": (_scene_frame, "a render graph (Scene(graph=), SceneView(graph=))", "1.56"),
+})

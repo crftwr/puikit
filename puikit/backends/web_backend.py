@@ -1328,7 +1328,7 @@ class WebBackend(Backend):
                 and self.capabilities.supports("scene_graph")):
             wire = self._scene_wire.get(layer)
             if wire is None or wire[0] is not scene:
-                from ..gpu.graph import ParamState
+                from ..gpu._runner import ParamState
                 self._scene_state[layer] = ParamState(scene.graph.params, scene.params)
                 self._scene_wire[layer] = (scene, None)
             return

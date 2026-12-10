@@ -1,17 +1,16 @@
-"""Three of the 3D demos as layer-2 render graphs (#308, docs/render_graph.md).
+"""The 3D demos as render graphs (#308, docs/render_graph.md).
 
-The same pictures as globe.py, starfield.py and bloom.py, described as data:
-nothing of the app's runs per frame. What moved:
+Each picture is described as data: nothing of the app's runs per frame.
 
-- Values the Python demos computed each frame (the camera, a blur's texel
-  step, the aspect ratio) are computed in the shaders, from the built-in
-  values (``g.TIME``, ``g.RESOLUTION``, ``g.ASPECT``, ``g.TARGET_SIZE``).
+- Values that change every frame (the camera, a blur's texel step, the
+  aspect ratio) are computed in the shaders, from the built-in values
+  (``g.TIME``, ``g.RESOLUTION``, ``g.ASPECT``, ``g.TARGET_SIZE``).
 - What the app may change is a parameter. The globe's light and distance
   follow the pointer and the scroll wheel (``set_params`` /
   ``set_scene_params``), eased on the drawing side by their ``smooth``.
 
-The demo switcher runs them like the Python demos (``GraphDemo``), in a
-SceneView, as the background or as the foreground.
+The demo switcher runs them in a SceneView, as the background or as the
+foreground; the tests draw them offscreen with ``gpu.Offscreen``.
 """
 
 from __future__ import annotations
@@ -21,8 +20,8 @@ import math
 from puikit import gpu
 from puikit.gpu import graph as g
 
-from common import FULLSCREEN_VERTEX, sphere_mesh
-from globe import MAP_H, MAP_W, world_map
+from common import FULLSCREEN_VERTEX, MAP_H, MAP_W, sphere_mesh, world_map
+
 
 #: GLSL camera helpers, puikit.gpu.mat's conventions (clip depth 0..1, y up,
 #: column vectors, right-handed looking down -z).
@@ -302,9 +301,8 @@ def bloom_graph() -> g.RenderGraph:
 # --- as demos ---------------------------------------------------------------------------
 
 class GraphDemo:
-    """A graph as a demo the switcher runs: ``graph`` for the surfaces that
-    take one (``Scene(graph=)``, ``SceneView(graph=)``), and the Python demo
-    shape (``frame``) for the offscreen tests, through a GraphRunner.
+    """A graph as a demo the switcher runs: ``graph()`` for the surfaces that
+    take one (``Scene(graph=)``, ``SceneView(graph=)``, ``gpu.Offscreen``).
 
     ``pointer_params(u, v)`` and ``scroll_params(steps, values)`` say what
     the pointer and the wheel set (``values``: what the page set so far)."""
@@ -320,12 +318,6 @@ class GraphDemo:
     def scroll_params(steps: int, values: dict) -> dict:
         return {}
 
-    def __init__(self, device, color_format: str) -> None:
-        from puikit.background import SceneFrame
-        self._frame_type = SceneFrame
-        self.runner = g.GraphRunner(self.graph())
-        self.runner.wait_for_images()
-
     @classmethod
     def graph(cls) -> g.RenderGraph:
         """The graph, made once per class (a graph is immutable data)."""
@@ -333,16 +325,10 @@ class GraphDemo:
             cls._graph = cls.graph_factory()
         return cls._graph
 
-    def frame(self, encoder, color, depth, time: float, clear=None) -> None:
-        self.runner.draw(self._frame_type(
-            device=encoder._device, encoder=encoder, color=color, depth=depth,
-            width=color.width, height=color.height, scale=1.0, time=time,
-            clear=clear if clear is not None else (0.0, 0.0, 0.0, 1.0)))
-
 
 class GlobeGraphDemo(GraphDemo):
-    title = "Globe (graph)"
-    elements = ("layer 2: the globe as a RenderGraph - camera in the shader; the pointer "
+    title = "Globe"
+    elements = ("the globe as a RenderGraph - camera in the shader; the pointer "
                 "moves the light, the wheel the distance (parameters)")
     graph_factory = staticmethod(globe_graph)
 
@@ -357,8 +343,8 @@ class GlobeGraphDemo(GraphDemo):
 
 
 class StarfieldGraphDemo(GraphDemo):
-    title = "Starfield (graph)"
-    elements = ("layer 2: points and two blends as a RenderGraph; the wheel sets the "
+    title = "Starfield"
+    elements = ("points and two blends as a RenderGraph; the wheel sets the "
                 "star count (an int parameter)")
     graph_factory = staticmethod(starfield_graph)
 
@@ -368,8 +354,8 @@ class StarfieldGraphDemo(GraphDemo):
 
 
 class BloomGraphDemo(GraphDemo):
-    title = "HDR bloom (graph)"
-    elements = ("layer 2: five passes over screen-sized HDR targets, texel steps from "
+    title = "HDR bloom"
+    elements = ("five passes over screen-sized HDR targets, texel steps from "
                 "textureSize; the pointer's height sets the glow")
     paints_all = True
     graph_factory = staticmethod(bloom_graph)

@@ -2,14 +2,20 @@
 foreground, run by the backend as a Shader is (MetalSceneRenderer)."""
 import pytest
 
-from puikit import Scene, SceneFrame, Shader
+from puikit import Scene, Shader
 from puikit.backends.memory_backend import MemoryBackend
+from puikit.background import SceneFrame
+from puikit.gpu import _device
+
+# The draw path stays until PuiKit 1.56: tested here, its warning in
+# test_gpu_deprecations.py.
+pytestmark = pytest.mark.filterwarnings("ignore:.*draw.*is deprecated:DeprecationWarning")
 
 
 def _clear(frame):
     """A draw that only clears its target to ``frame.clear``."""
     from puikit import gpu
-    rp = frame.encoder.begin_render_pass([gpu.ColorAttachment(frame.color, clear=frame.clear)])
+    rp = frame.encoder.begin_render_pass([_device.ColorAttachment(frame.color, clear=frame.clear)])
     rp.end()
 
 
@@ -116,7 +122,7 @@ def _px(tex, data, x, y):
 def _red(frame):
     """Opaque red, whatever the clear: what a foreground's opacity scales."""
     from puikit import gpu
-    frame.encoder.begin_render_pass([gpu.ColorAttachment(frame.color, clear=(1, 0, 0, 1))]).end()
+    frame.encoder.begin_render_pass([_device.ColorAttachment(frame.color, clear=(1, 0, 0, 1))]).end()
 
 
 def test_a_full_opaque_frame_is_drawn_straight_into_the_drawable(monkeypatch):

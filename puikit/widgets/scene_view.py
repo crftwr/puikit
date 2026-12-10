@@ -26,7 +26,7 @@ from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
 from .base import Widget
 
-__all__ = ["SceneFrame", "SceneView"]   # SceneFrame is puikit.background's, shared
+__all__ = ["SceneView"]
 
 
 class SceneView(Widget):
@@ -43,10 +43,14 @@ class SceneView(Widget):
                  style: Style = DEFAULT_STYLE) -> None:
         if (draw is None) == (graph is None):
             raise ValueError("a SceneView takes a draw or a graph, one of them")
+        if draw is not None:
+            from .._deprecation import warn_deprecated
+            warn_deprecated("SceneView(draw)", use="SceneView(graph=...), a puikit.gpu.graph.RenderGraph",
+                            removed_in="1.56")
         self.graph = graph
         self._runner: Any = None
         if graph is not None:
-            from ..gpu.graph import GraphRunner, ParamState
+            from ..gpu._runner import GraphRunner, ParamState
             self._runner = GraphRunner(graph, ParamState(graph.params, params))
             draw = self._runner.draw
             depth = False                   # a graph has its own targets
@@ -75,10 +79,12 @@ class SceneView(Widget):
         show something else: the error is cleared, the clock and frame count
         go back to zero, and the next render draws again."""
         if draw is not None:
+            from .._deprecation import warn_deprecated
+            warn_deprecated("SceneView.restart(draw)", use="SceneView(graph=...)", removed_in="1.56")
             self.draw_callback = draw
         elif self._runner is not None:
             # A graph starts again from its resources, keeping its parameters.
-            from ..gpu.graph import GraphRunner
+            from ..gpu._runner import GraphRunner
             self._runner = GraphRunner(self.graph, self._runner.params)
             self.draw_callback = self._runner.draw
         self.error = None
@@ -87,7 +93,7 @@ class SceneView(Widget):
 
     @property
     def params(self) -> Any:
-        """A graph's :class:`~puikit.gpu.graph.ParamState` (None for a draw)."""
+        """A graph's :class:`~puikit.gpu._runner.ParamState` (None for a draw)."""
         return self._runner.params if self._runner is not None else None
 
     def set_params(self, transition: "float | None" = None, **values: Any) -> None:

@@ -1,56 +1,36 @@
-"""PuiKit's GPU layer (@preview, #308): draw with your own shaders and data.
+"""PuiKit's GPU scenes (@preview, #308): your own shaders and data, run on
+every GPU backend.
 
-The low-level layer of #308: the app records commands - begin a pass, set a
-pipeline, bind buffers and textures, draw - modelled on WebGPU, whose names
-the descriptors here follow (snake_case). Shaders are GLSL 450, compiled by
-:mod:`puikit.shaderc`; what data they take is what they declare, checked
-against the pipeline's description when it is built, not at draw time.
+A scene is a render graph (:mod:`puikit.gpu.graph`): passes, targets, images
+and parameters given once as data, which PuiKit runs every frame with no
+Python per frame - on Metal, Direct3D 11, WebGL2 and Android alike. It is
+shown as the window's background or foreground (:class:`puikit.Scene`), in a
+layout (:class:`puikit.widgets.SceneView`), or drawn offscreen to pixels
+(:class:`Offscreen`). Shaders are GLSL 450, compiled by :mod:`puikit.shaderc`.
 
-::
-
-    device = gpu.Device()                      # Metal on macOS
-    pipeline = device.create_render_pipeline(
-        source, vertex_defines={"VERTEX": 1},
-        buffers=[gpu.VertexBufferLayout(32, [gpu.VertexAttribute(0, "float32x3", 0),
-                                             gpu.VertexAttribute(1, "float32x3", 12),
-                                             gpu.VertexAttribute(2, "float32x2", 24)])],
-        targets=[gpu.ColorTarget("rgba8unorm")],
-        depth_stencil=gpu.DepthStencil())
-    vertices = device.create_buffer(data, "vertex")
-    frame = device.create_buffer(pipeline.pack("Frame", {"view_proj": m}), "uniform")
-    color = device.create_texture(256, 256, "rgba8unorm", ("render", "sampled"))
-    encoder = device.create_command_encoder()
-    rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=(0, 0, 0, 1))],
-                                   gpu.DepthAttachment(depth))
-    rp.set_pipeline(pipeline)
-    rp.set_vertex_buffer(0, vertices)
-    rp.set_bindings({0: frame})
-    rp.draw(36)
-    rp.end()
-    device.submit(encoder)
-    pixels = device.read_texture(color)
+This module holds the descriptors a graph's pipelines are built from, in
+WebGPU's shape and names (snake_case): vertex layouts, blends, colour and
+depth targets, primitives, and the formats they accept.
 
 Conventions are WebGPU's (and Metal's and Direct3D's): clip space has y up
 and depth 0..1, a texture's first row is its top, and a counter-clockwise
 triangle faces front. Matrices for these are in :mod:`puikit.gpu.mat`.
 
-Resources are bound by binding number (set 0). Buffers: ``vertex``, ``index``,
-``uniform``, ``storage``. A ``sampler2D`` binding takes a ``(texture, sampler)``
-pair. The same draw runs offscreen (into a texture, read back), in a
-``SceneView`` widget, and as the window's background or foreground (a
-:class:`puikit.Scene`); each hands it a :class:`puikit.SceneFrame`.
+The device and command encoders that run a graph on Metal and Direct3D
+(layer 1) are internal since PuiKit 1.54 (``puikit.gpu._device``): they exist
+only on the desktop, and a scene written against them could not run on the
+web or Android. ``gpu.Device`` and the attachments still resolve, with a
+DeprecationWarning, until PuiKit 1.56.
 """
 
 from __future__ import annotations
 
-import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["GpuError", "Device", "VertexAttribute", "VertexBufferLayout", "BlendComponent",
+__all__ = ["GpuError", "Offscreen", "VertexAttribute", "VertexBufferLayout", "BlendComponent",
            "Blend", "BLEND_OVER", "BLEND_ADD", "BLEND_MAX", "ColorTarget", "DepthStencil", "Primitive",
-           "ColorAttachment", "DepthAttachment", "VERTEX_FORMATS", "TEXTURE_FORMATS",
-           "available_backends"]
+           "VERTEX_FORMATS", "TEXTURE_FORMATS"]
 
 
 class GpuError(Exception):
@@ -155,123 +135,28 @@ class Primitive:
     front_face: str = "ccw"          # ccw, cw
 
 
-@dataclass(frozen=True)
-class ColorAttachment:
-    """Where a pass's colour output ``location`` goes (by position in the
-    pass's list): ``view``, cleared to ``clear`` or loaded, stored or not.
-    ``slice`` picks the depth slice of a 3D texture, ``level`` the mip level."""
-    view: Any
-    load: str = "clear"              # clear, load
-    clear: "tuple[float, float, float, float]" = (0.0, 0.0, 0.0, 0.0)
-    store: str = "store"             # store, discard
-    slice: int = 0
-    level: int = 0
+# --- What left the public API (layer 1, internal since 1.54) ----------------
+
+def _from_device(name: str):
+    def load():
+        import importlib
+        return getattr(importlib.import_module("puikit.gpu._device"), name)
+    return load
 
 
-@dataclass(frozen=True)
-class DepthAttachment:
-    view: Any
-    load: str = "clear"
-    clear: float = 1.0
-    store: str = "discard"
+_INSTEAD = "a render graph (puikit.gpu.graph), drawn with gpu.Offscreen, Scene(graph=) or SceneView(graph=),"
+_MOVED = {name: (_from_device(name), _INSTEAD, "1.56")
+          for name in ("Device", "ColorAttachment", "DepthAttachment", "available_backends",
+                       "validate_pipeline", "validate_interface")}
 
 
-def _check(value: str, allowed: Any, what: str) -> None:
-    if value not in allowed:
-        raise GpuError(f"{what} {value!r} is not one of {', '.join(sorted(allowed))}")
+def _lazy(name: str):
+    if name == "Offscreen":
+        from ._offscreen import Offscreen
+        return Offscreen
+    raise AttributeError(f"module 'puikit.gpu' has no attribute {name!r}")
 
 
-def validate_pipeline(buffers, targets, primitive, depth_stencil) -> None:
-    """The descriptors on their own (before the shader is looked at)."""
-    for i, layout in enumerate(buffers):
-        _check(layout.step_mode, ("vertex", "instance"), f"buffer {i} step_mode")
-        for a in layout.attributes:
-            _check(a.format, VERTEX_FORMATS, f"buffer {i} attribute {a.location} format")
-            if a.offset + VERTEX_FORMATS[a.format][2] > layout.stride:
-                raise GpuError(f"buffer {i} attribute {a.location} ends past its stride "
-                               f"({a.offset} + {VERTEX_FORMATS[a.format][2]} > {layout.stride})")
-    for i, t in enumerate(targets):
-        _check(t.format, set(TEXTURE_FORMATS) - DEPTH_FORMATS, f"target {i} format")
-        if t.blend is not None:
-            for c in (t.blend.color, t.blend.alpha):
-                _check(c.operation, BLEND_OPERATIONS, "blend operation")
-                _check(c.src_factor, BLEND_FACTORS, "blend factor")
-                _check(c.dst_factor, BLEND_FACTORS, "blend factor")
-    _check(primitive.topology, TOPOLOGIES, "topology")
-    _check(primitive.cull_mode, ("none", "front", "back"), "cull_mode")
-    _check(primitive.front_face, ("ccw", "cw"), "front_face")
-    if depth_stencil is not None:
-        _check(depth_stencil.format, DEPTH_FORMATS, "depth format")
-        _check(depth_stencil.depth_compare, COMPARES, "depth_compare")
+from .._deprecation import module_getattr as _module_getattr  # noqa: E402
 
-
-_SHADER_KIND = {"float": "float", "vec": "float", "int": "sint", "ivec": "sint",
-                "uint": "uint", "uvec": "uint"}
-
-
-def validate_interface(vertex, fragment, buffers, targets) -> None:
-    """The descriptors against the compiled stages' reflection."""
-    supplied = {}
-    for i, layout in enumerate(buffers):
-        for a in layout.attributes:
-            if a.location in supplied:
-                raise GpuError(f"location {a.location} is given by two attributes")
-            supplied[a.location] = (i, a)
-    for v in vertex.inputs:
-        if v.location not in supplied:
-            raise GpuError(f"the vertex stage reads {v.name} (location {v.location}), "
-                           f"which no vertex buffer attribute gives")
-        _i, a = supplied[v.location]
-        kind, count, _size = VERTEX_FORMATS[a.format]
-        base = v.type.rstrip("234")
-        want = _SHADER_KIND.get(base)
-        n = int(v.type[-1]) if v.type[-1].isdigit() else 1
-        if want is not None and (want != kind or n != count):
-            raise GpuError(f"{v.name} (location {v.location}) is a {v.type}; "
-                           f"{a.format} gives {count} {kind} value(s)")
-    outs = {v.location for v in fragment.outputs} if fragment is not None else set()
-    for loc in outs:
-        if loc >= len(targets):
-            raise GpuError(f"the fragment stage writes location {loc}, but the pipeline "
-                           f"has {len(targets)} target(s)")
-    stages = [s for s in (vertex, fragment) if s is not None]
-    kinds = {}
-    for s in stages:
-        for r in s.resources:
-            prev = kinds.setdefault(r.binding, r.kind)
-            if prev != r.kind and {prev, r.kind} != {"texture", "sampler"}:
-                raise GpuError(f"binding {r.binding} is a {prev} in one stage and a "
-                               f"{r.kind} in another")
-
-
-def available_backends() -> "list[str]":
-    """The GPU backends this machine can use, best first."""
-    out = []
-    if sys.platform == "darwin":
-        from ._metal import HAVE_METAL
-        if HAVE_METAL:
-            out.append("metal")
-    elif sys.platform == "win32":
-        from ._d3d11 import HAVE_D3D11
-        if HAVE_D3D11:
-            out.append("d3d11")
-    return out
-
-
-def Device(backend: "str | None" = None) -> Any:
-    """A GPU device: ``backend`` (``metal``), or this machine's best."""
-    names = available_backends()
-    name = backend or (names[0] if names else None)
-    if name is None:
-        raise GpuError("no GPU backend here (Metal on macOS and Direct3D 11 on Windows "
-                       "so far; GL ES is planned)")
-    if name not in names:
-        raise GpuError(f"GPU backend {name!r} is not available here "
-                       f"(available: {', '.join(names) or 'none'})")
-    if name == "metal":
-        from ._metal import MetalDevice
-        return MetalDevice()
-    if name == "d3d11":
-        from ._d3d11 import D3D11Device
-        return D3D11Device()
-    raise GpuError(f"unknown GPU backend {name!r}")
+__getattr__ = _module_getattr("puikit.gpu", _MOVED, _lazy)

@@ -148,7 +148,7 @@ def graph_message(graph: RenderGraph, values: "Mapping[str, Any] | None" = None,
         stages = _stages(p, {})
         compiled[p.name] = stages
         try:
-            from . import validate_interface
+            from ._device import validate_interface
             validate_interface(stages[0].reflection, stages[1].reflection, p.buffers,
                                p.targets)
         except GpuError as e:

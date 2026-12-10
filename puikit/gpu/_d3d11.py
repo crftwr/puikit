@@ -24,9 +24,9 @@ from ctypes import wintypes
 from typing import Any, Iterable, Mapping
 
 from .. import shaderc
-from . import (DEPTH_FORMATS, TEXTURE_FORMATS, VERTEX_FORMATS, ColorAttachment, ColorTarget,
-               DepthAttachment, DepthStencil, GpuError, Primitive, VertexBufferLayout,
-               validate_interface, validate_pipeline)
+from . import (DEPTH_FORMATS, TEXTURE_FORMATS, VERTEX_FORMATS, ColorTarget, DepthStencil,
+               GpuError, Primitive, VertexBufferLayout)
+from ._device import ColorAttachment, DepthAttachment, validate_interface, validate_pipeline
 
 HAVE_D3D11 = False
 if sys.platform == "win32":

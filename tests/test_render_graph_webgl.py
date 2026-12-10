@@ -11,6 +11,7 @@ import pytest
 from puikit import Scene, gpu, shaderc
 from puikit.gpu import graph as g
 from puikit.gpu._wire import graph_message
+from puikit.gpu import _device, _runner
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import webgl_harness  # noqa: E402
@@ -19,7 +20,7 @@ from test_render_graph import (FILL, FULL, TRI, USE3D, _bake_graph,  # noqa: E40
 
 HAVE_TOOLS = shaderc.available()
 needs_tools = pytest.mark.skipif(not HAVE_TOOLS, reason="no shader tools here")
-HAVE_BOTH = HAVE_TOOLS and bool(gpu.available_backends()) and webgl_harness.chrome() is not None
+HAVE_BOTH = HAVE_TOOLS and bool(_device.available_backends()) and webgl_harness.chrome() is not None
 needs_both = pytest.mark.skipif(not HAVE_BOTH, reason="needs Metal, the shader tools and Chrome")
 
 # Writes where it is (gl_FragCoord over the resolution) in its top-left
@@ -253,14 +254,14 @@ def test_web_serves_a_graphs_buffers_by_url():
 def device():
     if not HAVE_BOTH:
         pytest.skip("needs Metal, the shader tools and Chrome")
-    return gpu.Device()
+    return _device.Device()
 
 
 def _metal(device, graph, w, h, frames):
-    runner = g.GraphRunner(graph)
+    runner = _runner.GraphRunner(graph)
     out = []
     for f in frames:
-        tex = g.render(device, graph, w, h, time=f["time"], params=f.get("values"),
+        tex = _runner.render(device, graph, w, h, time=f["time"], params=f.get("values"),
                        runner=runner)
         out.append(device.read_texture(tex))
     return out

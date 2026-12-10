@@ -870,15 +870,14 @@ class SceneFrame:
 @dataclass(frozen=True, eq=False)
 class Scene:
     """A background or foreground the app draws itself with :mod:`puikit.gpu`
-    (#308, @preview). The content is one of:
+    (#308, @preview): ``graph``, a :class:`puikit.gpu.graph.RenderGraph` - data
+    the backend runs with no per-frame Python, on every GPU backend (Metal,
+    Direct3D 11, the web's WebGL2, Android's GL ES). ``params`` sets its
+    parameters' first values; ``set_scene_params`` changes them while it runs.
 
-    - ``draw(frame)`` (layer 1): the app's Python records each frame into a
-      :class:`SceneFrame`, as a :class:`~puikit.widgets.SceneView`'s does, so
-      one scene class serves a view, the background and the foreground.
-    - ``graph`` (layer 2): a :class:`puikit.gpu.graph.RenderGraph`, data the
-      backend runs with no per-frame Python - on any GPU backend, as the web
-      and Android clients will. ``params`` sets its parameters' first values;
-      ``set_scene_params`` changes them while it runs.
+    ``draw(frame)`` - the app's Python recording each frame with the device of
+    layer 1 - is deprecated (layer 1 is internal since 1.54: it runs only on
+    the desktop) and goes in 1.56.
 
     The backend runs it as it runs a :class:`Shader`: drawn with each UI frame
     and by its tick between them, at most ``frame_rate`` times a second, at
@@ -913,8 +912,14 @@ class Scene:
     def __post_init__(self) -> None:
         if (self.draw is None) == (self.graph is None):
             raise ValueError("a Scene takes a draw or a graph, one of them")
+        if self.draw is not None:
+            # Layer 1 is internal since 1.54: a draw runs only on the desktop.
+            from ._deprecation import warn_deprecated
+            warn_deprecated("Scene(draw=...)", use="Scene(graph=...), a puikit.gpu.graph.RenderGraph",
+                            removed_in="1.56", stacklevel=4)
         if self.graph is not None:
-            from .gpu.graph import ParamState, RenderGraph
+            from .gpu._runner import ParamState
+            from .gpu.graph import RenderGraph
             if not isinstance(self.graph, RenderGraph):
                 raise ValueError(f"graph must be a RenderGraph, not {type(self.graph).__name__}")
             ParamState(self.graph.params, self.params)     # checks the names and values
