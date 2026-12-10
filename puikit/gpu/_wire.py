@@ -39,6 +39,7 @@ from typing import Any, Callable, Mapping
 from .. import shaderc
 from . import GpuError
 from .graph import (CLEAR, SCREEN, SCREEN_FORMAT, Block, GraphError, Image, ParamRef,
+                    _with, fallback_defines,
                     RenderGraph, Target, _Builtin, check_reflection)
 
 __all__ = ["graph_message", "VERSION"]
@@ -51,14 +52,7 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(bytes(data)).decode("ascii")
 
 
-def _merge_defines(base: Any, extra: "dict[str, str]") -> "dict[str, str]":
-    out: "dict[str, str]" = {}
-    if base:
-        items = base.items() if isinstance(base, Mapping) else (
-            (d, "") if isinstance(d, str) else tuple(d) for d in base)
-        out.update({str(k): "" if v is None else str(v) for k, v in items})
-    out.update(extra)
-    return out
+_merge_defines = _with
 
 
 def _stages(p: Any, extra: "dict[str, str]") -> "tuple[Any, Any]":
@@ -146,8 +140,7 @@ def graph_message(graph: RenderGraph, values: "Mapping[str, Any] | None" = None,
             current[k] = decl[k].coerce(v)
         except ValueError as e:
             raise GraphError(str(e)) from e
-    fallbacks = {f"PUIKIT_FALLBACK_{t.name}": "1" for t in graph.textures
-                 if isinstance(t, Target) and t.fallback is not None}
+    fallbacks = fallback_defines(graph)
 
     compiled: "dict[str, tuple[Any, Any]]" = {}
     pipelines = []
@@ -226,10 +219,10 @@ def graph_message(graph: RenderGraph, values: "Mapping[str, Any] | None" = None,
             bindings = {}
             for binding, v in d.bindings.items():
                 where = f"pass {i}, draw of {d.pipeline!r}, binding {binding}"
+                r = _resource(stages, binding)
+                if r is None:
+                    continue                     # declared by neither stage: unused
                 if isinstance(v, Block):
-                    r = _resource(stages, binding)
-                    if r is None:
-                        continue                 # declared by neither stage: unused
                     packed, fields = _fields(r, v, where)
                     bindings[str(binding)] = {"block": _b64(packed), "fields": fields}
                 elif isinstance(v, tuple):
@@ -252,6 +245,7 @@ def graph_message(graph: RenderGraph, values: "Mapping[str, Any] | None" = None,
     return {
         "version": VERSION,
         "label": graph.label,
+        "opacity": graph.opacity,
         "params": [{"name": p.name, "type": p.type, "default": _jsonable(p.default),
                     "smooth": p.smooth, "min": p.min, "max": p.max} for p in graph.params],
         "values": {k: _jsonable(v) for k, v in current.items()},

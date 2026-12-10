@@ -239,7 +239,10 @@ shaders, so reflection is known):
   for a `vec4`);
 - a 2D texture bound where the shader samples a 3D one, or the reverse.
 
-A failure there stops the scene as a draw that raises does.
+A failure there stops the scene as a draw that raises does. A binding the
+draw gives that neither stage declares is not an error: it is not bound, so
+the passes of one source may share a binding table and each pipeline takes
+what its entry point reads.
 
 Version 1 keeps `Shader`'s rule that the screen is written once, last.
 
@@ -258,6 +261,13 @@ same everywhere, which is what lets a client run a graph alone.
 | `SEED`, `SEED_PREV`, `SEED_MIX` | float | The scene seeds (`_bg_seed`), as a `Shader` has them. |
 | `SLICE` | int | The slice a `slices` pass is writing. |
 | `TARGET_SIZE` | vec3 | The size of the pass's first colour target. |
+| `OPACITY` | float | The scene's `opacity` times the idle fade, 0..1 (a `Shader`'s `opacity` uniform). |
+
+By default the composite applies the opacity and the idle fade, putting the
+screen output (premultiplied) over the backdrop times them. A graph made
+with `RenderGraph(opacity="scene")` answers them itself, reading `OPACITY`
+(a scene that fades only part of its picture when the app idles), and the
+composite puts its output over the backdrop whole.
 
 There is no `ink` and no `backdrop` value. Theme colours are parameters,
 which the app sets when the theme is applied (§6), and the clear is
@@ -487,7 +497,7 @@ Not yet, compared with `Shader`:
   on `background_scene`, `foreground_scene` and `scene_graph` when the app
   says it runs graphs.
 - **The precompiled shader bundle** ([`shaderc.md`](shaderc.md)). PuiKit's
-  own stages (the scene composite) ship in `puikit/shaderc/builtin.json`,
+  own stages (the scene composite) ship in `puikit/shaderc/builtin.zip`,
   so a Scene's composite needs no tools on Windows.
 - **`puikit.gpu` on Direct3D 11** (`puikit/gpu/_d3d11.py`), the same API
   as Metal, with the same checks; `Device("d3d11")`. The Windows backend

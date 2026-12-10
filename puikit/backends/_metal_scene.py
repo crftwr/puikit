@@ -162,7 +162,9 @@ class MetalSceneRenderer:
         width = max(1, int(full.width * fraction))
         height = max(1, int(full.height * fraction))
         opacity = max(0.0, min(1.0, float(scene.opacity) * float(fade)))
-        direct = (width, height) == (full.width, full.height) and opacity >= 1.0
+        # A graph that answers its opacity itself is put over the backdrop whole.
+        shown = 1.0 if getattr(getattr(scene, "graph", None), "opacity", "") == "scene" else opacity
+        direct = (width, height) == (full.width, full.height) and shown >= 1.0
         color = full if direct else self._target("_frame_tex", width, height, "bgra8unorm",
                                                  ("render", "sampled"))
         depth = (self._target("_depth", width, height, "depth32float", ("render",))
@@ -177,14 +179,14 @@ class MetalSceneRenderer:
                            width=width, height=height, scale=pixel_scale,
                            time=elapsed * float(scene.speed), frame=self._frames,
                            seed=seed, seed_prev=seed if seed_prev is None else seed_prev,
-                           seed_mix=seed_mix, clear=clear)
+                           seed_mix=seed_mix, clear=clear, opacity=opacity)
         try:
             (self._runner.draw if self._runner is not None else scene.draw)(frame)
             if not direct:
                 pipeline, sampler = self._composite_pipeline()
                 values = pipeline.pack("Composite", {
                     "backdrop": list(clear),
-                    "params": [opacity, 1.0 if self.transparent else 0.0, 0.0, 0.0]})
+                    "params": [shown, 1.0 if self.transparent else 0.0, 0.0, 0.0]})
                 rp = encoder.begin_render_pass([gpu.ColorAttachment(full, clear=(0, 0, 0, 0))])
                 rp.set_pipeline(pipeline)
                 rp.set_bindings({0: values, 1: (color, sampler)})

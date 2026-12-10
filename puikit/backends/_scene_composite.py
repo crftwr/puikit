@@ -2,7 +2,7 @@
 (``_metal_scene``, ``_d3d_scene``): opacity and the idle fade applied, over
 the backdrop as a background, premultiplied as a foreground, and the frame
 put in the surface's top-left corner. GLSL 450 for :mod:`puikit.shaderc`;
-PuiKit's shader bundle (``puikit/shaderc/builtin.json``) carries them
+PuiKit's shader bundle (``puikit/shaderc/builtin.zip``) carries them
 compiled for machines with no shader compiler.
 """
 

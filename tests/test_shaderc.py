@@ -139,13 +139,16 @@ def test_the_key_changes_with_anything_that_changes_the_output():
 def test_a_stage_compiles_for_every_target_with_its_slots_from_the_bindings():
     vs = shaderc.compile_stage(CUBE, "vertex", {"VERTEX": 1}, name="cube")
     assert vs.spirv[:4] == b"\x03\x02\x23\x07"               # the SPIR-V magic number
+    # What the stage uses: the texture is read only by the fragment stage.
     kinds = {(r.binding, r.kind) for r in vs.reflection.resources}
-    assert kinds == {(0, "uniform_buffer"), (1, "storage_buffer"), (2, "sampled_texture")}
+    assert kinds == {(0, "uniform_buffer"), (1, "storage_buffer")}
+    fs = shaderc.compile_stage(CUBE, "fragment", name="cube")
+    assert (2, "sampled_texture") in {(r.binding, r.kind) for r in fs.reflection.resources}
     assert [v.name for v in vs.reflection.inputs] == ["position", "normal", "uv"]
     assert [m.offset for m in vs.reflection.by_name("Frame").members] == [0, 64, 80]
     msl, hlsl = vs.sources["msl"], vs.sources["hlsl"]
     assert "[[buffer(0)]]" in msl and "[[buffer(1)]]" in msl and "vertex " in msl
-    assert "register(b0)" in hlsl and "register(t1)" in hlsl and "register(t2)" in hlsl
+    assert "register(b0)" in hlsl and "register(t1)" in hlsl
     assert vs.entry == {"msl": "main0", "hlsl": "main", "essl": "main"}
 
 
@@ -203,7 +206,7 @@ def clean_bundles(monkeypatch):
 
 @needs_tools
 def test_a_recorded_bundle_runs_where_the_tools_are_not(tmp_path, monkeypatch, clean_bundles):
-    path = tmp_path / "shaders.json"
+    path = tmp_path / "shaders.zip"
     monkeypatch.setenv("PUIKIT_SHADER_BUNDLE_RECORD", str(path))
     made = shaderc.compile_stage(PLAIN, "fragment", {"X": 1}, targets=("msl",))
     assert shaderc.write_bundle(path) == 1
@@ -223,15 +226,111 @@ def test_a_recorded_bundle_runs_where_the_tools_are_not(tmp_path, monkeypatch, c
         shaderc.compile_stage(PLAIN + "\n", "fragment", targets=("hlsl",))
 
 
+@needs_tools
+def test_a_bundle_keeps_the_targets_it_is_asked_for(tmp_path, monkeypatch, clean_bundles):
+    import zipfile
+    path = tmp_path / "essl.zip"
+    monkeypatch.setenv("PUIKIT_SHADER_BUNDLE_RECORD", str(tmp_path / "unused.zip"))
+    shaderc.compile_stage(PLAIN, "fragment", {"Y": 1}, targets=("msl",))
+    monkeypatch.delenv("PUIKIT_SHADER_BUNDLE_RECORD")
+    assert shaderc.write_bundle(path, merge=False, targets=("essl",)) == 1
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        assert names[0] == "index.json"
+        key = shaderc.bundle_key(PLAIN, "fragment", {"Y": 1})
+        assert sorted(names[1:]) == [f"{key}/essl"]      # no SPIR-V, no other targets
+    monkeypatch.setattr(shaderc, "_bundled", {})
+    shaderc.add_bundle(path)
+    assert shaderc.bundled(PLAIN, "fragment", {"Y": 1}, targets=("essl",))
+    assert not shaderc.bundled(PLAIN, "fragment", {"Y": 1}, targets=("hlsl",))
+    from puikit.shaderc import _tools
+    monkeypatch.setattr(_tools, "glslang", lambda: None)
+    monkeypatch.setattr(_tools, "spirv_cross", lambda: None)
+    got = shaderc.compile_stage(PLAIN, "fragment", {"Y": 1}, targets=("essl",))
+    assert got.sources["essl"].startswith("#version 300 es") and got.spirv == b""
+    with pytest.raises(shaderc.ShaderError, match="not in the shader bundle"):
+        shaderc.compile_stage(PLAIN, "fragment", {"Y": 1}, targets=("hlsl",))
+    with pytest.raises(shaderc.ShaderError, match="unknown target"):
+        shaderc.write_bundle(path, targets=("spirv",))
+
+
 def test_a_bundle_of_another_format_is_ignored(clean_bundles):
     assert shaderc.add_bundle({"format": -1, "stages": {"x": {}}}) == 0
 
 
 def test_puikit_ships_its_own_shaders_precompiled():
-    """scripts/make_shader_bundle.py made builtin.json from these sources."""
+    """scripts/make_shader_bundle.py made builtin.zip from these sources."""
     from puikit.backends import _scene_composite
     for source, stage, defines in _scene_composite.STAGES:
         key = shaderc.bundle_key(source, stage, defines)
         entry = shaderc._bundled.get(key)
         assert entry is not None, "run scripts/make_shader_bundle.py"
-        assert set(entry["sources"]) == set(shaderc.TARGETS)
+        assert entry.targets == set(shaderc.TARGETS)
+
+
+@needs_tools
+def test_reflection_lists_what_the_stage_uses_not_what_it_declares():
+    # One source for several passes declares every input; each pass binds
+    # only what it reads (OpenGL's active uniforms, Direct3D's reflection).
+    src = """#version 450
+layout(std140, set = 0, binding = 0) uniform F { vec4 x; };
+layout(set = 0, binding = 1) uniform sampler2D a;
+layout(set = 0, binding = 2) uniform sampler2D b;
+layout(set = 0, binding = 3) uniform sampler2D c;
+float never_called() { return texture(b, vec2(0.0)).r; }
+layout(location = 0) out vec4 o;
+void main() { o = texture(a, vec2(0.5)) * x; }
+"""
+    st = shaderc.compile_stage(src, "fragment", name="used.glsl")
+    assert [r.binding for r in st.reflection.resources] == [0, 1]
+    # And the sources declare no more: GL ES counts a std140 block active
+    # whether read or not, and one left unbound fails the draw.
+    unused = src.replace("o = texture(a, vec2(0.5)) * x;", "o = texture(a, vec2(0.5));")
+    st = shaderc.compile_stage(unused, "fragment", name="unused.glsl")
+    assert [r.binding for r in st.reflection.resources] == [1]
+    declared = {"essl": "uniform F", "hlsl": "cbuffer", "msl": "constant F&"}
+    for target, text in st.sources.items():
+        assert declared[target] not in text, target
+    assert all(declared[t] in text for t, text in
+               shaderc.compile_stage(src, "fragment", name="used.glsl").sources.items())
+
+
+VERT = """#version 450
+void main() { gl_Position = vec4(vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1) * 4.0 - 1.0, 0.0, 1.0); }
+"""
+
+
+@needs_tools
+def test_a_graph_compiles_into_a_bundle(tmp_path, monkeypatch, clean_bundles):
+    from puikit.gpu import ColorTarget, graph as g
+    graph = g.RenderGraph(
+        pipelines=[g.Pipeline("p", source=VERT, fragment_source=PLAIN,
+                              fragment_defines={"X": 2},
+                              targets=[ColorTarget(g.SCREEN_FORMAT)])],
+        passes=[g.Pass(color=[g.Color(g.SCREEN)], draws=[g.Draw("p")])])
+    path = tmp_path / "shaders.zip"
+    monkeypatch.setenv("PUIKIT_SHADER_BUNDLE_RECORD", str(path))
+    assert g.compile_stages(graph) == 2
+    assert shaderc.write_bundle(path) == 2
+    monkeypatch.setattr(shaderc, "_bundled", {})
+    shaderc.add_bundle(path)
+    assert shaderc.bundled(VERT, "vertex")
+    # As the backends ask: the defines as given, in any spelling.
+    assert shaderc.bundled(PLAIN, "fragment", {"X": "2"})
+    # A GL ES client's fallback pipelines too (a target it cannot render to).
+    fb = g.RenderGraph(
+        textures=[g.Target("hdr", format="rgba16float", size=(4, 4), fallback="rgba8unorm")],
+        pipelines=[g.Pipeline("p", source=VERT, fragment_source=PLAIN,
+                              targets=[ColorTarget("rgba16float")]),
+                   g.Pipeline("s", source=VERT, fragment_source=PLAIN,
+                              targets=[ColorTarget(g.SCREEN_FORMAT)])],
+        passes=[g.Pass(color=[g.Color("hdr")], draws=[g.Draw("p")], when="once"),
+                g.Pass(color=[g.Color(g.SCREEN)], draws=[g.Draw("s")])])
+    assert g.fallback_defines(fb) == {"PUIKIT_FALLBACK_hdr": "1"}
+    assert g.compile_stages(fb) == 8
+    assert shaderc.bundled(PLAIN, "fragment", {"PUIKIT_FALLBACK_hdr": 1}) is False
+    shaderc.write_bundle(path, merge=False)
+    monkeypatch.setattr(shaderc, "_bundled", {})
+    shaderc.add_bundle(path)
+    assert shaderc.bundled(PLAIN, "fragment", {"PUIKIT_FALLBACK_hdr": 1})
+    assert shaderc.bundled(VERT, "vertex", {"PUIKIT_FALLBACK_hdr": "1"})

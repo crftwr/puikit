@@ -125,7 +125,17 @@ compiled for every target ahead of time.
   `PUIKIT_SHADER_BUNDLE_RECORD=<file>` on a machine with the tools. Every
   stage compiled is compiled for all targets and written to the file at
   exit, merged into what it holds.
-  `shaderc.write_bundle(path)` does the same from code.
+  `shaderc.write_bundle(path)` does the same from code;
+  `write_bundle(path, targets=("essl",))` keeps only some targets, for a
+  package that runs on one platform (an Android APK needs only ESSL).
+  To bundle a render graph's stages, call `graph.compile_stages(graph)` while
+  recording: every pipeline, and the fallback pipelines a GL ES client builds
+  when it cannot render to a target's format.
+- **The file** is a zip (deflated): `index.json` holds the format and, per
+  stage, its reflection and the targets it was written for; `<key>/<target>`
+  holds each translated source. Adding a bundle reads the index only; a
+  source is read the first time a backend asks for it. The SPIR-V is left
+  out: no backend runs it.
 - **Loading.** `shaderc.add_bundle(path)` (or a mapping), or
   `PUIKIT_SHADER_BUNDLE` (paths separated by `os.pathsep`). A bundle is
   looked at before the tools.
@@ -136,10 +146,10 @@ compiled for every target ahead of time.
 - **Without the tools**, a stage missing from the bundle raises
   `ShaderError`, naming the stage.
 - `shaderc.available()` is true when the tools are there or an app bundle
-  is loaded; `shaderc.bundled()` lists what the bundles hold.
+  is loaded; `shaderc.bundled()` says whether the bundles hold a stage (for given targets).
 
 PuiKit's own stages (a Scene's composite) ship in
-`puikit/shaderc/builtin.json`, made by `scripts/make_shader_bundle.py`.
+`puikit/shaderc/builtin.zip`, made by `scripts/make_shader_bundle.py`.
 
 Planned: the compiler libraries bundled per platform, for compiling at run
 time without the tools.

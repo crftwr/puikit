@@ -34,9 +34,16 @@ for every target, made where the tools are and looked up by the source, the
 stage and the defines (:func:`bundle_key`), never by the toolchain. Make one
 by running the app (or its tests) with ``PUIKIT_SHADER_BUNDLE_RECORD=<file>``
 set, which writes every stage compiled, for every target, to that file at
-exit; or with :func:`write_bundle`. Load it with :func:`add_bundle`, or name
-it in ``PUIKIT_SHADER_BUNDLE`` (several, ``os.pathsep`` apart). A bundled
-stage is used before the compilers are asked.
+exit; or with :func:`write_bundle`, which may keep only some targets (a
+package for one platform). Load it with :func:`add_bundle`, or name it in
+``PUIKIT_SHADER_BUNDLE`` (several, ``os.pathsep`` apart). A bundled stage is
+used before the compilers are asked.
+
+A bundle is a zip file (deflated): ``index.json`` - the format, and per stage
+its reflection and the targets it holds - and ``<key>/<target>``, the
+translated source of each. Only the index is read when the bundle is added;
+a source when a backend first asks for it. The SPIR-V is not in it: no
+backend runs SPIR-V, so it would only cost the space.
 """
 
 from __future__ import annotations
@@ -48,6 +55,8 @@ import hashlib
 import json
 import logging
 import os
+import threading
+import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
@@ -67,7 +76,7 @@ TARGETS = ("msl", "hlsl", "essl")
 STAGES = tuple(_tools.STAGE_FLAGS)
 
 #: Bump when what this module writes for the same source and compilers changes.
-FORMAT = 4
+FORMAT = 8
 
 #: What each target can run, as :func:`needs` names it. GL ES 3.0 / WebGL2
 #: have no storage buffers, storage images or compute stage; every target here
@@ -89,8 +98,9 @@ class ShaderError(Exception):
 
 @dataclass(frozen=True)
 class Compiled:
-    """One stage, compiled: its SPIR-V, its interface, and its source for each
-    target asked for (``sources[target]``, entry point ``entry[target]``)."""
+    """One stage, compiled: its SPIR-V (empty when it came from a bundle), its
+    interface, and its source for each target asked for (``sources[target]``,
+    entry point ``entry[target]``)."""
     stage: str
     key: str
     spirv: bytes = field(repr=False)
@@ -180,13 +190,40 @@ def _cache_folder():
 
 # --- precompiled bundles --------------------------------------------------------
 
-#: Bundled stages by bundle_key (add_bundle).
-_bundled: "dict[str, dict[str, Any]]" = {}
+#: Bundled stages by bundle_key (add_bundle): each a :class:`_Bundled`.
+_bundled: "dict[str, _Bundled]" = {}
 #: The keys PuiKit's own bundle brought (not the app's).
 _builtin_keys: "set[str]" = set()
 #: Stages compiled in this process, for every target, by bundle_key: what
 #: write_bundle and PUIKIT_SHADER_BUNDLE_RECORD write.
 _recorded: "dict[str, dict[str, Any]]" = {}
+
+_INDEX = "index.json"
+_zip_lock = threading.Lock()
+
+
+class _Bundled:
+    """One bundled stage: its reflection and targets, its sources read from
+    the bundle's zip the first time they are asked for (or given, from a
+    mapping)."""
+
+    __slots__ = ("reflection", "targets", "sources", "zip")
+
+    def __init__(self, reflection: Any, targets: "Iterable[str]",
+                 sources: "dict[str, str] | None" = None,
+                 zip: "zipfile.ZipFile | None" = None) -> None:
+        self.reflection = reflection
+        self.targets = frozenset(targets)
+        self.sources = dict(sources or {})
+        self.zip = zip
+
+    def source(self, key: str, target: str) -> str:
+        text = self.sources.get(target)
+        if text is None:
+            with _zip_lock:
+                text = self.zip.read(f"{key}/{target}").decode("utf-8")
+            self.sources[target] = text
+        return text
 
 
 def bundle_key(source: str, stage: str, defines: Any = None) -> str:
@@ -200,23 +237,41 @@ def bundle_key(source: str, stage: str, defines: Any = None) -> str:
     return h.hexdigest()
 
 
+def _read_index(path: Any) -> "tuple[zipfile.ZipFile, dict[str, Any]]":
+    z = zipfile.ZipFile(os.fspath(path))
+    try:
+        return z, json.loads(z.read(_INDEX).decode("utf-8"))
+    except BaseException:
+        z.close()
+        raise
+
+
 def add_bundle(bundle: Any) -> int:
-    """Use the stages in ``bundle`` (a path, or the mapping
-    :func:`write_bundle` writes) from now on; returns how many it held. A
-    bundle of another :data:`FORMAT` is ignored, with a warning."""
-    if not isinstance(bundle, Mapping):
+    """Use the stages in ``bundle`` from now on - a path to a file
+    :func:`write_bundle` wrote, or a mapping ``{"format": FORMAT, "stages":
+    {key: {"reflection": ..., "sources": {target: text}}}}`` - and return how
+    many it held. A bundle of another :data:`FORMAT` is ignored, with a
+    warning."""
+    z = None
+    if isinstance(bundle, Mapping):
+        index = bundle
+    else:
         try:
-            with open(os.fspath(bundle), encoding="utf-8") as f:
-                bundle = json.load(f)
-        except (OSError, ValueError) as e:
+            z, index = _read_index(bundle)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
             logger.warning("shader bundle %s not read: %s", bundle, e)
             return 0
-    if bundle.get("format") != FORMAT:
+    if index.get("format") != FORMAT:
         logger.warning("shader bundle of format %r ignored (this PuiKit reads %d)",
-                       bundle.get("format"), FORMAT)
+                       index.get("format"), FORMAT)
+        if z is not None:
+            z.close()
         return 0
-    entries = bundle.get("stages", {})
-    _bundled.update(entries)
+    entries = index.get("stages", {})
+    for key, e in entries.items():
+        sources = e.get("sources")
+        _bundled[key] = _Bundled(e["reflection"], e.get("targets", sources or ()),
+                                 sources if z is None else None, z)
     _compile.cache_clear()
     return len(entries)
 
@@ -227,28 +282,46 @@ def available() -> bool:
     return missing() is None or bool(set(_bundled) - _builtin_keys)
 
 
-def bundled(source: str, stage: str, defines: Any = None) -> bool:
-    """Whether a bundle holds this stage."""
-    return bundle_key(source, stage, _defines(defines)) in _bundled
+def bundled(source: str, stage: str, defines: Any = None,
+            targets: "Iterable[str]" = ()) -> bool:
+    """Whether a bundle holds this stage (written for each of ``targets``)."""
+    e = _bundled.get(bundle_key(source, stage, _defines(defines)))
+    return e is not None and e.targets.issuperset(targets)
 
 
-def write_bundle(path: Any, merge: bool = True) -> int:
-    """Write every stage compiled in this process so far, for every target,
-    to ``path`` (merged into what is there, unless ``merge`` is false);
-    returns how many the file holds."""
-    stages: "dict[str, Any]" = {}
-    if merge:
+def write_bundle(path: Any, merge: bool = True, targets: "Iterable[str]" = TARGETS) -> int:
+    """Write every stage compiled in this process so far to ``path`` -
+    written for each of ``targets`` (all, by default: a package for one
+    platform needs only its own) - merged into what is there, unless
+    ``merge`` is false; returns how many stages the file holds."""
+    targets = tuple(targets)
+    for t in targets:
+        if t not in TARGETS:
+            raise ShaderError(f"unknown target {t!r} (one of {', '.join(TARGETS)})")
+    stages: "dict[str, tuple[Any, dict[str, str]]]" = {}
+    if merge and os.path.exists(os.fspath(path)):
         try:
-            with open(os.fspath(path), encoding="utf-8") as f:
-                old = json.load(f)
-            if old.get("format") == FORMAT:
-                stages.update(old.get("stages", {}))
-        except (OSError, ValueError):
+            z, index = _read_index(path)
+            with z:
+                if index.get("format") == FORMAT:
+                    for key, e in index.get("stages", {}).items():
+                        stages[key] = (e["reflection"],
+                                       {t: z.read(f"{key}/{t}").decode("utf-8")
+                                        for t in e["targets"] if t in targets})
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
             pass
-    stages.update(_recorded)
+    for key, data in _recorded.items():
+        stages[key] = (data["reflection"],
+                       {t: text for t, text in data["sources"].items() if t in targets})
     tmp = f"{os.fspath(path)}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"format": FORMAT, "stages": stages}, f, sort_keys=True)
+    index = {"format": FORMAT,
+             "stages": {k: {"reflection": r, "targets": sorted(src)}
+                        for k, (r, src) in sorted(stages.items())}}
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        z.writestr(_INDEX, json.dumps(index, sort_keys=True))
+        for key, (_r, src) in sorted(stages.items()):
+            for t, text in sorted(src.items()):
+                z.writestr(f"{key}/{t}", text)
     os.replace(tmp, os.fspath(path))
     return len(stages)
 
@@ -273,12 +346,19 @@ def _entry(stage: str, key: str, data: "dict[str, Any]") -> Compiled:
                     entry={t: _tools.ENTRY_NAMES[t] for t in data["sources"]})
 
 
+def _from_bundle(stage: str, key: str, e: _Bundled, targets: tuple) -> Compiled:
+    sources = {t: e.source(key, t) for t in targets}
+    return Compiled(stage=stage, key=key, spirv=b"",
+                    reflection=parse(e.reflection, stage), sources=sources,
+                    entry={t: _tools.ENTRY_NAMES[t] for t in sources})
+
+
 @functools.lru_cache(maxsize=256)
 def _compile(source: str, stage: str, defines: tuple, targets: tuple, name: str) -> Compiled:
     bkey = bundle_key(source, stage, defines)
-    data = _bundled.get(bkey)
-    if data is not None and all(t in data["sources"] for t in targets):
-        return _entry(stage, bkey, data)
+    held = _bundled.get(bkey)
+    if held is not None and held.targets.issuperset(targets):
+        return _from_bundle(stage, bkey, held, targets)
     recording = _record_path() is not None
     # Recorded for a bundle: every target, whichever this call asked for.
     want = TARGETS if recording else targets
@@ -312,7 +392,7 @@ def _compile(source: str, stage: str, defines: tuple, targets: tuple, name: str)
 
 #: PuiKit's own stages (the Scene composite), precompiled: made by
 #: scripts/make_shader_bundle.py, checked by tests/test_shaderc.py.
-BUILTIN = os.path.join(os.path.dirname(__file__), "builtin.json")
+BUILTIN = os.path.join(os.path.dirname(__file__), "builtin.zip")
 
 
 def _load_env_bundles() -> None:

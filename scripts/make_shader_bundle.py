@@ -1,4 +1,4 @@
-"""Write puikit/shaderc/builtin.json: PuiKit's own shaders (the Scene
+"""Write puikit/shaderc/builtin.zip: PuiKit's own shaders (the Scene
 composite, puikit/backends/_scene_composite.py) compiled for every target, so
 a machine with no glslang / SPIRV-Cross still runs them.
 
@@ -16,7 +16,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-os.environ["PUIKIT_SHADER_BUNDLE_RECORD"] = os.path.join(ROOT, "temp-unused.json")
+os.environ["PUIKIT_SHADER_BUNDLE_RECORD"] = os.path.join(ROOT, "temp-unused.zip")
 
 from puikit import shaderc  # noqa: E402
 from puikit.backends import _scene_composite  # noqa: E402

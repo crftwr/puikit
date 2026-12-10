@@ -37,9 +37,9 @@ from . import (DEPTH_FORMATS, TEXTURE_FORMATS, ColorAttachment, ColorTarget, Dep
 
 __all__ = ["GraphError", "RenderGraph", "Param", "Target", "Image", "Buffer", "Sampler",
            "Pipeline", "Color", "Depth", "Draw", "Pass", "Block", "param", "ParamRef",
-           "ParamState", "GraphRunner", "render", "SCREEN", "SCREEN_FORMAT", "CLEAR",
+           "ParamState", "GraphRunner", "render", "compile_stages", "fallback_defines", "SCREEN", "SCREEN_FORMAT", "CLEAR",
            "TIME", "FRAME", "RESOLUTION", "ASPECT", "PIXEL_SCALE", "SEED", "SEED_PREV",
-           "SEED_MIX", "SLICE", "TARGET_SIZE", "BUILTINS"]
+           "SEED_MIX", "SLICE", "TARGET_SIZE", "OPACITY", "BUILTINS"]
 
 
 class GraphError(GpuError):
@@ -91,6 +91,10 @@ SEED_PREV = _Builtin("seed_prev", "float")
 SEED_MIX = _Builtin("seed_mix", "float")
 SLICE = _Builtin("slice", "int")
 TARGET_SIZE = _Builtin("target_size", "vec3")
+#: The scene's opacity times the idle fade (a Shader's ``opacity`` uniform):
+#: what PuiKit's composite applies, unless the graph applies it itself
+#: (``RenderGraph.opacity == "scene"``).
+OPACITY = _Builtin("opacity", "float")
 BUILTINS = (TIME, FRAME, RESOLUTION, ASPECT, PIXEL_SCALE, SEED, SEED_PREV, SEED_MIX,
             SLICE, TARGET_SIZE)
 
@@ -477,10 +481,17 @@ class RenderGraph:
     buffers: tuple = ()
     samplers: tuple = ()
     label: str = ""
+    #: Who applies the scene's opacity and idle fade: ``"composite"`` (PuiKit
+    #: puts the screen output over the backdrop times them) or ``"scene"``
+    #: (the graph reads :data:`OPACITY` and answers them inside its picture,
+    #: which the composite puts over the backdrop whole).
+    opacity: str = "composite"
 
     def __post_init__(self) -> None:
         for name in ("passes", "pipelines", "params", "textures", "buffers", "samplers"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
+        if self.opacity not in ("composite", "scene"):
+            raise GraphError(f"opacity {self.opacity!r} is not 'composite' or 'scene'")
         self._check()
 
     # lookups
@@ -660,6 +671,46 @@ class RenderGraph:
                     if isinstance(t, Target) and name not in baked:
                         err(f"{where}: a bake reads {name!r}, which no earlier bake wrote")
                 baked.update(ps.writes())
+
+
+def compile_stages(graph: "RenderGraph") -> int:
+    """Compile every stage of ``graph``'s pipelines, as the backends will ask
+    for them, for every target - so that a precompiled bundle
+    (:func:`puikit.shaderc.write_bundle`, or ``PUIKIT_SHADER_BUNDLE_RECORD``)
+    holds the graph for machines with no shader tools (Android, a packaged
+    Windows app). Returns how many stages. Raises
+    :class:`puikit.shaderc.ShaderError` as a compile would (@preview)."""
+    from .. import shaderc
+    n = 0
+    variants = [{}] + ([fallback_defines(graph)] if fallback_defines(graph) else [])
+    for extra in variants:
+        for p in graph.pipelines:
+            shaderc.compile_stage(p.source, "vertex", _with(p.vertex_defines, extra),
+                                  name=p.name)
+            shaderc.compile_stage(p.fragment_source if p.fragment_source is not None
+                                  else p.source, "fragment",
+                                  _with(p.fragment_defines, extra), name=p.name)
+            n += 2
+    return n
+
+
+def fallback_defines(graph: "RenderGraph") -> "dict[str, str]":
+    """What a GL ES client defines to build the pipelines for its fallback
+    targets (a format it cannot render to, ``Target.fallback``):
+    ``PUIKIT_FALLBACK_<name>`` for each target that has one."""
+    return {f"PUIKIT_FALLBACK_{t.name}": "1" for t in graph.textures
+            if isinstance(t, Target) and t.fallback is not None}
+
+
+def _with(base: Any, extra: "Mapping[str, str]") -> "dict[str, str]":
+    """``base`` defines (a mapping, or names) with ``extra`` over them."""
+    out: "dict[str, str]" = {}
+    if base:
+        items = base.items() if isinstance(base, Mapping) else (
+            (d, "") if isinstance(d, str) else tuple(d) for d in base)
+        out.update({str(k): "" if v is None else str(v) for k, v in items})
+    out.update(extra)
+    return out
 
 
 def check_reflection(graph: "RenderGraph", reflections: "Mapping[str, Sequence[Any]]") -> None:
@@ -911,8 +962,9 @@ class GraphRunner:
                                               else z, level=c.level))
             depth = None
             if ps.depth is not None:
+                # Stored: a later pass may load it (a depth target is the graph's).
                 depth = DepthAttachment(self._textures[ps.depth.target], ps.depth.load,
-                                        ps.depth.clear)
+                                        ps.depth.clear, store="store")
             rp = frame.encoder.begin_render_pass(colors, depth)
             size = (first.width, first.height, first.depth)
             for d in ps.draws:
@@ -944,6 +996,8 @@ class GraphRunner:
                 return int(z)
             if n == "target_size":
                 return [float(size[0]), float(size[1]), float(size[2])]
+            if n == "opacity":
+                return float(getattr(frame, "opacity", 1.0))
         return list(src) if isinstance(src, tuple) else src
 
     def _count(self, v: Any) -> int:
@@ -956,6 +1010,9 @@ class GraphRunner:
             rp.set_vertex_buffer(slot, self._buffers[name])
         bindings = {}
         for binding, v in d.bindings.items():
+            if not any(st is not None and st.reflection.resource(0, binding) is not None
+                       for st in (pipe.vertex, pipe.fragment)):
+                continue                         # read by neither stage: not bound
             if isinstance(v, Block):
                 values = {m: self._value(src, frame, size, z) for m, src in v.values.items()}
                 bindings[binding] = pipe.pack(binding, values)
@@ -976,10 +1033,14 @@ class GraphRunner:
 def render(device: Any, graph: RenderGraph, width: int, height: int, *, time: float = 0.0,
            params: "Mapping[str, Any] | None" = None, format: str = "rgba8unorm",
            clear: "tuple[float, float, float, float]" = (0.0, 0.0, 0.0, 0.0),
-           runner: "GraphRunner | None" = None) -> Any:
+           runner: "GraphRunner | None" = None, seed: float = 0.0,
+           seed_prev: "float | None" = None, seed_mix: float = 1.0,
+           scale: float = 1.0, opacity: float = 1.0) -> Any:
     """One frame of ``graph`` offscreen, into a new ``format`` texture (for
     tests and thumbnails); waits for its images and for the GPU. Pass a
-    ``runner`` to keep its state (bakes, parameters) across calls."""
+    ``runner`` to keep its state (bakes, parameters) across calls. ``seed``,
+    ``seed_prev``, ``seed_mix``, ``scale`` and ``opacity`` are the frame's
+    built-ins (as a backend hands a Scene them)."""
     from ..background import SceneFrame
     if runner is None:
         runner = GraphRunner(graph, ParamState(graph.params, params))
@@ -989,6 +1050,8 @@ def render(device: Any, graph: RenderGraph, width: int, height: int, *, time: fl
     color = device.create_texture(width, height, format, ("render", "sampled"))
     encoder = device.create_command_encoder()
     runner.draw(SceneFrame(device=device, encoder=encoder, color=color, depth=None,
-                           width=width, height=height, scale=1.0, time=time, clear=clear))
+                           width=width, height=height, scale=scale, time=time, clear=clear,
+                           seed=seed, seed_prev=seed if seed_prev is None else seed_prev,
+                           seed_mix=seed_mix, opacity=opacity))
     device.submit(encoder, wait=True)
     return color

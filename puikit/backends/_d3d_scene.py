@@ -171,13 +171,15 @@ class D3DSceneRenderer:
         depth = (self._target("_depth", fw, fh, "depth32float", ("render",))
                  if getattr(scene, "depth", False) else None)
         opacity = max(0.0, min(1.0, float(scene.opacity) * float(fade)))
+        # A graph that answers its opacity itself is put over the backdrop whole.
+        shown = 1.0 if getattr(getattr(scene, "graph", None), "opacity", "") == "scene" else opacity
         clear = self._clear()
         encoder = self._gpu.create_command_encoder()
         frame = SceneFrame(device=self._gpu, encoder=encoder, color=color, depth=depth,
                            width=fw, height=fh, scale=pixel_scale,
                            time=elapsed * float(scene.speed), frame=self._frames, seed=seed,
                            seed_prev=seed if seed_prev is None else seed_prev,
-                           seed_mix=seed_mix, clear=clear)
+                           seed_mix=seed_mix, clear=clear, opacity=opacity)
         try:
             if self._runner is not None and block:
                 self._runner.wait_for_images()
@@ -185,7 +187,7 @@ class D3DSceneRenderer:
             pipeline, sampler = self._composite_pipeline()
             values = pipeline.pack("Composite", {
                 "backdrop": list(clear),
-                "params": [opacity, 1.0 if self.transparent else 0.0, 0.0, 0.0]})
+                "params": [shown, 1.0 if self.transparent else 0.0, 0.0, 0.0]})
             rp = encoder.begin_render_pass([gpu.ColorAttachment(out, clear=(0, 0, 0, 0))])
             rp.set_pipeline(pipeline)
             rp.set_bindings({0: values, 1: (color, sampler)})

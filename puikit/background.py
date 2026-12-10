@@ -861,6 +861,10 @@ class SceneFrame:
     #: The colour to clear to: the scene's ``backdrop`` behind the UI, fully
     #: transparent over it (a foreground), else the app's own choice.
     clear: "tuple[float, float, float, float] | None" = None
+    #: The scene's opacity times the idle fade, 0..1 (what the backend's
+    #: composite applies; a graph that answers it itself reads it as
+    #: ``graph.OPACITY``).
+    opacity: float = 1.0
 
 
 @dataclass(frozen=True, eq=False)

@@ -205,6 +205,37 @@ def test_a_graph_draws_with_built_ins_and_parameters(device):
                                 params={"tint": (0, 255, 0)})) == (0, 128, 0, 128)
 
 
+OPAQUE = """#version 450
+layout(location = 0) out vec4 color;
+layout(set = 0, binding = 0) uniform Frame { float opacity; };
+void main() { color = vec4(opacity, 0.0, 0.0, 1.0); }
+"""
+
+
+@needs_gpu
+def test_a_graph_reads_the_opacity_and_may_answer_it_itself(device):
+    def graph(**kw):
+        return g.RenderGraph(
+            pipelines=[g.Pipeline("o", FULL, fragment_source=OPAQUE)],
+            passes=[g.Pass(color=[g.Color(g.SCREEN)], draws=[g.Draw("o", bindings={
+                0: g.Block({"opacity": g.OPACITY})})])], **kw)
+    assert graph().opacity == "composite"
+    assert graph(opacity="scene").opacity == "scene"
+    assert _px(device, g.render(device, graph(), 4, 4, opacity=0.5))[0] == 128
+    with pytest.raises(g.GraphError, match="opacity"):
+        graph(opacity="backend")
+
+
+def test_a_draw_may_give_bindings_its_pipeline_does_not_read():
+    # Passes of one source share a binding table; each pipeline takes its own.
+    g.RenderGraph(textures=[g.Image("t", data=bytes(64), width=4, height=4)],
+                  samplers=[g.Sampler("s")],
+                  pipelines=[g.Pipeline("fill", FULL, fragment_source=FILL)],
+                  passes=[g.Pass(color=[g.Color(g.SCREEN)], draws=[g.Draw("fill", bindings={
+                      0: g.Block({"tint": (1.0, 0.0, 0.0, 1.0), "time": g.TIME}),
+                      5: ("t", "s")})])])
+
+
 @needs_gpu
 def test_a_change_bake_runs_again_when_its_parameter_changes(device):
     graph = _bake_graph()

@@ -148,7 +148,10 @@ def cross(spirv: bytes, stage: str, target: str) -> str:
     """``spirv`` as ``target``'s source (``msl``, ``hlsl`` or ``essl``)."""
     if target not in TARGET_OPTIONS:
         raise ToolError(f"unknown target {target!r} (one of {', '.join(TARGET_OPTIONS)})")
-    args = TARGET_OPTIONS[target]
+    # Only what the entry point uses is declared, as reflect() lists it: GL ES
+    # counts every std140 block in the source active, used or not, and one the
+    # graph does not bind for that pass fails each draw (INVALID_OPERATION).
+    args = (*TARGET_OPTIONS[target], "--remove-unused-variables")
     if target == "essl" and stage == "vertex":
         args = (*args, "--fixup-clipspace", "--flip-vert-y")
     if target == "hlsl":
@@ -161,6 +164,103 @@ def cross(spirv: bytes, stage: str, target: str) -> str:
     return _cross(spirv, args, target)
 
 
+#: The JSON lists of SPIRV-Cross's reflection that hold bound resources.
+_RESOURCE_LISTS = ("ubos", "ssbos", "textures", "separate_images", "separate_samplers",
+                   "images", "acceleration_structures")
+
+
+def _used(spirv: bytes) -> "tuple[dict[int, tuple[int, int]], set[int], dict[int, str]] | None":
+    """Each resource variable's (set, binding), the ids ``spirv``'s entry
+    points name, and the names of ids; None when the module cannot be read."""
+    import struct
+    if len(spirv) < 20 or len(spirv) % 4:
+        return None
+    words = struct.unpack(f"<{len(spirv) // 4}I", spirv)
+    if words[0] != 0x07230203:
+        return None
+    sets: "dict[int, int]" = {}
+    bindings: "dict[int, int]" = {}
+    names: "dict[int, str]" = {}
+    entries: "list[int]" = []
+    refs: "dict[int, set[int]]" = {}       # function -> ids its instructions name
+    calls: "dict[int, set[int]]" = {}      # function -> functions it calls
+    current = None
+    i = 5
+    while i < len(words):
+        count, op = words[i] >> 16, words[i] & 0xFFFF
+        if count == 0:
+            return None
+        ops = words[i + 1:i + count]
+        if op == 15 and len(ops) >= 2:                 # OpEntryPoint
+            entries.append(ops[1])
+        elif op == 5 and len(ops) >= 2:                # OpName
+            raw = struct.pack(f"<{len(ops) - 1}I", *ops[1:])
+            names[ops[0]] = raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+        elif op == 71 and len(ops) >= 3:               # OpDecorate
+            if ops[1] == 34:                           # DescriptorSet
+                sets[ops[0]] = ops[2]
+            elif ops[1] == 33:                         # Binding
+                bindings[ops[0]] = ops[2]
+        elif op == 54 and len(ops) >= 2:               # OpFunction
+            current = ops[1]
+            refs[current], calls[current] = set(), set()
+        elif op == 56:                                 # OpFunctionEnd
+            current = None
+        elif current is not None:
+            # Every operand word: a literal that happens to equal a variable's
+            # id only keeps a resource, never drops one.
+            refs[current].update(ops)
+            if op == 57 and len(ops) >= 3:             # OpFunctionCall
+                calls[current].add(ops[2])
+        i += count
+    seen: "set[int]" = set()
+    todo = list(entries)
+    used: "set[int]" = set()
+    while todo:
+        f = todo.pop()
+        if f in seen or f not in refs:
+            continue
+        seen.add(f)
+        used |= refs[f]
+        todo.extend(calls[f])
+    return {v: (sets.get(v, 0), b) for v, b in bindings.items()}, used, names
+
+
+def used_bindings(spirv: bytes) -> "set[tuple[int, int]] | None":
+    """The (set, binding) of every resource ``spirv``'s entry points use, or
+    None when the module cannot be read. A resource declared and never read -
+    or read only in a function nothing calls - is not in it, as in OpenGL's
+    active uniforms and Direct3D's reflection (SPIRV-Cross's own active
+    variables, which its reflection does not apply)."""
+    found = _used(spirv)
+    if found is None:
+        return None
+    where, used, _names = found
+    return {sb for v, sb in where.items() if v in used}
+
+
 def reflect(spirv: bytes) -> "dict[str, Any]":
-    """SPIRV-Cross's reflection of ``spirv``, as parsed JSON."""
-    return json.loads(_cross(spirv, ("--reflect",), "reflect"))
+    """SPIRV-Cross's reflection of ``spirv``, as parsed JSON: the resources its
+    entry points use (used_bindings), not every one declared, so a source
+    shared by several passes binds in each only what that pass reads."""
+    data = json.loads(_cross(spirv, ("--reflect",), "reflect"))
+    found = _used(spirv)
+    if found is not None:
+        where, used, names = found
+        live = {sb for v, sb in where.items() if v in used}
+        # Variables may share a binding (passes of one source, each reading one
+        # of them): keep the one the entry points read.
+        live_names = {names.get(v) for v in used if v in where}
+        for key in _RESOURCE_LISTS:
+            if key not in data:
+                continue
+            kept = [r for r in data[key]
+                    if (int(r.get("set", 0)), int(r.get("binding", 0))) in live]
+            count: "dict[tuple[int, int], int]" = {}
+            for r in kept:
+                sb = (int(r.get("set", 0)), int(r.get("binding", 0)))
+                count[sb] = count.get(sb, 0) + 1
+            data[key] = [r for r in kept
+                         if count[(int(r.get("set", 0)), int(r.get("binding", 0)))] == 1
+                         or r.get("name") in live_names]
+    return data
