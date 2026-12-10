@@ -15,7 +15,8 @@ from typing import Any, Mapping, Sequence
 from . import ColorTarget, GpuError
 from ._device import ColorAttachment, DepthAttachment
 from .graph import (CLEAR, SCREEN, SCREEN_FORMAT, Block, Draw, GraphError, Image, Param,
-                    ParamRef, Pass, RenderGraph, Target, _Builtin, check_reflection)
+                    ParamRef, Pass, RenderGraph, Target, _Builtin, _InputSizes,
+                    check_reflection)
 
 
 class ParamState:
@@ -302,6 +303,17 @@ class GraphRunner:
                 return float(getattr(frame, "opacity", 1.0))
         return list(src) if isinstance(src, tuple) else src
 
+    def _input_sizes(self, src: _InputSizes, d: Draw, frame: Any) -> list:
+        out = []
+        for binding in src.bindings:
+            v = d.bindings.get(binding)
+            if isinstance(v, tuple):
+                t = self._texture(v[0], frame)
+                out.append([float(t.width), float(t.height), float(t.depth), 1.0])
+            else:
+                out.append([0.0, 0.0, 0.0, 0.0])
+        return out
+
     def _count(self, v: Any) -> int:
         return int(self.params.current[v.name]) if isinstance(v, ParamRef) else int(v)
 
@@ -316,7 +328,9 @@ class GraphRunner:
                        for st in (pipe.vertex, pipe.fragment)):
                 continue                         # read by neither stage: not bound
             if isinstance(v, Block):
-                values = {m: self._value(src, frame, size, z) for m, src in v.values.items()}
+                values = {m: (self._input_sizes(src, d, frame) if isinstance(src, _InputSizes)
+                              else self._value(src, frame, size, z))
+                          for m, src in v.values.items()}
                 bindings[binding] = pipe.pack(binding, values)
             elif isinstance(v, tuple):
                 bindings[binding] = (self._texture(v[0], frame), self._samplers[v[1]])

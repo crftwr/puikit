@@ -410,6 +410,9 @@ reports it, as a compile error does today.
 
 - `Shader` stays as it is: released, stable, used by XeFM. It is not
   deprecated by this.
+- Since 1.54 a Shader with only `source_glsl` runs as a graph on Metal and
+  Direct3D 11 where its stages can be had (§16). Hand-written MSL and HLSL,
+  and the web's GLSL ES, run as before.
 - Later, `Shader` can become a front end that builds a `RenderGraph`:
   - its `BackgroundUniforms` and `PassUniforms` as `Block`s fed by built-ins;
   - its passes and targets as passes and targets;
@@ -540,3 +543,27 @@ executors run on rather than an app API:
 The old public names resolve with a `DeprecationWarning` until they are
 removed in PuiKit 1.56 (the table in [`gpu.md`](gpu.md)). The capability
 `scene_draw` stays while `Scene(draw=)` does.
+
+## 16. A GLSL-only `Shader` as a graph (PuiKit 1.54)
+
+`puikit/backends/_shader_graph.py` describes a Shader's passes as a
+`RenderGraph`, and the macOS and Windows backends run a Shader with only
+`source_glsl` as that `Scene(graph=)` - replacing the textual
+GLSL -> MSL / HLSL translators (#305) wherever the stages can be had (the
+compiler installed, or a bundle holding them). The translators stay as the
+fallback until the compiler ships with PuiKit.
+
+- One uniform block (binding 0) carries the prelude's names; `pass_inputs`
+  comes from an internal value source (`graph._InputSizes`, Python executor
+  only), the sizes of the textures the draw binds.
+- Sampler slot N is binding N+1. Varyings get one location per name, so the
+  two stages, compiled from one text, agree.
+- A geometry pass maps GL's clip space onto the graph's: depth halved onto
+  0..w, and y turned over for an offscreen target (GL fills it bottom row
+  first), not for the screen. Points are quads of six vertices on every
+  backend, `gl_PointSize` and `gl_PointCoord` kept.
+- The graph answers its opacity (`opacity="scene"`); the screen pass clears
+  to the frame's clear, the backdrop, as a Shader's screen starts.
+- A Shader draws, through the graph, what it draws translated: the test
+  scenes exactly and every XeFM scene within 1/255 on Metal
+  (`tests/test_shader_graph.py` compares the two wherever both run).

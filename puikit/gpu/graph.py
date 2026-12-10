@@ -99,6 +99,16 @@ BUILTINS = (TIME, FRAME, RESOLUTION, ASPECT, PIXEL_SCALE, SEED, SEED_PREV, SEED_
 
 
 @dataclass(frozen=True)
+class _InputSizes(_Builtin):
+    """Internal: a ``vec4[N]`` of the textures a draw binds at ``bindings``,
+    each (width, height, depth, 1), zeros where nothing is bound - a
+    ``Shader``'s ``pass_inputs`` for the graph a GLSL-only one becomes
+    (``puikit/backends/_shader_graph.py``). Python executor only."""
+
+    bindings: tuple = ()
+
+
+@dataclass(frozen=True)
 class ParamRef:
     name: str
 

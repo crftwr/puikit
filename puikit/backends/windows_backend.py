@@ -42,7 +42,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from . import _screen_mark, _win32_dragdrop, _win32_ime
+from . import _screen_mark, _shader_graph, _win32_dragdrop, _win32_ime
 from . import _win32_native as native
 from ._win32_keys import chord_glyph, chord_vk
 from ._d3d_scene import D3DSceneRenderer
@@ -2815,6 +2815,8 @@ class WindowsBackend(Backend):
         Idempotent to re-set (a theme
         switch); survives resizes — the background re-fits to the live client area."""
         self._background = None if (background is None or background.is_noop) else background
+        # A GLSL-only Shader runs as a render graph where the compiler is here.
+        self._background = _shader_graph.as_scene(self._background, "hlsl")
         if isinstance(self._background, _SCENES):
             # A new background starts from the beginning of its own clock at full
             # rate and fully present — a theme switch is itself user activity, so it
@@ -4542,6 +4544,7 @@ class WindowsBackend(Backend):
     def set_foreground(self, scene: Any | None) -> None:
         """See ``Backend.set_foreground``."""
         scene = scene if isinstance(scene, _SCENES) and not scene.is_noop else None
+        scene = _shader_graph.as_scene(scene, "hlsl")
         self._foreground = scene
         if scene is not None:
             self._fg_motion.scene_set()
