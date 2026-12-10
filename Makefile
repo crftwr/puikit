@@ -140,23 +140,31 @@ help:
 	@echo "  Run/test targets create the venv and install puikit automatically"
 	@echo "  if needed. GUI targets accept FONT_SIZE, e.g. make demo-gui FONT_SIZE=18"
 
+# The venv is made once, by $(PYTHON); after that a change to pyproject.toml
+# (or the fonts) only re-installs into it. Making it again each time ran
+# `python3.14 -m venv` over a venv built by another Python, and stopped every
+# target - `make tag` included - on a machine without python3.14.
 $(VENV_STAMP): pyproject.toml $(FONTS) | $(GHOSTTY_LIB)
-	$(PYTHON) -m venv $(VENV)
+	@test -x $(VENV_PYTHON) || $(PYTHON) -m venv $(VENV)
 	$(VENV_PIP) install -e ".[$(EXTRAS)]"
 	@touch $(VENV_STAMP)
 
+# The Python that runs a script before the venv's install: the venv's own once
+# it exists, else $(PYTHON). Deferred, so `py` (Windows) is asked only when used.
+BOOT_PYTHON = $(if $(wildcard $(VENV_PYTHON)),$(VENV_PYTHON),$(PYTHON))
+
 $(FONTS): scripts/fetch_fonts.py
-	$(PYTHON) scripts/fetch_fonts.py
+	$(BOOT_PYTHON) scripts/fetch_fonts.py
 
 fonts: $(FONTS)
 
 ifneq ($(GHOSTTY_LIB),)
 $(GHOSTTY_LIB):
-	$(PYTHON) scripts/fetch_libghostty.py
+	$(BOOT_PYTHON) scripts/fetch_libghostty.py
 endif
 
 libghostty:
-	$(PYTHON) scripts/fetch_libghostty.py
+	$(BOOT_PYTHON) scripts/fetch_libghostty.py
 
 # GitHub Pages banner.  docs/images/banner.svg is the source; link previews
 # ignore SVG in og:image, so the site serves JPEGs rendered from it (headless
