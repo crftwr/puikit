@@ -1,5 +1,5 @@
 """The shader background's fraction of its scale, measured (_render_scale)."""
-from puikit.backends._render_scale import (EASE, FADE_TAIL, MIN_FRACTION, SETTLE,
+from puikit.backends._render_scale import (EASE, FADE_IN, MIN_FRACTION, SETTLE,
                                            SETTLE_ROUNDS, ScaleCalibration, fit, solve)
 
 
@@ -47,14 +47,17 @@ def test_a_fast_gpu_reaches_the_scene_scale():
     assert cal.factor == 1.0
 
 
-def test_it_fades_in_from_hidden():
+def test_it_stays_hidden_while_measured_then_fades_in():
     cal = ScaleCalibration()
     cal.reset()
     assert cal.pending and cal.opacity(0.0) == 0.0
     seen, t = _fade_in(cal, REAL_GPU)
-    ops = [o for _, o in seen]
-    assert ops[0] == 0.0 and ops == sorted(ops) and ops[-1] < 1.0
-    assert cal.opacity(t + FADE_TAIL / 2) < 1.0 and cal.opacity(t + FADE_TAIL) == 1.0
+    # The rise - soft and sharpening - is never shown.
+    assert all(o == 0.0 for _, o in seen)
+    ops = [cal.opacity(t + FADE_IN * k / 10) for k in range(11)]
+    assert ops[0] == 0.0 and ops == sorted(ops) and ops[-1] == 1.0
+    assert 0.0 < ops[5] < 1.0
+    assert cal.appearing(t + FADE_IN / 2) and not cal.appearing(t + FADE_IN)
 
 
 def test_a_resize_keeps_showing_and_eases_to_the_new_fraction():
@@ -141,7 +144,7 @@ def test_the_checks_show_the_scene_whole_and_stop():
     cal = ScaleCalibration()
     _, t = _fade_in(cal, VM_PELAGIC)
     decided = cal.factor
-    t += FADE_TAIL
+    t += FADE_IN
     seen = []
     while t < 60.0:
         t += 1.0 / 30
@@ -170,12 +173,16 @@ def test_a_new_size_starts_the_checks_over():
 
 # --- Shader.adaptive_scale --------------------------------------------------
 
-def test_a_scene_that_is_not_adaptive_is_not_measured_and_shows_at_once():
+def test_a_scene_that_is_not_adaptive_is_not_measured_and_fades_in_at_once():
     cal = ScaleCalibration()
     cal.reset()
     cal.begin(("scene", 800, 600), fade_in=True, now=0.0, adaptive=False)
     assert not cal.pending and not cal.measuring
-    assert cal.fraction(0.0) == 1.0 and cal.opacity(0.0) == 1.0
+    assert cal.fraction(0.0) == 1.0 and cal.opacity(0.0) == 0.0
+    assert 0.0 < cal.opacity(FADE_IN / 2) < 1.0 and cal.opacity(FADE_IN) == 1.0
+    # A new size of the same scene shows it at once.
+    cal.begin(("scene", 400, 300), fade_in=False, now=5.0, adaptive=False)
+    assert cal.opacity(5.0) == 1.0
     assert cal.record(25.0, 30, 0.1) is False          # nothing to decide
     assert cal.fraction(0.1) == 1.0
 
@@ -195,3 +202,39 @@ def test_the_shader_field_is_additive():
     assert Shader(**dataclasses.asdict(old)) == old
     assert dataclasses.replace(old, speed=1.0).adaptive_scale is True
     assert dataclasses.fields(Shader)[-1].name == "adaptive_scale"   # appended last
+
+
+def test_a_gpu_that_warms_while_hidden_is_shown_at_the_warm_fraction():
+    # The rise times the GPU cold; the check after it, still hidden, times it
+    # warm - so the scene appears at what it affords, not raised in view.
+    cal = ScaleCalibration(budget=0.6)
+    calls = []
+
+    def warming(f):
+        calls.append(f)
+        return (COLD if len(calls) <= 8 else WARM)(f)
+
+    seen, t = _fade_in(cal, warming)
+    assert all(o == 0.0 for _, o in seen)
+    assert cal.factor > solve(8.8, 52.9, 20.0) + 0.2
+    assert abs(cal.factor - solve(4.5, 23.5, 20.0)) < 0.1
+    assert cal.fraction(t) == cal.factor                # nothing to ease in view
+
+
+def test_gpu_times_that_come_back_late_skip_the_bake():
+    # Metal hands a frame's time back a frame or more later: the warm frames
+    # pass untimed, then the first frame - a graph baking for seconds - comes.
+    cal = ScaleCalibration()
+    cal.begin(("scene", 800, 600), fade_in=True, now=0.0)
+    t, queue, first = 0.0, [], True
+    while cal.measuring and t < 10.0:
+        t += 1 / 30
+        f = cal.fraction(t)
+        queue.append((f, 4000.0 if first else REAL_GPU(f)))
+        first = False
+        if len(queue) > 3:                              # three frames late
+            g, ms = queue.pop(0)
+            cal.record(ms, 30, t, fraction=g)
+        else:
+            cal.record(None, 30, t)
+    assert cal.factor == 1.0

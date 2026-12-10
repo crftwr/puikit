@@ -1395,6 +1395,7 @@ void main() {
         case "seed_mix": return u.seedMix;
         case "slice": return z;
         case "target_size": return size;
+        case "opacity": return u.opacity;
       }
       return 0;
     }
@@ -1557,7 +1558,9 @@ void main() {
         gl.bindTexture(gl.TEXTURE_2D, screen.tex);
         gl.uniform1i(compLoc.frame, 0);
         gl.uniform4fv(compLoc.backdrop, u.backdrop);
-        gl.uniform4f(compLoc.params, u.opacity, transparent ? 1 : 0, 0, 0);
+        // A graph that answers its opacity itself is put over the backdrop whole.
+        gl.uniform4f(compLoc.params, wire.opacity === "scene" ? 1 : u.opacity,
+          transparent ? 1 : 0, 0, 0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.bindTexture(gl.TEXTURE_2D, null);
       },
@@ -1583,7 +1586,7 @@ void main() {
   // constants and rule). The canvas keeps the scene's own scale; a frame draws
   // a fraction of it, shown stretched (bg.draw), so nothing is rebuilt.
   const RS = { BUDGET: 0.25, MIN: 0.3, STEP: 0.05, WARM: 2, FIT: 4, NOISE: 1.15, RESIZE: 4,
-    OPACITY: 0.85, TAIL: 0.3, EASE: 0.5, GIVE_UP: 40 };
+    FADE_IN: 1.5, EASE: 0.5, GIVE_UP: 40, ROUNDS: 3, MOVE: 0.15 };
   function rsFit(samples) {
     const xs = samples.map(([f]) => f * f), ys = samples.map(([, ms]) => ms);
     const mx = xs.reduce((a, b) => a + b, 0) / xs.length, my = ys.reduce((a, b) => a + b, 0) / ys.length;
@@ -1599,8 +1602,8 @@ void main() {
   class ScaleCalibration {
     constructor() { this.budget = RS.BUDGET; this.key = null; this.fadeIn = false; this.factor = 1; this.model = null;
       this.allowed = 0; this.cur = 1; this.measuring = false; this.frames = 0; this.samples = [];
-      this.ease = null; this.doneAt = null; this.doneOpacity = 1; }
-    reset() { this.key = null; this.measuring = false; this.ease = null; this.doneAt = null; }
+      this.ease = null; this.doneAt = null; this.confirming = false; this.confirmLeft = 0; }
+    reset() { this.key = null; this.measuring = false; this.confirming = false; this.ease = null; this.doneAt = null; }
     setBudget(b) {
       b = Math.max(0.01, Math.min(1, +b || RS.BUDGET));
       if (b === this.budget) return;
@@ -1610,9 +1613,10 @@ void main() {
     get pending() { return this.key === null; }
     begin(key, fadeIn, now, adaptive = true) {
       if (key === this.key) return;
-      if (!adaptive) {   // Shader.adaptive_scale off: not measured, whole, shown at once
-        this.key = key; this.fadeIn = false; this.measuring = false; this.ease = null;
-        this.doneAt = null; this.factor = this.cur = 1; this.model = null;
+      this.confirming = false;
+      if (!adaptive) {   // Shader.adaptive_scale off: not measured, whole, faded in from now
+        this.key = key; this.fadeIn = fadeIn; this.measuring = false; this.ease = null;
+        this.doneAt = fadeIn ? now : null; this.factor = this.cur = 1; this.model = null;
         return;
       }
       const start = this.fraction(now);
@@ -1639,7 +1643,29 @@ void main() {
         if (!this.samples.length && this.frames >= RS.GIVE_UP) return this.decide(this.cur, now);
         return false;
       }
-      this.samples.push([fraction === undefined ? this.cur : fraction, ms]);
+      if (fraction === undefined) fraction = this.cur;
+      if (this.confirming) {
+        // The rise's answer timed again, still hidden (the GPU woken from idle
+        // by now), and moved by what it costs - as _render_scale's checks.
+        if (Math.abs(fraction - this.cur) > 1e-3) return false;
+        this.samples.push([fraction, ms]);
+        if (this.samples.length < RS.RESIZE) return false;
+        const sorted = this.samples.map(([, m]) => m).sort((x, y) => x - y), n = sorted.length;
+        const med = n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+        const base = this.cur;
+        this.model = [0, med / Math.max(base * base, 1e-6)];
+        let f = base * Math.sqrt(this.allowed / Math.max(med, 0.1));
+        f = Math.max(RS.MIN, Math.min(1, Math.max(base - RS.MOVE, Math.min(base + RS.MOVE, f))));
+        this.confirmLeft -= 1;
+        this.cur = f;
+        if (Math.abs(f - base) >= RS.STEP / 2 && this.confirmLeft > 0) {
+          this.samples = []; this.frames = 0;
+          return false;
+        }
+        this.confirming = false;
+        return this.decide(f, now);
+      }
+      this.samples.push([fraction, ms]);
       const [a, b] = this.model = rsFit(this.samples);
       if (!this.fadeIn) {
         return this.samples.length >= RS.RESIZE ? this.decide(rsSolve(a, b, this.allowed), now) : false;
@@ -1651,35 +1677,40 @@ void main() {
         const recent = last.length === 2 ? (last[0] + last[1]) / 2 : last[0];
         if (recent > this.allowed * RS.NOISE) {
           const done = this.samples.filter(([, m]) => m <= this.allowed).map(([f]) => f);
-          return this.decide(done.length ? Math.max(...done) : RS.MIN, now);
+          return this.confirm(done.length ? Math.max(...done) : RS.MIN, now);
         }
-        if (this.cur >= 1) return this.decide(1, now);
+        if (this.cur >= 1) return this.confirm(1, now);
         this.cur = nxt;
         return false;
       }
       if (a + b * nxt * nxt > this.allowed || this.cur >= 1)
-        return this.decide(Math.min(nxt, rsSolve(a, b, this.allowed)), now);
+        return this.confirm(Math.min(nxt, rsSolve(a, b, this.allowed)), now);
       this.cur = nxt;
       return false;
     }
+    confirm(factor) {
+      this.confirming = true; this.confirmLeft = RS.ROUNDS;
+      this.cur = factor; this.samples = []; this.frames = 0;
+      return false;
+    }
     decide(factor, now) {
-      this.doneOpacity = this.opacity(now);
       const start = this.cur;
-      this.measuring = false; this.factor = factor; this.doneAt = now;
+      this.measuring = false; this.confirming = false; this.factor = factor; this.doneAt = now;
       if (Math.abs(start - factor) > 1e-3) this.ease = [start, factor, now];
       return true;
     }
+    // Hidden while a new scene is measured (the rise - soft and sharpening -
+    // is never seen), then faded in from the backdrop over FADE_IN.
     opacity(now) {
       if (this.pending) return 0;
       if (!this.fadeIn) return 1;
-      if (this.measuring) {
-        if (this.frames <= RS.WARM) return 0;
-        const rise = (this.cur - RS.MIN) / (1 - RS.MIN);
-        return RS.OPACITY * Math.min(1, 0.15 + 0.85 * rise);
-      }
+      if (this.measuring) return 0;
       if (this.doneAt === null) return 1;
-      const t = Math.min(1, (now - this.doneAt) / RS.TAIL);
-      return this.doneOpacity + (1 - this.doneOpacity) * t;
+      const t = Math.min(1, (now - this.doneAt) / RS.FADE_IN);
+      return t * t * (3 - 2 * t);
+    }
+    appearing(now) {
+      return this.fadeIn && !this.measuring && this.doneAt !== null && now - this.doneAt < RS.FADE_IN;
     }
   }
 
@@ -1900,7 +1931,8 @@ void main() {
         lastDrawn = now;
         draw(f);
       }
-      if (parked) reseedOwed = true;
+      // A scene still fading in keeps the ticks coming for its opacity.
+      if (parked && !scaleCal.appearing(sec)) reseedOwed = true;
       else rafId = requestAnimationFrame(frame);
     }
 
