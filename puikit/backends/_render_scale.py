@@ -11,11 +11,21 @@ rebuilt - and keeps the largest fraction whose frames, at the rate the scene
 is drawn, take at most :data:`BUDGET` of the GPU's time.
 
 When a background is set (the app starting, a theme switch) it is hidden
-until it can be measured, then fades in from the bare backdrop while the
-fraction rises from :data:`MIN_FRACTION`, a little every frame, each frame
-timed: the cost is fitted as ``a + b * fraction**2`` (a fixed part and one
-that grows with the pixels) and the rise stops where the next step would
-pass the budget. The scene sharpens as it appears, with no step to see.
+- the bare backdrop shows - while the fraction rises from
+:data:`MIN_FRACTION`, a little every frame, each frame timed: the cost is
+fitted as ``a + b * fraction**2`` (a fixed part and one that grows with the
+pixels) and the rise stops where the next step would pass the budget. Then
+the fraction it chose is timed again, still hidden, a few frames at a time
+and moved as a check after the decision moves it (below), up to
+:data:`SETTLE_ROUNDS` times while it still moves: the rise times the GPU just
+woken from idle, at the fractions it passed, and stopped Earth at half of
+what the warmed GPU affords - the checks then raised it in view, 5, 10 and
+15 seconds after it appeared. Then it fades in from the backdrop over
+:data:`FADE_IN`, so the rise - soft and
+sharpening, the first frames baking - is never seen. (It used to be shown
+at up to 85% as it rose, which read as the scene popping in half-made.) A
+scene that is not measured (``adaptive_scale`` off) fades in the same way
+from its first frame.
 After the window settles at a new size the fraction in use is timed a few
 frames and eased to the new fit over :data:`EASE` seconds.
 
@@ -43,7 +53,11 @@ BUDGET = 0.25
 MIN_FRACTION = 0.3
 #: How much the fraction rises a frame while a new background fades in.
 STEP = 0.05
-#: Frames at the start not timed (first use of the targets, shader warm-up).
+#: Timed frames at the start not counted (first use of the targets, shader
+#: warm-up, a graph's once-passes baking). Counted in frames that came back
+#: timed: a backend whose GPU times arrive later saw its warm frames pass
+#: with no time, then took the bake's seconds as the first sample and
+#: stopped the rise at :data:`MIN_FRACTION` (Crystal).
 WARM_FRAMES = 2
 #: Timed frames, at three fractions at least, before the fit decides.
 FIT_SAMPLES = 4
@@ -51,9 +65,8 @@ FIT_SAMPLES = 4
 NOISE = 1.15
 #: Frames timed at the fraction in use after a resize.
 RESIZE_FRAMES = 4
-#: Opacity reached when the rise stops; the rest of the way takes FADE_TAIL s.
-MEASURE_OPACITY = 0.85
-FADE_TAIL = 0.3
+#: Seconds a new background takes to appear from its backdrop, once measured.
+FADE_IN = 1.5
 #: Seconds to ease from one fraction to another after a resize.
 EASE = 0.5
 #: Frames given up on when the GPU's end cannot be told: keep the fraction.
@@ -103,10 +116,12 @@ class ScaleCalibration:
         self._current = 1.0              # rendered while measuring
         self._measuring = False
         self._frames = 0
+        self._timed = 0
         self._samples: list = []
+        self._confirming = False
+        self._confirm_left = 0
         self._ease: "tuple[float, float, float] | None" = None   # from, to, t0
         self._done_at: "float | None" = None
-        self._done_opacity = 1.0
         self._settle_at: "float | None" = None   # when to time the fraction in use
         self._settle_left = 0
         self._settling = False
@@ -115,6 +130,7 @@ class ScaleCalibration:
         """A new background: measure it before showing it (:attr:`pending`)."""
         self.key = None
         self._measuring = False
+        self._confirming = False
         self._ease = None
         self._done_at = None
         self._settle_at = None
@@ -144,18 +160,23 @@ class ScaleCalibration:
                 self._settle_at, self._ease = None, None
                 self.fade_in, self._settling = False, True
                 self._measuring, self._frames, self._samples = True, 0, []
+                self._timed = 0
                 self._current = self.factor
             return
-        self._settle_at, self._settling = None, False
+        self._settle_at, self._settling, self._confirming = None, False, False
         if not adaptive:
-            self.key, self.fade_in = key, False
-            self._measuring, self._ease, self._done_at = False, None, None
+            # Not measured, drawn whole - and a new one still appears from its
+            # backdrop, from now; a new size shows it at once.
+            self.key, self.fade_in = key, fade_in
+            self._measuring, self._ease = False, None
+            self._done_at = now if fade_in else None
             self.factor = self._current = 1.0
             self.model = None
             return
         start = self.fraction(now)
         self.key, self.fade_in = key, fade_in
         self._measuring, self._frames, self._samples = True, 0, []
+        self._timed = 0
         self._ease, self._done_at = None, None
         self._current = MIN_FRACTION if fade_in else start
         self._settle_left = SETTLE_ROUNDS
@@ -174,9 +195,10 @@ class ScaleCalibration:
         """Measure the current key over again (the times so far could not be
         trusted - a backend changing how it times frames)."""
         if self._measuring:
-            self._frames, self._samples = 0, []
-            if self.fade_in:
+            self._frames, self._timed, self._samples = 0, 0, []
+            if self.fade_in and not self._settling:
                 self._current = MIN_FRACTION
+                self._confirming = False
 
     def fraction(self, now: float) -> float:
         """The fraction to render this frame."""
@@ -202,23 +224,40 @@ class ScaleCalibration:
             return False
         self._frames += 1
         self.allowed = self.budget * 1000.0 / max(1.0, rate)
-        if ms is None or self._frames <= WARM_FRAMES:
+        if ms is not None:
+            self._timed += 1
+        if ms is None or self._timed <= WARM_FRAMES:
             if not self._samples and self._frames >= GIVE_UP_FRAMES:
                 self._settle_left = 0
+                self._confirming = False
                 return self._decide(self._current, now)
             return False                  # nothing new to go by
-        self._samples.append((self._current if fraction is None else fraction, ms))
-        if self._settling:
+        if fraction is None:
+            fraction = self._current
+        if self._settling or self._confirming:
+            if abs(fraction - self._current) > 1e-3:
+                return False              # a frame from before (times come back late)
+            self._samples.append((fraction, ms))
             if len(self._samples) < RESIZE_FRAMES:
                 return False
+            base = self._current
             med = statistics.median(ms for _, ms in self._samples)
-            self.model = (0.0, med / max(self.factor ** 2, 1e-6))
-            factor = self.factor * (self.allowed / max(med, 0.1)) ** 0.5
-            factor = max(self.factor - SETTLE_MOVE, min(self.factor + SETTLE_MOVE, factor))
+            self.model = (0.0, med / max(base ** 2, 1e-6))
+            factor = base * (self.allowed / max(med, 0.1)) ** 0.5
+            factor = max(base - SETTLE_MOVE, min(base + SETTLE_MOVE, factor))
             factor = max(MIN_FRACTION, min(1.0, factor))
-            if abs(factor - self.factor) < STEP / 2:
+            still = abs(factor - base) < STEP / 2
+            if self._confirming:
+                self._confirm_left -= 1
+                if not still and self._confirm_left > 0:
+                    self._current, self._samples, self._frames = factor, [], 0
+                    return False
+                self._confirming = False
+                self._current = factor        # hidden still: nothing to ease from
+            elif still:
                 self._settle_left = 0
             return self._decide(factor, now)
+        self._samples.append((fraction, ms))
         a, b = self.model = fit(self._samples)
         if not self.fade_in:
             if len(self._samples) >= RESIZE_FRAMES:
@@ -233,19 +272,24 @@ class ScaleCalibration:
             recent = statistics.median(ms for _, ms in self._samples[-2:])
             if recent > self.allowed * NOISE:
                 done = [f for f, ms in self._samples if ms <= self.allowed]
-                return self._decide(max(done) if done else MIN_FRACTION, now)
+                return self._confirm(max(done) if done else MIN_FRACTION, now)
             if self._current >= 1.0:
-                return self._decide(1.0, now)
+                return self._confirm(1.0, now)
             self._current = nxt
             return False
         if a + b * nxt * nxt > self.allowed or self._current >= 1.0:
             # The fit's answer, at most a step past what was drawn (eased to).
-            return self._decide(min(nxt, solve(a, b, self.allowed)), now)
+            return self._confirm(min(nxt, solve(a, b, self.allowed)), now)
         self._current = nxt
         return False
 
+    def _confirm(self, factor: float, now: float) -> bool:
+        """The rise's answer, timed again before the scene is shown."""
+        self._confirming, self._confirm_left = True, SETTLE_ROUNDS
+        self._current, self._samples, self._frames = factor, [], 0
+        return False
+
     def _decide(self, factor: float, now: float) -> bool:
-        self._done_opacity = self.opacity(now)
         start = self._current
         self._measuring = False
         self.factor = factor
@@ -259,15 +303,20 @@ class ScaleCalibration:
         return True
 
     def opacity(self, now: float) -> float:
-        """How much of the scene to show over its backdrop."""
+        """How much of the scene to show over its backdrop: none while a new
+        one is measured, then rising to all of it over :data:`FADE_IN`."""
         if self.pending:
             return 0.0
         if not self.fade_in:
             return 1.0
         if self._measuring:
-            rise = (self._current - MIN_FRACTION) / (1.0 - MIN_FRACTION)
-            return MEASURE_OPACITY * min(1.0, 0.15 + 0.85 * rise) if self._frames > WARM_FRAMES else 0.0
+            return 0.0
         if self._done_at is None:
             return 1.0
-        t = min(1.0, (now - self._done_at) / FADE_TAIL)
-        return self._done_opacity + (1.0 - self._done_opacity) * t
+        t = min(1.0, (now - self._done_at) / FADE_IN)
+        return t * t * (3.0 - 2.0 * t)
+
+    def appearing(self, now: float) -> bool:
+        """A new scene still fading in: its frames must keep coming."""
+        return (self.fade_in and not self._measuring and self._done_at is not None
+                and now - self._done_at < FADE_IN)

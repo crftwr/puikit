@@ -23,7 +23,7 @@ from .capability import (
 from .easing import EASINGS, Easing, resolve as resolve_easing
 from .event import Event, EventType
 from .font import Font, FontSlant, FontWeight
-from .background import Pass, Shader, ShaderTexture, Target, Wallpaper
+from .background import Pass, Scene, SceneFrame, Shader, ShaderTexture, Target, Wallpaper
 from .layout import HSplit, Item, VSplit
 from .menu import SEPARATOR, Menu, MenuItem, MenuSeparator
 from .panel import TOP_LEVEL, DrawContext, LayerGroup, Panel, Rect
@@ -43,6 +43,8 @@ __all__ = [
     "DeviceScreen",
     "MainWindowHandle",
     "Pass",
+    "Scene",
+    "SceneFrame",
     "Shader",
     "ShaderTexture",
     "Target",

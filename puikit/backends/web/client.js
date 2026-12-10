@@ -143,12 +143,15 @@
         shutdown();
         break;
       case "background":
-        if (msg.kind === "shader" || msg.kind === "graph") bg.setShader(msg);
+        if (msg.kind === "shader" || msg.kind === "graph" || msg.kind === "rgraph") bg.setShader(msg);
         else bg.clear();
         break;
       case "foreground":
-        if (msg.kind === "shader" || msg.kind === "graph") fg.setShader(msg);
+        if (msg.kind === "shader" || msg.kind === "graph" || msg.kind === "rgraph") fg.setShader(msg);
         else fg.clear();
+        break;
+      case "scene_params":
+        (msg.layer === "foreground" ? fg : bg).setParams(msg);
         break;
       case "budget":
         bg.setBudget(msg.background);
@@ -1036,12 +1039,554 @@
     };
   }
 
+  // A Scene(graph=) (puikit.gpu.graph, layer 2): the graph as data
+  // (puikit/gpu/_wire.py) - each pipeline's stages already GLSL ES 3.00,
+  // what they bind by name, each uniform block's constants packed and where
+  // its built-ins and parameters go - run here with nothing compiled but the
+  // shaders. Every pass renders into a texture, the screen pass into one of
+  // the frame's size; a composite pass then draws that frame onto the canvas,
+  // upside down (the stages negate y, so rows land as on Metal and Direct3D:
+  // row 0 at the top, v = 0 - shaderc's ESSL), times the opacity and the
+  // fade, over the backdrop as a background. Parameters ease here
+  // (setParams), as ParamState does in Python.
+
+  const RG_FORMATS = {
+    "rgba8unorm": ["RGBA8", "RGBA", "UNSIGNED_BYTE"],
+    "bgra8unorm": ["RGBA8", "RGBA", "UNSIGNED_BYTE"],
+    "rgba8unorm-srgb": ["SRGB8_ALPHA8", "RGBA", "UNSIGNED_BYTE"],
+    "bgra8unorm-srgb": ["SRGB8_ALPHA8", "RGBA", "UNSIGNED_BYTE"],
+    "r8unorm": ["R8", "RED", "UNSIGNED_BYTE"],
+    "rg8unorm": ["RG8", "RG", "UNSIGNED_BYTE"],
+    "r16float": ["R16F", "RED", "HALF_FLOAT", 16],
+    "rg16float": ["RG16F", "RG", "HALF_FLOAT", 16],
+    "rgba16float": ["RGBA16F", "RGBA", "HALF_FLOAT", 16],
+    "r32float": ["R32F", "RED", "FLOAT", 32],
+    "rg32float": ["RG32F", "RG", "FLOAT", 32],
+    "rgba32float": ["RGBA32F", "RGBA", "FLOAT", 32],
+    "depth32float": ["DEPTH_COMPONENT32F", "DEPTH_COMPONENT", "FLOAT"],
+  };
+  // Vertex formats: [GL type, normalized, integer].
+  const RG_VERTEX = {
+    float32: ["FLOAT", false, false], float16: ["HALF_FLOAT", false, false],
+    unorm8: ["UNSIGNED_BYTE", true, false], snorm8: ["BYTE", true, false],
+    unorm16: ["UNSIGNED_SHORT", true, false], snorm16: ["SHORT", true, false],
+    uint8: ["UNSIGNED_BYTE", false, true], sint8: ["BYTE", false, true],
+    uint16: ["UNSIGNED_SHORT", false, true], sint16: ["SHORT", false, true],
+    uint32: ["UNSIGNED_INT", false, true], sint32: ["INT", false, true],
+  };
+  const RG_TOPOLOGY = { "point-list": "POINTS", "line-list": "LINES", "line-strip": "LINE_STRIP",
+    "triangle-list": "TRIANGLES", "triangle-strip": "TRIANGLE_STRIP" };
+  const RG_COMPARE = { never: "NEVER", less: "LESS", equal: "EQUAL", "less-equal": "LEQUAL",
+    greater: "GREATER", "not-equal": "NOTEQUAL", "greater-equal": "GEQUAL", always: "ALWAYS" };
+  const RG_FACTOR = { zero: "ZERO", one: "ONE", src: "SRC_COLOR", "one-minus-src": "ONE_MINUS_SRC_COLOR",
+    "src-alpha": "SRC_ALPHA", "one-minus-src-alpha": "ONE_MINUS_SRC_ALPHA", dst: "DST_COLOR",
+    "one-minus-dst": "ONE_MINUS_DST_COLOR", "dst-alpha": "DST_ALPHA",
+    "one-minus-dst-alpha": "ONE_MINUS_DST_ALPHA" };
+  const RG_OP = { add: "FUNC_ADD", subtract: "FUNC_SUBTRACT", "reverse-subtract": "FUNC_REVERSE_SUBTRACT",
+    min: "MIN", max: "MAX" };
+  const RG_ADDRESS = { "clamp-to-edge": "CLAMP_TO_EDGE", repeat: "REPEAT", "mirror-repeat": "MIRRORED_REPEAT" };
+  const RG_COMPONENTS = { float: 1, int: 1, vec2: 2, vec3: 3, vec4: 4, color: 4, mat4: 16 };
+
+  function b64bytes(s) {
+    const bin = atob(s), out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function srgbToLinear(c) { return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+
+  // puikit.gpu.graph.ParamState: targets set at event rate, approached each
+  // frame by their smooth (seconds, exponential); int and mat4 jump.
+  function makeParamState(params, values) {
+    const defs = {}, current = {}, target = {}, tau = {};
+    let last = null, version = 0;
+    for (const p of params) { defs[p.name] = p; current[p.name] = p.default; target[p.name] = p.default; }
+    const smoothable = (p) => p.type !== "int" && p.type !== "mat4";
+    const same = (a, b) => (Array.isArray(a) ? a.every((v, i) => v === b[i]) : a === b);
+    const state = {
+      get version() { return version; },
+      get settled() { return Object.keys(tau).length === 0; },
+      set(vals, transition) {
+        for (const name in vals) {
+          const p = defs[name];
+          if (!p) continue;
+          const v = vals[name];
+          const t = transition == null ? p.smooth : Math.max(0, transition);
+          target[name] = v;
+          if (t <= 0 || !smoothable(p)) {
+            delete tau[name];
+            if (!same(current[name], v)) { current[name] = v; version++; }
+          } else tau[name] = t;
+        }
+      },
+      jump() {
+        const names = Object.keys(tau);
+        if (!names.length) return;
+        for (const n of names) { current[n] = target[n]; delete tau[n]; }
+        version++;
+      },
+      step(now) {
+        const dt = last === null ? 0 : Math.max(0, Math.min(0.25, now - last));
+        last = now;
+        for (const name of Object.keys(tau)) {
+          const k = dt > 0 ? 1 - Math.exp(-dt / tau[name]) : 0;
+          const cur = current[name], goal = target[name];
+          let next, done;
+          if (Array.isArray(goal)) {
+            next = goal.map((g, i) => cur[i] + (g - cur[i]) * k);
+            done = next.every((c, i) => Math.abs(goal[i] - c) <= 1e-4 * Math.max(1, Math.abs(goal[i])));
+          } else {
+            next = cur + (goal - cur) * k;
+            done = Math.abs(goal - next) <= 1e-4 * Math.max(1, Math.abs(goal));
+          }
+          current[name] = done ? goal : next;
+          if (done) delete tau[name];
+          if (k > 0) version++;
+        }
+      },
+      // What a block gets: a colour linear 0..1 (sRGB 0-255 as declared).
+      value(name) {
+        const p = defs[name], v = current[name];
+        if (p.type === "color") {
+          return [srgbToLinear(v[0] / 255), srgbToLinear(v[1] / 255), srgbToLinear(v[2] / 255), v[3] / 255];
+        }
+        return v;
+      },
+      count(name) { return Math.max(0, Math.round(current[name])); },
+    };
+    state.set(values || {}, 0);
+    return state;
+  }
+
+  const RG_COMPOSITE_VERT = "#version 300 es\nvoid main(){ vec2 p = vec2(float((gl_VertexID << 1) & 2)," +
+    " float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }";
+  // The frame (row 0 at its top) into the canvas's bottom-left w x h, times
+  // params.x: premultiplied as a foreground (params.y 1), over the backdrop
+  // as a background - _metal_scene.COMPOSITE's rule.
+  const RG_COMPOSITE_FRAG = `#version 300 es
+precision highp float;
+uniform highp sampler2D frame;
+uniform vec4 backdrop;
+uniform vec4 params;
+out vec4 color;
+void main() {
+  ivec2 size = textureSize(frame, 0);
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  if (p.x >= size.x || p.y >= size.y) { color = vec4(0.0); return; }
+  vec4 c = texelFetch(frame, ivec2(p.x, size.y - 1 - p.y), 0) * params.x;
+  color = params.y > 0.5 ? c : vec4(backdrop.rgb * (1.0 - c.a) + c.rgb, 1.0);
+}`;
+
+  function makeRenderGraph(gl, wire, transparent) {
+    const fail = (why) => { console.warn("PuiKit render graph not drawn:", why); return null; };
+    if (wire.version !== 1) return fail("message version " + wire.version);
+    const extFloat = !!gl.getExtension("EXT_color_buffer_float");
+    const extHalf = extFloat || !!gl.getExtension("EXT_color_buffer_half_float");
+    gl.getExtension("OES_texture_float_linear");
+    const renderable = (fmt) => {
+      const bits = RG_FORMATS[fmt] && RG_FORMATS[fmt][3];
+      return !bits || (bits === 16 ? extHalf : extFloat);
+    };
+    // Targets: a format this GL cannot render to takes its fallback, and the
+    // pipelines then are the ones made with PUIKIT_FALLBACK_<name> defined.
+    let fallback = false;
+    const texSpecs = {};
+    for (const t of wire.textures) {
+      const spec = Object.assign({}, t);
+      if (t.kind === "target" && !renderable(t.format)) {
+        if (!t.fallback) return fail("this browser cannot render to " + t.format + " (" + t.name + ")");
+        spec.format = t.fallback;
+        fallback = true;
+      }
+      if (!RG_FORMATS[spec.format]) return fail("format " + spec.format);
+      texSpecs[t.name] = spec;
+    }
+
+    const programs = {};
+    const dropAll = () => Object.values(programs).forEach((p) => gl.deleteProgram(p.id));
+    for (const pl of wire.pipelines) {
+      const src = fallback && pl.fallback ? pl.fallback : pl;
+      const id = glLink(gl, src.vertex, src.fragment, "render graph pipeline " + pl.name);
+      if (!id) { dropAll(); return null; }
+      gl.useProgram(id);
+      for (const binding in pl.blocks) {
+        const idx = gl.getUniformBlockIndex(id, pl.blocks[binding]);
+        if (idx !== gl.INVALID_INDEX) gl.uniformBlockBinding(id, idx, Number(binding));
+      }
+      for (const binding in pl.textures) {
+        const loc = gl.getUniformLocation(id, pl.textures[binding]);
+        if (loc) gl.uniform1i(loc, Number(binding));
+      }
+      const base = gl.getUniformLocation(id, "SPIRV_Cross_BaseInstance");
+      if (base) gl.uniform1i(base, 0);
+      programs[pl.name] = { id, pl };
+    }
+    const composite = glLink(gl, RG_COMPOSITE_VERT, RG_COMPOSITE_FRAG, "render graph composite");
+    if (!composite) { dropAll(); return null; }
+    const compLoc = { frame: gl.getUniformLocation(composite, "frame"),
+      backdrop: gl.getUniformLocation(composite, "backdrop"), params: gl.getUniformLocation(composite, "params") };
+
+    const params = makeParamState(wire.params, wire.values);
+    const samplers = {};
+    for (const s of wire.samplers) {
+      const id = gl.createSampler();
+      const lin = s.filter === "linear";
+      const mip = s.mipmap_filter;
+      gl.samplerParameteri(id, gl.TEXTURE_MAG_FILTER, lin ? gl.LINEAR : gl.NEAREST);
+      gl.samplerParameteri(id, gl.TEXTURE_MIN_FILTER, mip === "none" ? (lin ? gl.LINEAR : gl.NEAREST)
+        : lin ? (mip === "linear" ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR_MIPMAP_NEAREST)
+          : (mip === "linear" ? gl.NEAREST_MIPMAP_LINEAR : gl.NEAREST_MIPMAP_NEAREST));
+      const a = s.address;
+      gl.samplerParameteri(id, gl.TEXTURE_WRAP_S, gl[RG_ADDRESS[a[0]] || "CLAMP_TO_EDGE"]);
+      gl.samplerParameteri(id, gl.TEXTURE_WRAP_T, gl[RG_ADDRESS[a[1]] || "CLAMP_TO_EDGE"]);
+      gl.samplerParameteri(id, gl.TEXTURE_WRAP_R, gl[RG_ADDRESS[a[2]] || "CLAMP_TO_EDGE"]);
+      samplers[s.name] = id;
+    }
+
+    // What arrives by URL (buffers, images) is waited for; until all is in,
+    // a frame is the bare clear.
+    let pending = 0, failed = false, onReady = null, dead = false;
+    const arrived = () => { if (--pending === 0 && !failed && onReady) onReady(); };
+    const lost = (what, e) => { console.warn("PuiKit render graph: " + what + " not read:", e); failed = true; };
+    const fetchBytes = (url) => fetch(url).then((r) => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+      .then((b) => new Uint8Array(b));
+
+    const buffers = {};
+    for (const b of wire.buffers) {
+      const kind = b.usage === "index" ? gl.ELEMENT_ARRAY_BUFFER
+        : b.usage === "uniform" ? gl.UNIFORM_BUFFER : gl.ARRAY_BUFFER;
+      const entry = buffers[b.name] = { id: gl.createBuffer(), kind, b };
+      const upload = (bytes) => {
+        if (dead) return;
+        if (kind === gl.ELEMENT_ARRAY_BUFFER) gl.bindVertexArray(null);
+        gl.bindBuffer(kind, entry.id);
+        gl.bufferData(kind, bytes, gl.STATIC_DRAW);
+        gl.bindBuffer(kind, null);
+      };
+      if (b.url) { pending++; fetchBytes(b.url).then((x) => { upload(x); arrived(); }).catch((e) => lost(b.name, e)); }
+      else upload(b64bytes(b.data));
+    }
+
+    const textures = {};   // name -> { tex, kind, w, h, d, levels, spec }
+    function makeTexture(spec, w, h, d) {
+      const f = RG_FORMATS[spec.format];
+      const is3d = d > 1;
+      const kind = is3d ? gl.TEXTURE_3D : gl.TEXTURE_2D;
+      const levels = spec.mip_levels === "full"
+        ? Math.floor(Math.log2(Math.max(w, h))) + 1 : Math.max(1, spec.mip_levels || 1);
+      const tex = gl.createTexture();
+      gl.bindTexture(kind, tex);
+      if (is3d) gl.texStorage3D(kind, levels, gl[f[0]], w, h, d);
+      else gl.texStorage2D(kind, levels, gl[f[0]], w, h);
+      // Unsampled by a sampler object (the composite), still complete.
+      gl.texParameteri(kind, gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+      gl.texParameteri(kind, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.bindTexture(kind, null);
+      return { tex, kind, w, h, d, levels, spec };
+    }
+    function uploadImage(spec, source, w, h) {
+      if (dead) return;
+      const t = makeTexture(spec, w, h, 1);
+      const f = RG_FORMATS[spec.format];
+      gl.bindTexture(gl.TEXTURE_2D, t.tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      if (source instanceof Uint8Array) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl[f[1]], gl[f[2]], source);
+      else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl[f[1]], gl[f[2]], source);
+      if (t.levels > 1) gl.generateMipmap(gl.TEXTURE_2D);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      textures[spec.name] = t;
+    }
+    const decode = (blob) => createImageBitmap(blob, {
+      colorSpaceConversion: "none", premultiplyAlpha: "none", imageOrientation: "none" });
+    for (const t of wire.textures) {
+      const spec = texSpecs[t.name];
+      if (t.kind === "target") {
+        if (t.size !== "screen") {
+          const [w, h, d] = t.size;
+          textures[t.name] = makeTexture(spec, w, h, d || 1);
+        }
+        continue;
+      }
+      if (t.width) {          // raw rows, top first
+        if (t.url) {
+          pending++;
+          fetchBytes(t.url).then((x) => { uploadImage(spec, x, t.width, t.height); arrived(); })
+            .catch((e) => lost(t.name, e));
+        } else uploadImage(spec, b64bytes(t.data), t.width, t.height);
+        continue;
+      }
+      pending++;
+      const blob = t.url ? fetch(t.url).then((r) => { if (!r.ok) throw new Error(r.status); return r.blob(); })
+        : Promise.resolve(new Blob([b64bytes(t.file)]));
+      blob.then(decode).then((bmp) => { uploadImage(spec, bmp, bmp.width, bmp.height); bmp.close(); arrived(); })
+        .catch((e) => lost(t.name, e));
+    }
+
+    // Per draw: its vertex array, and a uniform buffer for each Block with
+    // the block's bytes (constants in) to write the per-frame fields over.
+    const draws = [];
+    for (const ps of wire.passes) {
+      for (const d of ps.draws) {
+        const prog = programs[d.pipeline];
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        prog.pl.buffers.forEach((layout, slot) => {
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffers[d.vertex_buffers[slot]].id);
+          for (const [loc, fmt, offset] of layout.attributes) {
+            const m = /^([a-z]+\d+)(?:x(\d))?$/.exec(fmt);
+            const [type, norm, integer] = RG_VERTEX[m[1]];
+            const n = m[2] ? Number(m[2]) : 1;
+            gl.enableVertexAttribArray(loc);
+            if (integer) gl.vertexAttribIPointer(loc, n, gl[type], layout.stride, offset);
+            else gl.vertexAttribPointer(loc, n, gl[type], norm, layout.stride, offset);
+            gl.vertexAttribDivisor(loc, layout.step === "instance" ? 1 : 0);
+          }
+        });
+        if (d.index_buffer) gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffers[d.index_buffer].id);
+        gl.bindVertexArray(null);
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        const blocks = [];
+        for (const binding in d.bindings) {
+          const v = d.bindings[binding];
+          if (v.block === undefined) continue;
+          const bytes = b64bytes(v.block);
+          const ubo = gl.createBuffer();
+          gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+          gl.bufferData(gl.UNIFORM_BUFFER, bytes.byteLength, gl.DYNAMIC_DRAW);
+          blocks.push({ binding: Number(binding), ubo, bytes, view: new DataView(bytes.buffer), fields: v.fields });
+        }
+        gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+        d._rt = { prog, vao, blocks };
+        draws.push(d._rt);
+      }
+    }
+
+    const fbo = gl.createFramebuffer();
+    let screen = null, screenW = 0, screenH = 0, attached = 0;
+    const baked = new Map();
+    const clearColor = (c, u) => (c === "clear" ? (transparent ? [0, 0, 0, 0] : u.backdrop) : c);
+
+    function fitScreen(w, h) {
+      if (w === screenW && h === screenH && screen) return;
+      screenW = w; screenH = h;
+      if (screen) gl.deleteTexture(screen.tex);
+      screen = makeTexture({ format: "rgba8unorm", mip_levels: 1 }, w, h, 1);
+      for (const t of wire.textures) {
+        if (t.kind !== "target" || t.size !== "screen") continue;
+        if (textures[t.name]) gl.deleteTexture(textures[t.name].tex);
+        textures[t.name] = makeTexture(texSpecs[t.name],
+          Math.max(1, Math.floor(w * t.scale)), Math.max(1, Math.floor(h * t.scale)), 1);
+      }
+    }
+
+    const texOf = (name) => (name === wire.screen ? screen : textures[name]);
+
+    function builtin(name, u, size, z) {
+      switch (name) {
+        case "time": return u.time;
+        case "frame": return u.frame;
+        case "resolution": return [screenW, screenH];
+        case "aspect": return screenW / Math.max(1, screenH);
+        case "pixel_scale": return u.pixelScale;
+        case "seed": return u.seed;
+        case "seed_prev": return u.seedPrev;
+        case "seed_mix": return u.seedMix;
+        case "slice": return z;
+        case "target_size": return size;
+        case "opacity": return u.opacity;
+      }
+      return 0;
+    }
+
+    function writeField(view, [offset, kind, count, stride, source], u, size, z) {
+      let v = source[0] === "param" ? params.value(source[1]) : builtin(source[1], u, size, z);
+      if (!Array.isArray(v)) v = [v];
+      for (let i = 0; i < count; i++) {
+        const at = stride ? offset + Math.floor(i / 4) * stride + (i % 4) * 4 : offset + i * 4;
+        const x = v[i] || 0;
+        if (kind === "f") view.setFloat32(at, x, true);
+        else if (kind === "i") view.setInt32(at, Math.round(x), true);
+        else view.setUint32(at, Math.max(0, Math.round(x)), true);
+      }
+    }
+
+    function setState(pl) {
+      const blend = pl.targets[0] && pl.targets[0].blend;
+      if (blend) {
+        gl.enable(gl.BLEND);
+        const [co, cs, cd] = blend.color, [ao, as, ad] = blend.alpha;
+        gl.blendEquationSeparate(gl[RG_OP[co]], gl[RG_OP[ao]]);
+        gl.blendFuncSeparate(gl[RG_FACTOR[cs]], gl[RG_FACTOR[cd]], gl[RG_FACTOR[as]], gl[RG_FACTOR[ad]]);
+      } else gl.disable(gl.BLEND);
+      const prim = pl.primitive;
+      if (prim.cull === "none") gl.disable(gl.CULL_FACE);
+      else { gl.enable(gl.CULL_FACE); gl.cullFace(prim.cull === "front" ? gl.FRONT : gl.BACK); }
+      // y is negated in the stages, which turns the winding over.
+      gl.frontFace(prim.front === "ccw" ? gl.CW : gl.CCW);
+      const ds = pl.depth_stencil;
+      if (ds) {
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl[RG_COMPARE[ds.compare]]);
+        gl.depthMask(!!ds.write);
+      } else gl.disable(gl.DEPTH_TEST);
+    }
+
+    function runPass(ps, u) {
+      const first = texOf(ps.color[0].target);
+      const slices = ps.slices ? first.d : 1;
+      for (let z = 0; z < slices; z++) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        ps.color.forEach((c, i) => {
+          const t = texOf(c.target);
+          const slice = ps.slices && i === 0 ? z : c.slice;
+          if (t.d > 1) gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, t.tex, c.level, slice);
+          else gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t.tex, c.level);
+        });
+        for (let i = ps.color.length; i < attached; i++) {
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, null, 0);
+        }
+        attached = ps.color.length;
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D,
+          ps.depth ? textures[ps.depth.target].tex : null, 0);
+        gl.drawBuffers(ps.color.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+        const level = ps.color[0].level;
+        const vw = Math.max(1, first.w >> level), vh = Math.max(1, first.h >> level);
+        gl.viewport(0, 0, vw, vh);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.colorMask(true, true, true, true);
+        ps.color.forEach((c, i) => {
+          if (c.load === "clear") gl.clearBufferfv(gl.COLOR, i, clearColor(c.clear, u));
+        });
+        if (ps.depth && ps.depth.load === "clear") {
+          gl.depthMask(true);
+          gl.clearBufferfv(gl.DEPTH, 0, [ps.depth.clear]);
+        }
+        const size = [vw, vh, first.d];
+        for (const d of ps.draws) {
+          const rt = d._rt, pl = rt.prog.pl;
+          gl.useProgram(rt.prog.id);
+          setState(pl);
+          gl.bindVertexArray(rt.vao);
+          for (const b of rt.blocks) {
+            for (const f of b.fields) writeField(b.view, f, u, size, z);
+            gl.bindBuffer(gl.UNIFORM_BUFFER, b.ubo);
+            gl.bufferSubData(gl.UNIFORM_BUFFER, 0, b.bytes);
+            gl.bindBufferBase(gl.UNIFORM_BUFFER, b.binding, b.ubo);
+          }
+          for (const binding in d.bindings) {
+            const v = d.bindings[binding], n = Number(binding);
+            if (v.texture !== undefined) {
+              const t = texOf(v.texture);
+              gl.activeTexture(gl.TEXTURE0 + n);
+              gl.bindTexture(t.kind, t.tex);
+              gl.bindSampler(n, samplers[v.sampler]);
+            } else if (v.buffer !== undefined) {
+              gl.bindBufferBase(gl.UNIFORM_BUFFER, n, buffers[v.buffer].id);
+            }
+          }
+          const count = Array.isArray(d.count) ? params.count(d.count[1]) : d.count;
+          const instances = Array.isArray(d.instances) ? params.count(d.instances[1]) : d.instances;
+          const mode = gl[RG_TOPOLOGY[pl.primitive.topology]];
+          if (count > 0 && instances > 0) {
+            if (d.index_buffer) {
+              const big = buffers[d.index_buffer].b.index_format === "uint32";
+              gl.drawElementsInstanced(mode, count, big ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
+                d.first * (big ? 4 : 2), instances);
+            } else gl.drawArraysInstanced(mode, d.first, count, instances);
+          }
+          for (const binding in d.bindings) {
+            const v = d.bindings[binding], n = Number(binding);
+            if (v.texture !== undefined) {
+              gl.activeTexture(gl.TEXTURE0 + n);
+              gl.bindTexture(gl.TEXTURE_2D, null);
+              gl.bindTexture(gl.TEXTURE_3D, null);
+              gl.bindSampler(n, null);
+            }
+          }
+        }
+      }
+      gl.bindVertexArray(null);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+
+    function resetState() {
+      gl.disable(gl.BLEND);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(true);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
+    let frameNo = 0;
+    return {
+      set onReady(f) { onReady = f; },
+      get ready() { return !failed && pending === 0; },
+      get settled() { return params.settled; },
+      params,
+      setParams(values, transition, jump) {
+        params.set(values, transition);
+        if (jump) params.jump();
+      },
+      draw(w, h, u, buf, fraction = 1) {
+        params.step(performance.now() / 1000);
+        if (failed || pending > 0) {
+          resetState();
+          gl.viewport(0, 0, w, h);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          return;
+        }
+        const sw = Math.max(1, Math.round(w * fraction)), sh = Math.max(1, Math.round(h * fraction));
+        fitScreen(sw, sh);
+        const frame = Object.assign({ frame: frameNo++ }, u);
+        const version = params.version;
+        wire.passes.forEach((ps, i) => {
+          if (ps.when === "frame") return;
+          const ran = baked.get(i);
+          if (ran === undefined || (ps.when === "change" && ran !== version)) {
+            runPass(ps, frame);
+            baked.set(i, version);
+          }
+        });
+        for (const ps of wire.passes) if (ps.when === "frame") runPass(ps, frame);
+        resetState();
+        gl.viewport(0, 0, w, h);
+        gl.useProgram(composite);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, screen.tex);
+        gl.uniform1i(compLoc.frame, 0);
+        gl.uniform4fv(compLoc.backdrop, u.backdrop);
+        // A graph that answers its opacity itself is put over the backdrop whole.
+        gl.uniform4f(compLoc.params, wire.opacity === "scene" ? 1 : u.opacity,
+          transparent ? 1 : 0, 0, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      },
+      release() {
+        dead = true;
+        dropAll();
+        gl.deleteProgram(composite);
+        Object.values(samplers).forEach((s) => gl.deleteSampler(s));
+        Object.values(buffers).forEach((b) => gl.deleteBuffer(b.id));
+        Object.values(textures).forEach((t) => gl.deleteTexture(t.tex));
+        if (screen) gl.deleteTexture(screen.tex);
+        for (const d of draws) {
+          gl.deleteVertexArray(d.vao);
+          d.blocks.forEach((b) => gl.deleteBuffer(b.ubo));
+        }
+        gl.deleteFramebuffer(fbo);
+      },
+    };
+  }
+
   // How finely to render the shader background here, measured and changed
   // without steps: puikit/backends/_render_scale.py, ported (the same
   // constants and rule). The canvas keeps the scene's own scale; a frame draws
   // a fraction of it, shown stretched (bg.draw), so nothing is rebuilt.
   const RS = { BUDGET: 0.25, MIN: 0.3, STEP: 0.05, WARM: 2, FIT: 4, NOISE: 1.15, RESIZE: 4,
-    OPACITY: 0.85, TAIL: 0.3, EASE: 0.5, GIVE_UP: 40 };
+    FADE_IN: 1.5, EASE: 0.5, GIVE_UP: 40, ROUNDS: 3, MOVE: 0.15 };
   function rsFit(samples) {
     const xs = samples.map(([f]) => f * f), ys = samples.map(([, ms]) => ms);
     const mx = xs.reduce((a, b) => a + b, 0) / xs.length, my = ys.reduce((a, b) => a + b, 0) / ys.length;
@@ -1057,8 +1602,8 @@
   class ScaleCalibration {
     constructor() { this.budget = RS.BUDGET; this.key = null; this.fadeIn = false; this.factor = 1; this.model = null;
       this.allowed = 0; this.cur = 1; this.measuring = false; this.frames = 0; this.samples = [];
-      this.ease = null; this.doneAt = null; this.doneOpacity = 1; }
-    reset() { this.key = null; this.measuring = false; this.ease = null; this.doneAt = null; }
+      this.ease = null; this.doneAt = null; this.confirming = false; this.confirmLeft = 0; }
+    reset() { this.key = null; this.measuring = false; this.confirming = false; this.ease = null; this.doneAt = null; }
     setBudget(b) {
       b = Math.max(0.01, Math.min(1, +b || RS.BUDGET));
       if (b === this.budget) return;
@@ -1068,9 +1613,10 @@
     get pending() { return this.key === null; }
     begin(key, fadeIn, now, adaptive = true) {
       if (key === this.key) return;
-      if (!adaptive) {   // Shader.adaptive_scale off: not measured, whole, shown at once
-        this.key = key; this.fadeIn = false; this.measuring = false; this.ease = null;
-        this.doneAt = null; this.factor = this.cur = 1; this.model = null;
+      this.confirming = false;
+      if (!adaptive) {   // Shader.adaptive_scale off: not measured, whole, faded in from now
+        this.key = key; this.fadeIn = fadeIn; this.measuring = false; this.ease = null;
+        this.doneAt = fadeIn ? now : null; this.factor = this.cur = 1; this.model = null;
         return;
       }
       const start = this.fraction(now);
@@ -1097,7 +1643,29 @@
         if (!this.samples.length && this.frames >= RS.GIVE_UP) return this.decide(this.cur, now);
         return false;
       }
-      this.samples.push([fraction === undefined ? this.cur : fraction, ms]);
+      if (fraction === undefined) fraction = this.cur;
+      if (this.confirming) {
+        // The rise's answer timed again, still hidden (the GPU woken from idle
+        // by now), and moved by what it costs - as _render_scale's checks.
+        if (Math.abs(fraction - this.cur) > 1e-3) return false;
+        this.samples.push([fraction, ms]);
+        if (this.samples.length < RS.RESIZE) return false;
+        const sorted = this.samples.map(([, m]) => m).sort((x, y) => x - y), n = sorted.length;
+        const med = n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+        const base = this.cur;
+        this.model = [0, med / Math.max(base * base, 1e-6)];
+        let f = base * Math.sqrt(this.allowed / Math.max(med, 0.1));
+        f = Math.max(RS.MIN, Math.min(1, Math.max(base - RS.MOVE, Math.min(base + RS.MOVE, f))));
+        this.confirmLeft -= 1;
+        this.cur = f;
+        if (Math.abs(f - base) >= RS.STEP / 2 && this.confirmLeft > 0) {
+          this.samples = []; this.frames = 0;
+          return false;
+        }
+        this.confirming = false;
+        return this.decide(f, now);
+      }
+      this.samples.push([fraction, ms]);
       const [a, b] = this.model = rsFit(this.samples);
       if (!this.fadeIn) {
         return this.samples.length >= RS.RESIZE ? this.decide(rsSolve(a, b, this.allowed), now) : false;
@@ -1109,35 +1677,40 @@
         const recent = last.length === 2 ? (last[0] + last[1]) / 2 : last[0];
         if (recent > this.allowed * RS.NOISE) {
           const done = this.samples.filter(([, m]) => m <= this.allowed).map(([f]) => f);
-          return this.decide(done.length ? Math.max(...done) : RS.MIN, now);
+          return this.confirm(done.length ? Math.max(...done) : RS.MIN, now);
         }
-        if (this.cur >= 1) return this.decide(1, now);
+        if (this.cur >= 1) return this.confirm(1, now);
         this.cur = nxt;
         return false;
       }
       if (a + b * nxt * nxt > this.allowed || this.cur >= 1)
-        return this.decide(Math.min(nxt, rsSolve(a, b, this.allowed)), now);
+        return this.confirm(Math.min(nxt, rsSolve(a, b, this.allowed)), now);
       this.cur = nxt;
       return false;
     }
+    confirm(factor) {
+      this.confirming = true; this.confirmLeft = RS.ROUNDS;
+      this.cur = factor; this.samples = []; this.frames = 0;
+      return false;
+    }
     decide(factor, now) {
-      this.doneOpacity = this.opacity(now);
       const start = this.cur;
-      this.measuring = false; this.factor = factor; this.doneAt = now;
+      this.measuring = false; this.confirming = false; this.factor = factor; this.doneAt = now;
       if (Math.abs(start - factor) > 1e-3) this.ease = [start, factor, now];
       return true;
     }
+    // Hidden while a new scene is measured (the rise - soft and sharpening -
+    // is never seen), then faded in from the backdrop over FADE_IN.
     opacity(now) {
       if (this.pending) return 0;
       if (!this.fadeIn) return 1;
-      if (this.measuring) {
-        if (this.frames <= RS.WARM) return 0;
-        const rise = (this.cur - RS.MIN) / (1 - RS.MIN);
-        return RS.OPACITY * Math.min(1, 0.15 + 0.85 * rise);
-      }
+      if (this.measuring) return 0;
       if (this.doneAt === null) return 1;
-      const t = Math.min(1, (now - this.doneAt) / RS.TAIL);
-      return this.doneOpacity + (1 - this.doneOpacity) * t;
+      const t = Math.min(1, (now - this.doneAt) / RS.FADE_IN);
+      return t * t * (3 - 2 * t);
+    }
+    appearing(now) {
+      return this.fadeIn && !this.measuring && this.doneAt !== null && now - this.doneAt < RS.FADE_IN;
     }
   }
 
@@ -1188,8 +1761,8 @@
         console.warn("PuiKit: WebGL2 unavailable - no shader background.");
         return; // leave the plain page background
       }
-      if (msg.kind === "graph") {
-        const g = makeGraph(gl, msg);
+      if (msg.kind === "graph" || msg.kind === "rgraph") {
+        const g = msg.kind === "rgraph" ? makeRenderGraph(gl, msg.graph, transparent) : makeGraph(gl, msg);
         if (!g) return; // a broken scene degrades to no background, never throws
         drop();
         graph = g;
@@ -1284,7 +1857,7 @@
       }
       if (graph) {
         graph.draw(w, h, {
-          time: clock, opacity, ink: current.ink, seed, seedPrev,
+          time: clock, opacity, ink: current.ink, backdrop: current.backdrop, seed, seedPrev,
           seedMix: smooth(seedMix), pixelScale: dpr * scale * f,
         }, buf, f);
       } else {
@@ -1326,7 +1899,8 @@
         reseedOwed = false;
       }
       if (seedMix < 1) seedMix = Math.min(1, seedMix + dt / SEED_BLEND_S);
-      const parked = rate <= 0 && fade === fadeTarget;
+      // A render graph's parameters still easing keep it drawing.
+      const parked = rate <= 0 && fade === fadeTarget && !(graph && graph.settled === false);
       // The scale: measured when the scene or the settled size is new.
       const [cw0, ch0] = canvasSize();
       const sizeKey = cw0 + "x" + ch0;
@@ -1357,7 +1931,8 @@
         lastDrawn = now;
         draw(f);
       }
-      if (parked) reseedOwed = true;
+      // A scene still fading in keeps the ticks coming for its opacity.
+      if (parked && !scaleCal.appearing(sec)) reseedOwed = true;
       else rafId = requestAnimationFrame(frame);
     }
 
@@ -1366,6 +1941,13 @@
 
     return {
       setShader, clear,
+      // A render graph's new parameter targets (Backend.set_scene_params):
+      // eased from here, a parked scene drawn until they settle.
+      setParams(msg) {
+        if (!graph || !graph.setParams) return;
+        graph.setParams(msg.values, msg.transition, current && current.reducedMotion);
+        wake();
+      },
       // Its share of the GPU (Backend.set_scene_budget): measured again.
       setBudget(b) { scaleCal.setBudget(b); wake(); },
       // Whether the canvas changed since the last call (the post effect asks).

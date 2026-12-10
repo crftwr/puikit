@@ -21,6 +21,7 @@ from .menu import MenuBar, MenuPopup
 from .message_box import MessageBox, show_message_box
 from .progress_bar import ProgressBar
 from .radio import RadioGroup
+from .scene_view import SceneFrame, SceneView
 from .scroll_bar import ScrollBar
 from .scroll_view import ScrollView
 from .splitter import Splitter
@@ -52,6 +53,8 @@ __all__ = [
     "MessageBox",
     "ProgressBar",
     "RadioGroup",
+    "SceneFrame",
+    "SceneView",
     "ScrollBar",
     "ScrollView",
     "Splitter",

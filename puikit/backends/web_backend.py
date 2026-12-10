@@ -90,6 +90,14 @@ PROFILE_WEB = CapabilityProfile(
         # set_foreground: a scene on a canvas of its own over everything, the
         # post effect's included (client.js fg), cleared to transparent.
         "foreground_shader": True,
+        # Scene(graph=) (puikit.gpu.graph, layer 2) as the background and the
+        # foreground: the graph goes to the client as data (gpu._wire), which
+        # runs it in WebGL2 with no per-frame Python. A Scene's draw (layer 1,
+        # Python every frame) does not run here.
+        "background_scene": True,
+        "foreground_scene": True,
+        "scene_graph": True,
+        "scene_draw": False,
         # A CRT/phosphor post effect is composited over the whole frame by a
         # WebGL pass in the client (see set_post_effect / client.js fx).
         "post_effects": True,
@@ -378,6 +386,13 @@ class WebBackend(Backend):
         # A background scene's textures, by path and by token (_texture_source).
         self._texture_tokens: dict[str, str] = {}
         self._texture_paths: dict[str, str] = {}
+        # A graph scene's buffers and raw images, by token (_blob_source).
+        self._blob_tokens: dict[str, str] = {}
+        self._blobs: dict[str, bytes] = {}
+        # Each graph scene's parameters (set_scene_params) and its message
+        # without them, per layer: a reloaded page is sent the current values.
+        self._scene_state: dict[str, Any] = {}
+        self._scene_wire: dict[str, Any] = {}
         self._pointer_shape: str | None = None
         # Active background (a Shader, or None), and the surface-reveal machinery
         # that lets it show through: fills recorded inside a reveal-exempt
@@ -1197,6 +1212,8 @@ class WebBackend(Backend):
             entry = self._image_sources.get(token)
             if entry is None and token in self._texture_paths:
                 entry = ("path", self._texture_paths[token])
+            if entry is None and token in self._blobs:
+                return self._blobs[token], "application/octet-stream"
         if entry is None:
             return None
         kind, ref = entry
@@ -1232,16 +1249,22 @@ class WebBackend(Backend):
 
     def set_background(self, background: Any) -> None:
         """Install a shader background rendered in WebGL behind the UI canvas, or
-        clear it with ``None`` / a scene with no GLSL. Only the ``Shader`` kind
-        is handled (a scene ships GLSL like it ships HLSL for Windows); anything
-        else clears to solid. A scene of one program goes as that program; one
+        clear it with ``None`` / a scene with no GLSL. A ``Shader`` (it ships
+        GLSL like it ships HLSL for Windows) and a ``Scene(graph=)`` (sent as
+        data, :meth:`_scene_message`) are handled; anything else clears to
+        solid. A scene of one program goes as that program; one
         with passes or textures as its resolved graph (:meth:`_graph_message`),
         translated from its HLSL when it has no GLSL of its own."""
         self._background = background
+        self._adopt_scene("background", background)
         self._send_background()
 
     def _send_background(self) -> None:
         if self._server is None:
+            return
+        scene = self._scene_message("background")
+        if scene is not None:
+            self._server.send(json.dumps(scene))
             return
         graph = self._graph_message()
         if graph is not None:
@@ -1266,8 +1289,10 @@ class WebBackend(Backend):
         its own over the UI and the post effect, cleared to transparent and
         composited premultiplied; it takes no pointer events. The same message
         as a background's, typed ``foreground``."""
-        from ..background import Shader
-        self._foreground = scene if isinstance(scene, Shader) and not scene.is_noop else None
+        from ..background import Scene, Shader
+        self._foreground = (scene if isinstance(scene, (Shader, Scene)) and not scene.is_noop
+                            else None)
+        self._adopt_scene("foreground", self._foreground)
         self._send_foreground()
 
     def set_scene_budget(self, background: float = 0.25, foreground: float = 0.25) -> None:
@@ -1281,6 +1306,10 @@ class WebBackend(Backend):
         if self._server is None:
             return
         scene = self._foreground
+        message = self._scene_message("foreground")
+        if message is not None:
+            self._server.send(json.dumps(message))
+            return
         message = self._build_graph_message(scene, "foreground") if scene is not None else None
         if message is None:
             prog = self._program_of(scene)
@@ -1288,6 +1317,86 @@ class WebBackend(Backend):
                         **self._scene_settings(scene)} if prog is not None
                        else {"type": "foreground", "kind": "none"})
         self._server.send(json.dumps(message))
+
+    # --- Scene(graph=): a render graph run by the client ----------------------
+
+    def _adopt_scene(self, layer: str, scene: Any) -> None:
+        """Note the layer's scene: a new graph scene starts its parameters
+        from its ``params``; anything else forgets them."""
+        from ..background import Scene
+        if (isinstance(scene, Scene) and scene.graph is not None and not scene.is_noop
+                and self.capabilities.supports("scene_graph")):
+            wire = self._scene_wire.get(layer)
+            if wire is None or wire[0] is not scene:
+                from ..gpu.graph import ParamState
+                self._scene_state[layer] = ParamState(scene.graph.params, scene.params)
+                self._scene_wire[layer] = (scene, None)
+            return
+        self._scene_state.pop(layer, None)
+        self._scene_wire.pop(layer, None)
+
+    def _scene_message(self, layer: str) -> "dict | None":
+        """The layer's graph scene as the client's ``rgraph`` message, or None
+        when the layer holds none (or its graph cannot be made: logged once,
+        and the layer then shows nothing)."""
+        entry = self._scene_wire.get(layer)
+        if entry is None:
+            return None
+        scene, wire = entry
+        if wire is None:
+            from ..gpu import GpuError
+            from ..gpu._wire import graph_message
+            try:
+                wire = graph_message(scene.graph, image_source=self._texture_source,
+                                     blob_source=self._blob_source)
+            except (GpuError, OSError) as e:
+                logger.warning("%s scene not drawn: %s", layer, e)
+                wire = False
+            self._scene_wire[layer] = (scene, wire)
+        if wire is False:
+            return {"type": layer, "kind": "none"}
+        state = self._scene_state[layer]
+        values = {k: list(v) if isinstance(v, tuple) else v for k, v in state.target.items()}
+        return {"type": layer, "kind": "rgraph", "graph": {**wire, "values": values},
+                **self._scene_settings(scene)}
+
+    def _blob_source(self, data: bytes) -> dict:
+        """Where the client reads a graph's buffer or raw image: GET
+        /image/<token>, the bytes as they are. Kept for the backend's life,
+        as a scene's textures are, under one token per content."""
+        import hashlib
+        key = hashlib.sha256(data).hexdigest()
+        with self._image_lock:
+            token = self._blob_tokens.get(key)
+            if token is None:
+                token = self._blob_tokens[key] = secrets.token_urlsafe(18)
+                self._blobs[token] = data
+        return {"url": f"/image/{token}"}
+
+    def set_scene_params(self, layer: str, transition: "float | None" = None,
+                         **values: Any) -> None:
+        """See ``Backend.set_scene_params``: checked here, then eased by the
+        client, which runs the scene."""
+        if layer not in ("background", "foreground"):
+            raise ValueError(f"layer is background or foreground, not {layer!r}")
+        from ..background import Scene
+        scene = self._background if layer == "background" else self._foreground
+        if not isinstance(scene, Scene):
+            return
+        if scene.graph is None:
+            raise ValueError(f"the {layer} scene is a draw, which has no parameters")
+        state = self._scene_state.get(layer)
+        if state is None:
+            return
+        state.set(values, transition)
+        if self._server is None:
+            return
+        sent = {k: list(state.target[k]) if isinstance(state.target[k], tuple)
+                else state.target[k] for k in values}
+        self._server.send(json.dumps({
+            "type": "scene_params", "layer": layer, "values": sent,
+            "transition": None if transition is None else max(0.0, float(transition)),
+        }))
 
     def _send_budget(self) -> None:
         if self._server is None:
@@ -1298,11 +1407,14 @@ class WebBackend(Backend):
     def _scene_settings(self, bg: Any) -> dict:
         """What a client needs besides the program(s): the uniforms' values,
         the resolution and how the scene rests."""
+        from ..background import Scene
         return {
             "speed": float(bg.speed),
             "opacity": float(bg.opacity),
-            "ink": _rgba01(bg.ink, (255, 255, 255)),
-            "backdrop": _rgba01(bg.backdrop, (10, 10, 14)),
+            "ink": _rgba01(getattr(bg, "ink", None), (255, 255, 255)),
+            # A Scene's default backdrop is the desktop renderers' (_metal_scene).
+            "backdrop": _rgba01(bg.backdrop, (20, 20, 20) if isinstance(bg, Scene)
+                                else (10, 10, 14)),
             "resolution_scale": float(bg.resolution_scale),
             "pixel_density": float(bg.pixel_density),
             "reduced_motion": self.reduced_motion,
@@ -1419,7 +1531,8 @@ class WebBackend(Backend):
     def has_wallpaper(self) -> bool:
         # True when a shader actually renders behind the UI, so a
         # reveal_mode="transparent" pane drops its fill to expose it.
-        return self._shader_program() is not None or self._graph_message() is not None
+        return (self._shader_program() is not None or self._graph_message() is not None
+                or self._scene_wire.get("background", (None, False))[1] is not False)
 
     def _on_reduced_motion_changed(self) -> None:
         # Re-issue the background and post effect so the client freezes / resumes

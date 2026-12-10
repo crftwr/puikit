@@ -16,6 +16,7 @@ also [`post_effects.md`](post_effects.md), the same model applied *over* the UI.
 backend.set_background(None)                 # solid — surfaces' own color only
 backend.set_background(Wallpaper("~/pic.png", fit="fill", opacity=0.6))
 backend.set_background(Shader(source=MSL, source_hlsl=HLSL, source_glsl=GLSL))
+backend.set_background(Scene(draw=draw))     # the app's own puikit.gpu draw (@preview)
 ```
 
 | Kind | Capability | What it is |
@@ -23,6 +24,7 @@ backend.set_background(Shader(source=MSL, source_hlsl=HLSL, source_glsl=GLSL))
 | `None` | — | Nothing behind the UI but the surfaces' own color |
 | `Wallpaper` | `background` | One static image scaled to fill the window, no tick |
 | `Shader` | `background_shader` | A fragment shader painted across the window by the GPU, with its own redraw tick |
+| `Scene` | `background_scene` | The app's `draw(frame)` with [`puikit.gpu`](gpu.md), run with a Shader's tick, idle rules and render scale (@preview, #308) |
 
 A backend lacking the matching capability inherits the base no-op, so the call
 is always safe — and the gate is per *kind*: a backend with `background` but not
@@ -623,10 +625,13 @@ of the UI). It is provisional in this release.
   says whether it may be softened (`adaptive_scale`), the app how much GPU it
   may use. A post effect is never counted.
 - Capability `foreground_shader`; a backend without it no-ops.
+- A `Scene` (the app's puikit.gpu draw, [`gpu.md`](gpu.md)) is a foreground
+  too, under `foreground_scene`: `frame.clear` is transparent, and a
+  composite pass scales its colour by `opacity` times the idle fade.
 
 | Backend | Realization |
 |---|---|
-| macOS | A second `CAMetalLayer` at the top of the container (over the UI view and the post effect's layer), not opaque; its renderer clears to transparent (`MetalBackground.transparent`). Drawn with each UI frame and by its tick between them, as the background's. |
+| macOS | A second `CAMetalLayer` at the top of the container (over the UI view and the post effect's layer), not opaque; its renderer clears to transparent (`MetalBackground.transparent`). Drawn with each UI frame and by its tick between them, as the background's. A `Scene` gets `MetalSceneRenderer` (`_metal_scene.py`) on the same layer instead: the app's frame, then a composite pass for the opacity and a smaller frame's corner. |
 | Windows | A second `D3DShaderBackground` on the backend's device, cleared to transparent (`transparent`), rendered before the frame's batch opens as the background's is, and drawn last with premultiplied alpha (`dc_wrap_texture_as_bitmap(premultiplied=True)`): over the UI, or over the post effect's composite and overlays when there is one. Its tick only advances its motion; the frame the tick asks for renders it. |
 | Web | A canvas of its own over the UI (z 1) and the post effect (z 2), taking no pointer events; the client's scene module (`makeScene`, the background's too) with a premultiplied-alpha WebGL2 context that clears to transparent before each frame. A `foreground` message (the background's shape) carries the scene, a `budget` message the shares; both are sent again on a reload. |
 | Android | The app's top layer: every layer of the main window is a SurfaceControl of the app's own under the PocketView's surface, in an order it sets (background, UI, post effect, foreground; XeFM Pocket's SceneLayer, EffectLayer). The foreground is the background's scene machinery cleared to transparent, its buffer the scene's size, stretched by the compositor. The `foreground` and `budget` messages are the web's. |

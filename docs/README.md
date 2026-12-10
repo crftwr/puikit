@@ -32,6 +32,8 @@ The same descriptor model applied to the output surface rather than a widget.
 |---|---|
 | [`backgrounds.md`](backgrounds.md) | What sits *behind* the UI: `Shader` (MSL/HLSL/GLSL) and `Wallpaper`, plus `set_surface_opacity` |
 | [`post_effects.md`](post_effects.md) | What composites *over* the frame: the CRT/phosphor `PostEffect` and its per-backend realization |
+| [`shaderc.md`](shaderc.md) | The shader toolchain (@preview, #308): GLSL 450 → SPIR-V → MSL/HLSL/ESSL, reflection, uniform packing, the cache |
+| [`gpu.md`](gpu.md) | The GPU API (@preview, #308): buffers, textures, pipelines and draws in WebGPU's shape, app-defined vertex layouts and blocks |
 | [`text_effects.md`](text_effects.md) | How a string *arrives*: theme-carried `TextEffect` kinds applied at the `draw_text` seam |
 
 ## Backends

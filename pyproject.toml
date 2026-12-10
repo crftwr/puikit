@@ -116,7 +116,8 @@ include = ["puikit*"]
 # fits both and text does not clip). Shipped so the GUI backends render the same
 # on any machine without the fonts installed; OFL.txt is their SIL OFL license.
 # The web backend also serves the client page assets (backends/web/*) from disk.
-puikit = ["fonts/*.ttf", "fonts/*.otf", "fonts/*.txt", "backends/web/*.html", "backends/web/*.js", "backends/web/*.css"]
+# shaderc/builtin.zip: PuiKit's own shaders precompiled (scripts/make_shader_bundle.py).
+puikit = ["fonts/*.ttf", "fonts/*.otf", "fonts/*.txt", "backends/web/*.html", "backends/web/*.js", "backends/web/*.css", "shaderc/builtin.zip"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
