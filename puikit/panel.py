@@ -3624,8 +3624,25 @@ class Panel:
                 self._gone.add(widget)
             if then is not None:
                 then()
-            self.render()
+            # Drawn now, never put off for waiting input (_defer_for_input):
+            # the backend repaints right after this hook, and with the
+            # transition over it would draw the last frame's widget at rest -
+            # a layer that faded out (or the screen a viewer covered) back at
+            # full strength for a frame. The key-up of the Esc or Enter that
+            # started a short fade arrives about when it ends, so that
+            # happened on about every other open or close.
+            self._render_not_deferred()
         return done
+
+    def _render_not_deferred(self) -> None:
+        """``render()`` without :meth:`_defer_for_input`: for a frame the
+        screen must show before the backend paints again."""
+        held = self._paying_owed
+        self._paying_owed = True
+        try:
+            self.render()
+        finally:
+            self._paying_owed = held
 
     #: How long past its length a transition may run before the Panel stops
     #: waiting for its completion and treats it as settled: only a backend that
