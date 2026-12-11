@@ -89,18 +89,35 @@ ESSL 3.00, so PuiKit refuses it itself.
 
 ## The compilers
 
-For now the compilers are the command-line tools:
+A stage is looked up in the disk cache, then in the loaded bundles, and
+compiled only when it is in neither. An app whose bundle holds every stage it
+draws never compiles, and needs no compiler. One is needed where shaders are
+compiled: while writing them, when making a bundle, in the tests, and in an
+app that compiles shaders it cannot know in advance.
 
-- `glslang` (or `glslangValidator`) and `spirv-cross`;
-- found on `PATH`, or named by `PUIKIT_GLSLANG` and `PUIKIT_SPIRV_CROSS`;
-- installed with `brew install glslang spirv-cross` or the Vulkan SDK;
-- `shaderc.missing()` says what is lacking.
+The compiler is, in order:
+
+1. **puikit-shaderc**, one library holding glslang and SPIRV-Cross
+   (`libpuikit-shaderc.dylib`, `puikit-shaderc.dll`), loaded from
+   `puikit/_bin/`, then from the system's library path. It is built and
+   released by [crftwr/puikit-bin-deps](https://github.com/crftwr/puikit-bin-deps)
+   for macOS (universal, 14.0+) and Windows (x64, arm64), and is not in the
+   PuiKit wheel. `make venv` fetches it into a development checkout
+   (`scripts/fetch_shaderc.py`, pinned by release tag and SHA-256); an app
+   that compiles at run time ships it in its bundled package's `_bin/`. Its
+   output is byte-identical to the command-line tools' below.
+2. **The command-line tools**, when the library is absent:
+   - `glslang` (or `glslangValidator`) and `spirv-cross`;
+   - found on `PATH`, or named by `PUIKIT_GLSLANG` and `PUIKIT_SPIRV_CROSS`;
+   - installed with `brew install glslang spirv-cross` or the Vulkan SDK.
+
+`shaderc.missing()` says what is lacking when neither is there.
 
 Results are kept in memory, and on disk where `shader_cache_dir()` names a
 folder. The key is the source, stage, defines, targets and toolchain version
 (`shaderc.cache_key`).
 
-Both tools are permissively licensed: glslang under BSD-3-Clause, SPIRV-Cross
+Both projects are permissively licensed: glslang under BSD-3-Clause, SPIRV-Cross
 under Apache-2.0. The GPL-3.0 text in glslang's licence file is a Bison
 exception left from when glslang used Bison, which it no longer does.
 

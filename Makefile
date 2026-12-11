@@ -103,7 +103,19 @@ else
     GHOSTTY_LIB :=
 endif
 
-.PHONY: help venv install test fonts libghostty banner hello demo demo-vt demo-curses layout bg3d hello-gui demo-gui layout-gui bg3d-gui hello-web demo-web build publish-testpypi tag release-github release-whl release-status clean
+# puikit-shaderc, the shader compiler library (crftwr/puikit-bin-deps), the
+# same way: the tag pinned in scripts/fetch_shaderc.py, checked against its
+# hash; `make shaderc` after a bump. Without it shaderc falls back to glslang
+# and spirv-cross on PATH.
+ifeq ($(IS_WINDOWS),1)
+    SHADERC_LIB := puikit/_bin/puikit-shaderc.dll
+else ifeq ($(UNAME_S),Darwin)
+    SHADERC_LIB := puikit/_bin/libpuikit-shaderc.dylib
+else
+    SHADERC_LIB :=
+endif
+
+.PHONY: help venv install test fonts libghostty shaderc banner hello demo demo-vt demo-curses layout bg3d hello-gui demo-gui layout-gui bg3d-gui hello-web demo-web build publish-testpypi tag release-github release-whl release-status clean
 
 help:
 	@echo "PuiKit utility commands:"
@@ -111,6 +123,7 @@ help:
 	@echo "  make install   - (re)install puikit into the venv (editable, with dev deps)"
 	@echo "  make fonts     - download the bundled default fonts into puikit/fonts/"
 	@echo "  make libghostty - fetch libghostty-vt into puikit/_bin/ (macOS, Windows)"
+	@echo "  make shaderc    - fetch puikit-shaderc into puikit/_bin/ (macOS, Windows)"
 	@echo "  make test      - run the test suite"
 	@echo "  make hello     - run the hello_world example (TUI)"
 	@echo "  make demo      - run the demo_catalog example (TUI: VT on Windows, curses elsewhere)"
@@ -144,7 +157,7 @@ help:
 # (or the fonts) only re-installs into it. Making it again each time ran
 # `python3.14 -m venv` over a venv built by another Python, and stopped every
 # target - `make tag` included - on a machine without python3.14.
-$(VENV_STAMP): pyproject.toml $(FONTS) | $(GHOSTTY_LIB)
+$(VENV_STAMP): pyproject.toml $(FONTS) | $(GHOSTTY_LIB) $(SHADERC_LIB)
 	@test -x $(VENV_PYTHON) || $(PYTHON) -m venv $(VENV)
 	$(VENV_PIP) install -e ".[$(EXTRAS)]"
 	@touch $(VENV_STAMP)
@@ -165,6 +178,14 @@ endif
 
 libghostty:
 	$(BOOT_PYTHON) scripts/fetch_libghostty.py
+
+ifneq ($(SHADERC_LIB),)
+$(SHADERC_LIB):
+	$(BOOT_PYTHON) scripts/fetch_shaderc.py
+endif
+
+shaderc:
+	$(BOOT_PYTHON) scripts/fetch_shaderc.py
 
 # GitHub Pages banner.  docs/images/banner.svg is the source; link previews
 # ignore SVG in og:image, so the site serves JPEGs rendered from it (headless

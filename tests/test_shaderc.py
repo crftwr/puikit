@@ -219,6 +219,7 @@ def test_a_recorded_bundle_runs_where_the_tools_are_not(tmp_path, monkeypatch, c
     from puikit.shaderc import _tools
     monkeypatch.setattr(_tools, "glslang", lambda: None)
     monkeypatch.setattr(_tools, "spirv_cross", lambda: None)
+    monkeypatch.setattr(_tools, "_library", lambda: None)
     got = shaderc.compile_stage(PLAIN, "fragment", {"X": 1}, targets=("hlsl", "essl"))
     assert got.sources["essl"].startswith("#version 300 es")
     assert got.reflection.outputs == made.reflection.outputs
@@ -246,6 +247,7 @@ def test_a_bundle_keeps_the_targets_it_is_asked_for(tmp_path, monkeypatch, clean
     from puikit.shaderc import _tools
     monkeypatch.setattr(_tools, "glslang", lambda: None)
     monkeypatch.setattr(_tools, "spirv_cross", lambda: None)
+    monkeypatch.setattr(_tools, "_library", lambda: None)
     got = shaderc.compile_stage(PLAIN, "fragment", {"Y": 1}, targets=("essl",))
     assert got.sources["essl"].startswith("#version 300 es") and got.spirv == b""
     with pytest.raises(shaderc.ShaderError, match="not in the shader bundle"):
