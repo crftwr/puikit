@@ -53,7 +53,10 @@ Stable release (1.0). Implemented:
   on a parent cascade to all descendants, while children stay individually
   animatable
 - Backends:
-  - `VTBackend` — TUI, all platforms (`"tui"`); owns the terminal directly
+  - `VTBackend` — TUI, all platforms (`"tui"`); owns the terminal directly.
+    24-bit color; set `PUIKIT_COLOR_DEPTH=256` (or `16`) for a terminal that
+    cannot show it, such as Terminal.app on macOS 14/15
+    (see `docs/color_system.md` §10)
   - `CursesBackend` — TUI escape hatch (`"curses"`) for terminals off the
     xterm dialect; macOS and Linux only, deprecated, removed in 2.0
   - `MacOSBackend` — macOS native GUI (PyObjC, installed automatically on macOS)

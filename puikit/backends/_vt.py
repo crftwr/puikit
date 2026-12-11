@@ -29,6 +29,7 @@ from functools import lru_cache
 from typing import Iterator
 
 from ..text import display_width, glyph_runs, is_emoji_glyph, is_widened
+from ._vt_color import reduce_pen
 
 # The second cell of a wide glyph. It is owned by the lead cell to its left and
 # is never drawn: the terminal advances two columns for the lead by itself.
@@ -74,6 +75,8 @@ class VTGrid:
         # off every other frame.
         self._watch: list[list] = []
         self._watch_y0 = self._watch_y1 = 0
+        #: 24 sends truecolor; 256 or 16 sends palette indices (_vt_color).
+        self.color_depth = 24
         self.reset()
 
     # --- geometry ------------------------------------------------------------
@@ -391,6 +394,8 @@ class VTGrid:
         # rebuilds two tuples to hand to _sgr_delta anyway, and pays three
         # comparisons instead of one C-level tuple compare.
         pen = None  # a frame cannot assume what the terminal is already holding
+        depth = self.color_depth
+        reduce = None if depth == 24 else reduce_pen
         for y in range(self._h):
             cur, prev = self._buf[y], self._prev[y]
             if cur == prev:
@@ -414,7 +419,15 @@ class VTGrid:
                         # doubling a character.
                         append(f"\x1b[{y + 1};{x + 1}H")
                         reanchor = False
-                    style = (fg, bg, attr, ul)
+                    if reduce is None:
+                        style = (fg, bg, attr, ul)
+                    else:
+                        # Palette indices instead of RGB, compared as such, so
+                        # two colors that land on one index cost no SGR. No
+                        # underline color: the terminals that draw one (SGR 58)
+                        # all show truecolor anyway.
+                        fi, bi = reduce(fg, bg, depth)
+                        style = (fi, bi, attr, None)
                     if style != pen:
                         append(_sgr_delta(style, pen))
                         pen = style
@@ -494,11 +507,19 @@ _ATTR_CODES: tuple[tuple[int, str], ...] = (
 @lru_cache(maxsize=8192)
 def _color_code(color, layer: int) -> str:
     """The SGR parameter selecting ``color`` on ``layer`` (38 fg / 48 bg), or the
-    terminal default (39 / 49) for None. Cached because an animated background
+    terminal default (39 / 49) for None. An int is a palette index (0-15 as
+    the ANSI codes, 16-255 as ``38;5;n``); an RGB tuple goes out as truecolor. Cached because an animated background
     revisits the same colors constantly and this would otherwise rebuild the
     same string thousands of times a frame."""
     if color is None:
         return "39" if layer == 38 else "49"
+    if type(color) is int:
+        # A palette index, from a reduced color depth (_vt_color.reduce_pen).
+        if color < 8:
+            return str((30 if layer == 38 else 40) + color)
+        if color < 16:
+            return str((90 if layer == 38 else 100) + color - 8)
+        return f"{layer};5;{color}"
     return f"{layer};2;{color[0]};{color[1]};{color[2]}"
 
 

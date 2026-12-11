@@ -342,3 +342,51 @@ If it will carry text, pass it through `ensure_text_headroom`.
   falls short — that is the recipe layer's signal (§4b, §7), not a bug.
 - **It is opt-in.** `Panel.auto_ink` defaults off; a puikit app renders exactly
   as before until it turns the guarantee on.
+
+---
+
+## 10. Terminals with fewer colors — `PUIKIT_COLOR_DEPTH`
+
+The VT backend sends every color as 24-bit SGR (`38;2;r;g;b`). A terminal that
+does not implement it does not ignore it: macOS Terminal.app before macOS 26
+reads `r`, `g` and `b` as SGR codes of their own, so a theme comes out as stray
+colors with its backgrounds gone (checked on macOS 14; macOS 27's Terminal.app
+shows 24-bit color). For such a terminal the user sets:
+
+```bash
+PUIKIT_COLOR_DEPTH=256   # the xterm 256-color palette (macOS 14/15 Terminal.app)
+PUIKIT_COLOR_DEPTH=16    # the 16 ANSI colors (the Linux console)
+```
+
+Unset, or `24`, the output is exactly what it always was.
+
+**Nothing is detected.** `TERM` and `COLORTERM` are wrong in both directions
+too often to act on: many 24-bit terminals set no `COLORTERM`, and SSH forwards
+only `TERM`, so a remote session cannot tell Terminal.app from iTerm2. A guess
+would lower the colors of terminals that show them fine today, for the sake of
+a few that do not. So only the user's setting changes the depth. Over SSH, set
+it on the remote side (in the shell profile, or forwarded with `SendEnv` /
+`AcceptEnv`).
+
+**How colors are mapped** (`puikit/backends/_vt_color.py`):
+
+- **256** uses only indices 16-255, the 6x6x6 cube and the gray ramp, whose RGB
+  values are fixed by convention. Indices 0-15 are left out: a terminal profile
+  redefines them, so aiming at one gives whatever the profile holds. The nearest
+  index is chosen in OKLab with hue and chroma counted four times as much as
+  lightness, so the dark, muted blue of a selection keeps a hue rather than
+  landing on the gray beside the gray surfaces around it.
+- **16** uses the ANSI colors, judged by xterm's default palette. The colors
+  actually shown are the profile's, so this is a best effort.
+- At either depth a cell whose text and background differ never gets one index
+  for both: the text moves to the nearest other index on the same side of the
+  background (lighter or darker), so it stays readable.
+- Colored underlines (SGR 58) are not sent at a reduced depth; the underline
+  stays.
+
+**What an app does.** Nothing is required: every color is mapped on the way
+out. What the mapping cannot keep is a distinction finer than the palette:
+surfaces that differ by a few steps of lightness in one hue (a header one shade
+lighter than the pane) can land on one index. An app with themes made for
+fewer colors can read `Backend.color_depth` (24, 256 or 16; @preview) and pick
+one of them.
