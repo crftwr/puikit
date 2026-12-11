@@ -50,8 +50,20 @@ relative paths resolving against ``base_dir``, and ``http(s)://`` sources
 fetched once into a cache by a background thread, the view re-rendering when
 they land — and the inline runs ``**bold**``, ``*italic*`` / ``_italic_``,
 ``~~strikethrough~~``, ```` `code` ````, ``[text](url)`` / ``[text][ref]``
-reference links, ``<autolinks>`` and bare URLs, and backslash escapes. A
-``[jump](#heading)`` link scrolls the view to that heading.
+reference links, ``<autolinks>`` and bare URLs, backslash escapes and
+character entities. A ``[jump](#heading)`` link scrolls the view to that heading.
+
+Where GitHub's look depends on CommonMark's finer rules the parse follows them:
+emphasis pairs through a delimiter stack, a code span drops one padding space
+each side, a list item takes lazy continuation lines and the blocks indented
+to its content column, only an item numbered 1 starts a list mid-paragraph, and
+a line indented four columns past its container is an indented code block.
+Raw HTML reads as GitHub's sanitized view shows it: ``<b>`` / ``<kbd>`` /
+``<a href>`` / ``<br>`` and their kin apply inline, other known elements drop
+away, and an HTML block's ``<img>``s flow side by side at their natural size
+(``width`` / ``height`` winning, a click following an ``<a href>`` around one),
+its ``<h1>`` a heading and its ``<table>`` a table. A tag name that is no HTML element (``<dir>``) stays
+text: the placeholder its writer meant.
 
 Links are reachable from the keyboard as well as the mouse: Tab / Shift+Tab step
 through them in document order (each is an internal stop of the view's place in
@@ -85,6 +97,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field, replace
 from html import escape as _html_escape
+from html import unescape as _html_unescape
 from typing import Callable
 
 from .. import _remote_image
@@ -159,6 +172,10 @@ _CODE_FG = (206, 145, 120)
 # Left indent reserved per block-quote nesting level, in base units: one column
 # for the vertical bar plus a space of gutter before the quoted content.
 _QUOTE_INDENT = 2.0
+# A list's left padding per nesting level, in base units, as GitHub gives each
+# list 2em: an item's text starts _LIST_INDENT in from its parent's text (or
+# the margin), and its marker hangs right-aligned just before the text.
+_LIST_INDENT = 3.0
 # Fenced containers (``::: name`` ... ``:::``, the Pandoc / markdown-it
 # syntax): ``indent`` moves its content right by _DIV_INDENT; ``box`` draws it
 # on a rounded, filled panel, _BOX_PAD_X inside the panel's sides, with a
@@ -330,6 +347,9 @@ class _CellImage:
 
     alt: str
     path: str
+    # Text under the image in the same cell (``<img ...><br>**Dark+**``): a
+    # screenshot gallery's label. Empty for an image alone.
+    caption: list = field(default_factory=list)
 
 
 # A table cell: its parsed inline runs, or a whole-cell image.
@@ -375,6 +395,9 @@ class _SemLine:
     box: tuple[int, float, float] | None = None
     # A bullet's dot on this line: (role, x of the bullet's gutter).
     dot: tuple[str, float] | None = None
+    # An ``images`` block: the pictures of one line of HTML, side by side as a
+    # browser flows them - each (src, alt, href, width attr, height attr).
+    images: list[tuple[str, str, str | None, int | None, int | None]] | None = None
 
 
 @dataclass
@@ -420,6 +443,9 @@ class _Row:
     # (``copy_x`` is the button's right edge): the ordinal of the block, else -1.
     copy_label: int = -1
     copy_x: float = 0.0
+    # A row of an ``images`` block: each picture as (x, path, alt, w, h, href),
+    # drawn bottom-aligned in the row as inline images sit on a line.
+    images: list[tuple[float, str, str | None, float, float, str | None]] | None = None
 
 
 @dataclass
@@ -442,6 +468,9 @@ class _TableRow:
     # a whole-cell image (path resolved, sized to its column), else None. None
     # for the whole list on a row with no image cells, the common case.
     images: list[tuple[str, str | None, float, float] | None] | None = None
+    # Per-cell y offset of the text lines, aligned with ``cells``: an image
+    # cell's caption starts under its image. None when no cell has one.
+    text_dy: list[float] | None = None
 
 
 # Box-drawing glyph for a junction by which of its four arms carry a line. Used
@@ -523,43 +552,81 @@ def _resolve_reflink(text: str, i: int, refs: dict[str, str]) -> tuple[str, str,
     return label_text, url, end
 
 
-def _emphasis_close(text: str, i: int, k: int, marker: str) -> int:
-    """Where the emphasis opened by the delimiter run ``text[i:k]`` closes
-    (the index of the closing ``marker``), or -1 when it does not open: the
-    CommonMark flanking rules, enough of them for prose. An opener is
-    followed by a non-space and a closer preceded by one, so ``a * b`` stays
-    literal; an ``_`` inside a word neither opens nor closes, so
-    ``agent_skills.py`` and ``snake_case_name`` read as written. (``*`` may
-    still emphasize inside a word, as CommonMark allows.)"""
-    n = len(text)
-    under = marker[0] == "_"
-    if k >= n or text[k].isspace() or (under and i > 0 and text[i - 1].isalnum()):
-        return -1
-    j = text.find(marker, k + 1)
-    while j != -1:
-        end = j + len(marker)
-        if not text[j - 1].isspace() and not (under and end < n and text[end].isalnum()):
-            return j
-        j = text.find(marker, j + 1)
-    return -1
+#: Character entities GitHub decodes in prose: named (``&amp;``), decimal
+#: (``&#169;``) and hexadecimal (``&#xA9;``).
+_ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+# An HTML open / close tag, and its attributes (CommonMark 6.6's raw HTML).
+_HTML_ATTR = r"""[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?"""
+_HTML_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)((?:\s+" + _HTML_ATTR + r")*)\s*(/?)>")
+_HTML_ATTR_RE = re.compile(r"""([A-Za-z_:][\w.:-]*)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>`]+))?""")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+# Inline HTML a document may use for what Markdown cannot say (``<kbd>``, a
+# ``<br>`` in a table cell): the tags that carry a role this view draws.
+_HTML_ROLE_TAGS = {
+    "b": "bold", "strong": "bold", "i": "italic", "em": "italic", "cite": "italic",
+    "var": "italic", "dfn": "italic", "s": "strike", "del": "strike", "strike": "strike",
+    "code": "code", "kbd": "code", "samp": "code", "tt": "code",
+}
+# The HTML elements a renderer knows. A tag named here renders as GitHub does
+# it - its role, or nothing when it carries none (``<span>``, ``<sup>``, a
+# ``<p align>``); any other name is a placeholder the writer meant to be read
+# (``<dir>``, ``<name>``) and stays text. Obsolete names that read as words
+# (``dir``, ``menu``) are left out for that reason.
+_HTML_ELEMENTS = frozenset("""
+a abbr address article aside b bdi bdo blockquote body br caption center cite code
+col colgroup dd del details dfn div dl dt em figcaption figure font footer h1 h2 h3
+h4 h5 h6 header hr html i img ins kbd li main mark nav ol p picture pre q s samp
+section small source span strike strong sub summary sup table tbody td tfoot th
+thead tr tt u ul var video wbr
+""".split())
 
 
-def _scan_inline(
-    text: str, roles: frozenset, href: str | None = None, refs: dict[str, str] | None = None
-) -> list[InlineRun]:
-    """Split ``text`` into role-tagged runs, recursing so emphasis nests
-    (``**bold _and italic_**``). ``roles`` is the set already in force from the
-    enclosing scan; ``href`` is the link URL when scanning inside a link; ``refs``
-    resolves ``[text][label]`` reference links. A literal ``\\n`` is a hard line
-    break, passed through for the wrapper to split a row on."""
-    refs = refs or {}
-    out: list[InlineRun] = []
+def _html_attrs(text: str) -> dict[str, str]:
+    """An HTML tag's attributes, names lowercased, quotes stripped."""
+    out: dict[str, str] = {}
+    for m in _HTML_ATTR_RE.finditer(text or ""):
+        v = m.group(2) or ""
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        out.setdefault(m.group(1).lower(), _html_unescape(v))
+    return out
+
+
+def _is_ws(c: str) -> bool:
+    return not c or c.isspace()
+
+
+def _is_punct(c: str) -> bool:
+    return bool(c) and unicodedata.category(c)[0] in "PS"
+
+
+@dataclass
+class _Delim:
+    """A run of emphasis delimiters (``*``, ``_``, ``~~``) awaiting a partner:
+    ``count`` characters still unmatched of the ``orig`` written."""
+
+    ch: str
+    count: int
+    orig: int
+    can_open: bool
+    can_close: bool
+
+
+def _tokenize_inline(
+    text: str, roles: frozenset, refs: dict[str, str]
+) -> list[tuple]:
+    """First pass of the inline parse: ``text`` as nodes - ``("text", s)``,
+    an atomic ``("run", s, roles, href)`` (a code span, an autolink), the runs
+    of a link's label ``("runs", runs)``, an HTML ``("tag", name, closing,
+    attrs)``, and the emphasis delimiter runs ``("delim", _Delim)`` that
+    :func:`_match_emphasis` pairs afterwards."""
+    nodes: list[tuple] = []
     buf: list[str] = []
     i, n = 0, len(text)
 
     def flush() -> None:
         if buf:
-            out.append(("".join(buf), roles, href))
+            nodes.append(("text", "".join(buf)))
             buf.clear()
 
     while i < n:
@@ -572,34 +639,61 @@ def _scan_inline(
             k = i
             while k < n and text[k] == "`":
                 k += 1
-            fence = text[i:k]
-            close = text.find(fence, k)
-            if close != -1:
-                flush()
-                # An inline code span is literal: its contents are not re-parsed.
-                out.append((text[k:close], roles | {"code"}, href))
-                i = close + len(fence)
+            width = k - i
+            # The closer is a backtick run of exactly the same length: a
+            # longer or shorter one inside the span is part of its content.
+            j = k
+            close = -1
+            while j < n:
+                if text[j] == "`":
+                    e = j
+                    while e < n and text[e] == "`":
+                        e += 1
+                    if e - j == width:
+                        close = j
+                        break
+                    j = e
+                else:
+                    j += 1
+            if close == -1:
+                buf.append(text[i:k])
+                i = k
                 continue
-            buf.append(c)
-            i += 1
+            flush()
+            # CommonMark 6.1: line ends become spaces, and one space each side
+            # is stripped when both are there - ``` `` ` `` ``` is a backtick.
+            body = text[k:close].replace("\n", " ")
+            if len(body) >= 2 and body[0] == " " and body[-1] == " " and body.strip(" "):
+                body = body[1:-1]
+            # An inline code span is literal: its contents are not re-parsed.
+            nodes.append(("run", body, frozenset({"code"}), None))
+            i = close + width
             continue
-        if c == "~" and i + 1 < n and text[i + 1] == "~" and "code" not in roles:
-            close = text.find("~~", i + 2)
-            if close != -1 and close > i + 2:
-                flush()
-                out.extend(_scan_inline(text[i + 2 : close], roles | {"strike"}, href, refs))
-                i = close + 2
-                continue
-            buf.append(c)
-            i += 1
-            continue
+        if c == "&":
+            m = _ENTITY_RE.match(text, i)
+            if m:
+                decoded = _html_unescape(m.group(0))
+                if decoded != m.group(0):
+                    buf.append(decoded)
+                    i = m.end()
+                    continue
         if c == "<":
             m = _AUTOLINK_RE.match(text, i)
             if m:
                 flush()
                 target = m.group(1)
                 url = target if _SCHEME_RE.match(target) else "mailto:" + target
-                out.append((target, roles | {"link"}, url))
+                nodes.append(("run", target, frozenset({"link"}), url))
+                i = m.end()
+                continue
+            m = _HTML_COMMENT_RE.match(text, i)
+            if m:
+                i = m.end()
+                continue
+            m = _HTML_TAG_RE.match(text, i)
+            if m and m.group(2).lower() in _HTML_ELEMENTS:
+                flush()
+                nodes.append(("tag", m.group(2).lower(), bool(m.group(1)), m.group(3)))
                 i = m.end()
                 continue
             buf.append(c)
@@ -611,34 +705,40 @@ def _scan_inline(
                 flush()
                 # Carry the link's URL into every run of its (still inline-parsed)
                 # label, so a click anywhere on the label opens it.
-                out.extend(_scan_inline(m.group(1), roles | {"link"}, m.group(2), refs))
+                nodes.append(("runs", _scan_inline(m.group(1), roles | {"link"}, m.group(2), refs)))
                 i = m.end()
                 continue
             ref = _resolve_reflink(text, i, refs)
             if ref is not None:
                 label_text, url, end = ref
                 flush()
-                out.extend(_scan_inline(label_text, roles | {"link"}, url, refs))
+                nodes.append(("runs", _scan_inline(label_text, roles | {"link"}, url, refs)))
                 i = end
                 continue
             buf.append(c)
             i += 1
             continue
-        if c in "*_" and "code" not in roles:
+        if c in "*_~":
             k = i
             while k < n and text[k] == c:
                 k += 1
-            run = min(k - i, 3)
-            marker = c * run
-            # 1 delimiter = italic, 2 = bold, 3 = both.
-            added = {1: {"italic"}, 2: {"bold"}, 3: {"bold", "italic"}}[run]
-            close = _emphasis_close(text, i, k, marker)
-            if close != -1:
-                flush()
-                out.extend(_scan_inline(text[k:close], roles | added, href, refs))
-                i = close + len(marker)
+            if c == "~" and k - i != 2:  # GFM strikethrough: exactly ``~~``
+                buf.append(text[i:k])
+                i = k
                 continue
-            buf.append(text[i:k])
+            # CommonMark 6.2's flanking rules. ``_`` inside a word neither
+            # opens nor closes, so ``snake_case_name`` reads as written.
+            prev = text[i - 1] if i > 0 else ""
+            nxt = text[k] if k < n else ""
+            left = not _is_ws(nxt) and (not _is_punct(nxt) or _is_ws(prev) or _is_punct(prev))
+            right = not _is_ws(prev) and (not _is_punct(prev) or _is_ws(nxt) or _is_punct(nxt))
+            if c == "_":
+                can_open = left and (not right or _is_punct(prev))
+                can_close = right and (not left or _is_punct(nxt))
+            else:
+                can_open, can_close = left, right
+            flush()
+            nodes.append(("delim", _Delim(c, k - i, k - i, can_open, can_close)))
             i = k
             continue
         # A bare URL at a word boundary (GFM): linkify it, leaving any trailing
@@ -653,12 +753,136 @@ def _scan_inline(
                 url = _trim_url(bm.group(0))
                 if url:
                     flush()
-                    out.append((url, roles | {"link"}, url))
+                    nodes.append(("run", url, frozenset({"link"}), url))
                     i += len(url)
                     continue
         buf.append(c)
         i += 1
     flush()
+    return nodes
+
+
+def _match_emphasis(nodes: list[tuple]) -> list[tuple]:
+    """Pair the delimiter runs in ``nodes`` the way CommonMark's "process
+    emphasis" does: each closer takes the nearest opener of its kind before
+    it (the rule of three aside), so ``*a **b** c*`` nests instead of the
+    first ``*`` ending at the ``**``. A pair becomes ``("group", roles,
+    children)``; a delimiter left unpaired becomes its own text."""
+    nodes = list(nodes)
+    pos = 0
+    while pos < len(nodes):
+        node = nodes[pos]
+        if node[0] != "delim" or not node[1].can_close:
+            pos += 1
+            continue
+        closer = node[1]
+        found = -1
+        for j in range(pos - 1, -1, -1):
+            m = nodes[j]
+            if m[0] != "delim" or m[1].ch != closer.ch or not m[1].can_open:
+                continue
+            opener = m[1]
+            if closer.ch == "~":
+                if opener.count == closer.count:
+                    found = j
+                    break
+                continue
+            if ((opener.can_close or closer.can_open)
+                    and (opener.orig + closer.orig) % 3 == 0
+                    and not (opener.orig % 3 == 0 and closer.orig % 3 == 0)):
+                continue
+            found = j
+            break
+        if found < 0:
+            pos += 1
+            continue
+        opener = nodes[found][1]
+        if closer.ch == "~":
+            use, added = 2, frozenset({"strike"})
+        else:
+            use = 2 if opener.count >= 2 and closer.count >= 2 else 1
+            added = frozenset({"bold"} if use == 2 else {"italic"})
+        inner = [("text", d[1].ch * d[1].count) if d[0] == "delim" else d
+                 for d in nodes[found + 1 : pos]]
+        opener.count -= use
+        closer.count -= use
+        repl: list[tuple] = []
+        if opener.count:
+            repl.append(nodes[found])
+        repl.append(("group", added, inner))
+        if closer.count:
+            repl.append(node)
+        nodes[found : pos + 1] = repl
+        pos = found + len(repl) - (1 if closer.count else 0)
+    return [("text", d[1].ch * d[1].count) if d[0] == "delim" else d for d in nodes]
+
+
+def _scan_inline(
+    text: str, roles: frozenset, href: str | None = None, refs: dict[str, str] | None = None
+) -> list[InlineRun]:
+    """Split ``text`` into role-tagged runs, emphasis nested
+    (``**bold _and italic_**``). ``roles`` is the set already in force from the
+    enclosing scan; ``href`` is the link URL when scanning inside a link; ``refs``
+    resolves ``[text][label]`` reference links. A literal ``\\n`` is a hard line
+    break, passed through for the wrapper to split a row on; so is ``<br>``."""
+    refs = refs or {}
+    nodes = _match_emphasis(_tokenize_inline(text, roles, refs))
+    out: list[InlineRun] = []
+    # The roles HTML tags have opened so far, and the ``<a href>`` in force:
+    # a tag may close in another emphasis group than it opened in.
+    tag_roles: dict[str, int] = {}
+    hrefs: list[str] = []
+
+    def emit(t: str, r: frozenset, h: str | None) -> None:
+        if not t:
+            return
+        r = r | {k for k, v in tag_roles.items() if v > 0}
+        if hrefs and hrefs[-1]:
+            r = r | {"link"}
+            h = h or hrefs[-1]
+        r = frozenset(r)
+        if out and out[-1][1] == r and out[-1][2] == h:
+            out[-1] = (out[-1][0] + t, r, h)
+        else:
+            out.append((t, r, h))
+
+    def walk(items: list[tuple], r: frozenset) -> None:
+        for node in items:
+            kind = node[0]
+            if kind == "text":
+                emit(node[1], r, href)
+            elif kind == "run":
+                emit(node[1], r | node[2], node[3] or href)
+            elif kind == "runs":
+                for t, rr, h in node[1]:
+                    emit(t, r | rr, h or href)
+            elif kind == "group":
+                walk(node[2], r | node[1])
+            elif kind == "tag":
+                _, name, closing, attrs = node
+                if name in ("br", "wbr"):
+                    if name == "br" and not closing:
+                        emit("\n", r, href)
+                elif name in _HTML_ROLE_TAGS:
+                    role = _HTML_ROLE_TAGS[name]
+                    if closing:
+                        if tag_roles.get(role, 0) > 0:
+                            tag_roles[role] -= 1
+                    else:
+                        tag_roles[role] = tag_roles.get(role, 0) + 1
+                elif name == "a":
+                    if closing:
+                        if hrefs:
+                            hrefs.pop()
+                    else:
+                        hrefs.append(_html_attrs(attrs).get("href", ""))
+                elif name == "img" and not closing:
+                    # An image amid text has no place in a row: its alt
+                    # text stands in, as a browser shows a broken one.
+                    emit(_html_attrs(attrs).get("alt", ""), r, href)
+                # Any other element carries nothing this view draws.
+
+    walk(nodes, roles)
     return out
 
 
@@ -669,18 +893,97 @@ def _parse_inline(text: str, refs: dict[str, str] | None = None) -> list[InlineR
 # --- block parsing ------------------------------------------------------------
 
 
+def _list_interrupts(m: "re.Match[str]") -> bool:
+    """Whether the list item ``m`` may start a list in the middle of a
+    paragraph (CommonMark 5.2): a bullet with text, or an ordered item
+    numbered 1 - so a wrapped line that happens to begin ``3)`` or ``404.``
+    stays in its sentence."""
+    marker, text = m.group(2), m.group(3)
+    if not text.strip():
+        return False
+    return marker in ("-", "*", "+") or int(marker[:-1]) == 1
+
+
 def _is_block_break(line: str) -> bool:
     """True when ``line`` starts a new block, so a paragraph stops gathering."""
     s = line.strip()
+    lm = _LIST_RE.match(line)
     return (
         s == ""
         or bool(_HEADING_RE.match(line))
         or bool(_HRULE_RE.match(s))
         or s.startswith(">")
-        or bool(_LIST_RE.match(line))
+        or bool(lm and _list_interrupts(lm))
         or bool(_FENCE_RE.match(line))
         or bool(_DIV_RE.match(line))
+        or _html_block_kind(line, interrupting=True) is not None
     )
+
+
+def _indent_width(line: str) -> int:
+    """Columns of leading whitespace, a tab counting to the next multiple of 4."""
+    exp = line.expandtabs(4)
+    return len(exp) - len(exp.lstrip(" "))
+
+
+def _strip_columns(line: str, cols: int) -> str:
+    """``line`` with up to ``cols`` columns of leading whitespace removed; a
+    tab only partly inside them leaves its remaining columns as spaces, and
+    the rest of the line (tabs in code included) is kept as written."""
+    col = k = 0
+    while k < len(line) and col < cols and line[k] in " \t":
+        step = 4 - col % 4 if line[k] == "\t" else 1
+        if col + step > cols:
+            return " " * (col + step - cols) + line[k + 1:]
+        col += step
+        k += 1
+    return line[k:]
+
+
+def _list_content_col(m: "re.Match[str]", line: str) -> int:
+    """The column a list item's content starts at (CommonMark 5.2): after
+    the marker and its spaces - just one when more than four follow, as the
+    rest then indent a code block - which a later line must reach to belong
+    to the item."""
+    exp = line.expandtabs(4)
+    em = _LIST_RE.match(exp) or m
+    marker_end = em.end(2)
+    if not em.group(3).strip() or em.start(3) - marker_end > 4:
+        return marker_end + 1
+    return em.start(3)
+
+
+# CommonMark 4.6's HTML block starts: a comment, a block-level element (which
+# may interrupt a paragraph), or any known element alone on its line (which
+# may not). A placeholder such as ``<dir>`` is not a known element, so it
+# stays text where GitHub would swallow it.
+_HTML_BLOCK_TAGS = frozenset("""
+address article aside base basefont blockquote body caption center col colgroup dd
+details dialog div dl dt fieldset figcaption figure footer form frame frameset h1 h2
+h3 h4 h5 h6 head header hr html iframe legend li link main menuitem nav noframes ol
+optgroup option p param picture search section summary table tbody td tfoot th thead
+title tr track ul video
+""".split())
+_HTML_BLOCK6_RE = re.compile(r"^ {0,3}</?([A-Za-z][A-Za-z0-9-]*)(?:\s|/?>|$)")
+_HTML_BLOCK7_RE = re.compile(
+    r"^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+" + _HTML_ATTR + r")*\s*/?>|</[A-Za-z][A-Za-z0-9-]*\s*>)\s*$")
+
+
+def _html_block_kind(line: str, interrupting: bool = False) -> str | None:
+    """``comment`` / ``table`` / ``block`` when ``line`` opens an HTML block,
+    else None; ``interrupting`` asks for the kinds that may cut a paragraph."""
+    if re.match(r"^ {0,3}<!--", line):
+        return "comment"
+    m = _HTML_BLOCK6_RE.match(line)
+    if m and m.group(1).lower() in _HTML_BLOCK_TAGS:
+        return "table" if re.match(r"^ {0,3}<table\b", line, re.I) else "block"
+    if not interrupting:
+        m7 = _HTML_BLOCK7_RE.match(line)
+        if m7:
+            name = re.match(r"^ {0,3}</?([A-Za-z][A-Za-z0-9-]*)", line).group(1).lower()
+            if name in _HTML_ELEMENTS and name not in ("pre", "script", "style", "textarea"):
+                return "block"
+    return None
 
 
 def _fence_closing(opening: str) -> "re.Pattern[str]":
@@ -867,10 +1170,74 @@ def _parse_lines(lines: list[str], refs: dict[str, str],
     out: list[_SemLine] = []
     if boxes is None:
         boxes = [0]
+    # The content columns of the list items still open (CommonMark's list
+    # containers): a block indented to an item's column after a blank line -
+    # a second paragraph, a fenced code block - is inside it, so it shifts
+    # right with the item's text and its own indentation counts from there.
+    cols: list[int] = []
+    # Where the block being parsed began in ``out``, and the list inset it
+    # takes: applied when the next block starts (see settle).
+    mark, mark_inset = 0, 0.0
+
+    def settle() -> None:
+        if mark_inset:
+            for sem in out[mark:]:
+                if sem.block != "list":
+                    sem.inset += mark_inset
+
     i, n = 0, len(lines)
     while i < n:
         raw = lines[i]
         stripped = raw.strip()
+        settle()
+        mark, mark_inset = len(out), 0.0
+        if stripped:
+            w = _indent_width(raw)
+            while cols and w < cols[-1]:
+                cols.pop()
+            base = cols[-1] if cols else 0
+            mark_inset = _LIST_INDENT * len(cols)
+            # An indented code block: four columns past the container's
+            # content, at a block start (it never cuts a paragraph).
+            after_break = (i == 0 or not lines[i - 1].strip()
+                           or (out and out[-1].block in ("heading", "rule", "code", "table", "image")))
+            if w >= base + 4 and after_break:
+                code_lines: list[str] = []
+                while i < n and (not lines[i].strip() or _indent_width(lines[i]) >= base + 4):
+                    code_lines.append(_strip_columns(lines[i], base + 4))
+                    i += 1
+                while code_lines and not code_lines[-1].strip():
+                    code_lines.pop()
+                    i -= 1
+                runs = [(ln, frozenset(), None) for ln in code_lines]
+                out.append(_SemLine("code", 0, "", runs, wrap=False, data=None))
+                continue
+
+            kind = _html_block_kind(raw)
+            if kind is not None:
+                # An HTML block runs to a blank line - a comment to its
+                # ``-->``, a table to its ``</table>`` (GitHub reads the
+                # Markdown between its cells, blank lines and all).
+                block: list[str] = []
+                if kind == "comment":
+                    while i < n:
+                        block.append(lines[i])
+                        i += 1
+                        if "-->" in block[-1]:
+                            break
+                    continue
+                if kind == "table":
+                    while i < n:
+                        block.append(lines[i])
+                        i += 1
+                        if re.search(r"</table\s*>", block[-1], re.I):
+                            break
+                else:
+                    while i < n and lines[i].strip():
+                        block.append(lines[i])
+                        i += 1
+                out.extend(_html_block_sems("\n".join(block), refs))
+                continue
 
         div = _DIV_RE.match(raw)
         if div:
@@ -922,10 +1289,14 @@ def _parse_lines(lines: list[str], refs: dict[str, str],
             # block opened with four backticks can hold a line of three — how a
             # writer embeds text that itself contains a fence.
             closing = _fence_closing(opening)
+            # A fence indented N columns (inside a list item, say) takes up
+            # to N off each of its lines (CommonMark 4.5), so the code keeps
+            # its own indentation and not the item's.
+            fence_w = _indent_width(raw)
             i += 1
             code_lines: list[str] = []
             while i < n and not closing.match(lines[i]):
-                code_lines.append(lines[i])
+                code_lines.append(_strip_columns(lines[i], fence_w))
                 i += 1
             i += 1  # consume the closing fence (or run off the end)
             # One sem for the whole block (so it tokenizes as a unit); each source
@@ -986,13 +1357,10 @@ def _parse_lines(lines: list[str], refs: dict[str, str],
             aligns = (aligns + ["left"] * ncol)[:ncol]
 
             def cell(text: str) -> "list[InlineRun] | _CellImage":
-                # A cell that is exactly one image renders as one (the common
-                # side-by-side screenshot table); any text around it keeps the
-                # cell textual, like an inline image anywhere else.
-                m = _IMAGE_RE.match(text)
-                if m:
-                    return _CellImage(m.group(1), m.group(2))
-                return _parse_inline(text, refs)
+                # A cell that opens with an image renders it (the common
+                # side-by-side screenshot table), any text after it as a
+                # caption below.
+                return _cell_content(text, refs)
 
             i += 2
             body: list[list["list[InlineRun] | _CellImage"]] = []
@@ -1006,15 +1374,29 @@ def _parse_lines(lines: list[str], refs: dict[str, str],
 
         lm = _LIST_RE.match(raw)
         if lm:
-            depth = len(lm.group(1)) // 2
+            # Its depth is the number of items it sits inside: those whose
+            # content column its marker reaches (popped above otherwise).
+            depth = len(cols)
+            col = _list_content_col(lm, raw)
+            cols.append(col)
+            mark_inset = 0.0
             marker = lm.group(2)
             bullet = "• " if marker in ("-", "*", "+") else marker + " "
-            # Gather lazy continuation lines: indented, non-blank lines that are
-            # not themselves a new block fold into this item's text.
+            # Gather the item's paragraph: every following non-blank line that
+            # starts no block of its own, indented or not (CommonMark's lazy
+            # continuation). A list marker short of the content column is the
+            # next item of an enclosing list; one past it a nested list, when
+            # it may start one mid-paragraph.
             content = [lm.group(3)]
             i += 1
-            while i < n and lines[i].strip() and lines[i][:1] in (" ", "\t") and not _is_block_break(lines[i]):
-                content.append(lines[i].strip())
+            while i < n and lines[i].strip():
+                nxt = lines[i]
+                nm = _LIST_RE.match(nxt)
+                if nm and _indent_width(nxt) < col:
+                    break
+                if _is_block_break(nxt) or _SETEXT_RE.match(nxt) and nxt.strip().startswith("="):
+                    break
+                content.append(nxt.strip())
                 i += 1
             text = " ".join(content)
             # A GitHub task item: a '[ ]'/'[x]' at the head of a bullet item
@@ -1038,6 +1420,11 @@ def _parse_lines(lines: list[str], refs: dict[str, str],
         para_raw = [raw]
         i += 1
         while i < n and not _is_block_break(lines[i]) and not _SETEXT_RE.match(lines[i]):
+            # Inside a list item, a marker short of its content column is the
+            # next item of a list already open - not a new list, so it ends
+            # the paragraph whatever its number.
+            if cols and _LIST_RE.match(lines[i]) and _indent_width(lines[i]) < cols[-1]:
+                break
             para_raw.append(lines[i])
             i += 1
         if i < n and _SETEXT_RE.match(lines[i]) and any(p.strip() for p in para_raw):
@@ -1046,7 +1433,123 @@ def _parse_lines(lines: list[str], refs: dict[str, str],
             i += 1
             continue
         out.append(_SemLine("para", 0, "", _parse_inline(_join_para(para_raw), refs)))
+    settle()
     return out
+
+
+_HTML_IMG_RE = re.compile(r"<img\b([^>]*)>", re.I)
+_HTML_HEADING_RE = re.compile(r"<h([1-6])\b[^>]*>(.*?)</h\1\s*>", re.I | re.S)
+_HTML_ROW_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr\s*>", re.I | re.S)
+_HTML_CELL_RE = re.compile(r"<(td|th)\b([^>]*)>(.*?)</\1\s*>", re.I | re.S)
+# A cell (an HTML one, or a pipe-table one) that opens with an image, maybe
+# inside a link, maybe followed by a ``<br>`` and a caption.
+_CELL_IMG_RE = re.compile(
+    r"^\s*(?:<a\b[^>]*>\s*)?(?:<img\b([^>]*)>|!\[([^\]]*)\]\(([^)\s]*)(?:\s+\"[^\"]*\")?\))"
+    r"\s*(?:</a\s*>)?\s*(?:<br\s*/?>)?\s*(.*?)\s*$", re.I | re.S)
+
+
+def _cell_content(text: str, refs: dict[str, str]) -> "list[InlineRun] | _CellImage":
+    """A table cell's parsed content: an image (with any caption below it)
+    when the cell opens with one, else its inline runs."""
+    m = _CELL_IMG_RE.match(text)
+    if m:
+        if m.group(1) is not None:
+            attrs = _html_attrs(m.group(1))
+            alt, path = attrs.get("alt", ""), attrs.get("src", "")
+        else:
+            alt, path = m.group(2), m.group(3)
+        if path:
+            caption = _parse_inline(m.group(4), refs) if m.group(4) else []
+            return _CellImage(alt, path, caption)
+    return _parse_inline(text, refs)
+
+
+def _html_block_sems(html: str, refs: dict[str, str]) -> list[_SemLine]:
+    """Render an HTML block the way GitHub's sanitized view reads: a
+    ``<table>`` as a table (its cells' images and text), an ``<img>`` as an
+    image block, an ``<h1>``..``<h6>`` as a heading, and the text between as
+    paragraphs with their inline tags applied. Attributes such as ``width``
+    and ``align`` are layout hints this view does not take."""
+    out: list[_SemLine] = []
+    rows = _HTML_ROW_RE.findall(html)
+    if re.search(r"<table\b", html, re.I) and rows:
+        grid: list[list["list[InlineRun] | _CellImage"]] = []
+        aligns: list[str] = []
+        for row in rows:
+            cells = _HTML_CELL_RE.findall(row)
+            grid.append([_cell_content(re.sub(r"\s+", " ", body), refs) for _, _, body in cells])
+            if not aligns:
+                aligns = [(_html_attrs(attrs).get("align", "left").lower()) for _, attrs, _ in cells]
+        ncol = max((len(r) for r in grid), default=0)
+        if ncol:
+            aligns = [a if a in ("left", "center", "right") else "left"
+                      for a in (aligns + ["left"] * ncol)[:ncol]]
+            grid = [(r + [[]] * ncol)[:ncol] for r in grid]
+            out.append(_SemLine("table", 0, "", [], wrap=False,
+                                table=_Table(header=grid[0], aligns=aligns, rows=grid[1:])))
+        return out
+
+    def text_block(chunk: str) -> None:
+        pos = 0
+        for hm in _HTML_HEADING_RE.finditer(chunk):
+            para(chunk[pos:hm.start()])
+            out.append(_SemLine("heading", int(hm.group(1)), "",
+                                _parse_inline(re.sub(r"\s+", " ", hm.group(2)).strip(), refs)))
+            pos = hm.end()
+        para(chunk[pos:])
+
+    def para(chunk: str) -> None:
+        runs = _parse_inline(re.sub(r"\s+", " ", chunk).strip(), refs)
+        if any(t.strip() for t, _, _ in runs):
+            out.append(_SemLine("para", 0, "", runs))
+
+    def has_text(chunk: str) -> bool:
+        return bool(_html_unescape(re.sub(r"<[^>]*>", "", chunk)).strip())
+
+    # Images with nothing but whitespace (an ``&nbsp;``, the ``<a>`` around
+    # each) between them share a line, as a browser flows them: one
+    # ``images`` block, a row of download buttons staying a row.
+    group: list[tuple[str, str, str | None, int | None, int | None]] = []
+
+    def flush() -> None:
+        if group:
+            out.append(_SemLine("images", 0, "", [], wrap=False, images=list(group)))
+            group.clear()
+
+    href: str | None = None
+    seg = 0
+    for tm in _HTML_IMG_OR_A_RE.finditer(html):
+        tag = tm.group(0)
+        if tag[:4].lower() == "<img":
+            between = html[seg:tm.start()]
+            if has_text(between):
+                flush()
+                text_block(between)
+            attrs = _html_attrs(tm.group(2))
+            if attrs.get("src"):
+                group.append((attrs["src"], attrs.get("alt", ""), href,
+                              _html_px(attrs.get("width")), _html_px(attrs.get("height"))))
+            seg = tm.end()
+        elif tag[:2] == "</":
+            href = None
+        else:
+            href = _html_attrs(tm.group(1)).get("href") or None
+    tail = html[seg:]
+    if has_text(tail):
+        flush()
+        text_block(tail)
+    flush()
+    return out
+
+
+_HTML_IMG_OR_A_RE = re.compile(r"<a\b([^>]*)>|</a\s*>|<img\b([^>]*)>", re.I)
+
+
+def _html_px(value: str | None) -> int | None:
+    """An HTML ``width`` / ``height`` in pixels (``280``, ``280px``), else None
+    - a percentage depends on a container this view does not have."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*", value or "")
+    return max(1, round(float(m.group(1)))) if m else None
 
 
 # --- styling (roles -> concrete Style, theme-driven) --------------------------
@@ -1466,6 +1969,21 @@ class MarkdownView(Widget):
         # outside a draw. ``_layout_ticking`` keeps the tick registration single.
         self._layout_jobs: dict[float, _LayoutJob] = {}
         self._layout_done = True
+        # What a layout at one width learns that holds at every width: each
+        # word's measured width, keyed by (text, style), and each image's size,
+        # keyed by its resolved path. A live resize lays the document out at a
+        # new width every frame, and it is these two that cost (a text measure
+        # is a font shaping, an image size a file read). ``_measure_key`` is
+        # what the widths were measured under - the backend's measure epoch
+        # (a font change) and its base unit - and empties the memo when it moves.
+        self._measure_memo: dict[tuple[str, Style], float] = {}
+        self._measure_key: tuple | None = None
+        self._epoch = 0
+        self._image_sizes: dict[str, tuple[int, int] | None] = {}
+        # The width the last draw laid out at, and whether it showed the bar:
+        # a draw at another width is a resize in progress (see draw).
+        self._drawn_w: float | None = None
+        self._drawn_bar = False
         self._layout_lc: LayoutContext | None = None
         self._layout_theme: Theme | None = None
         # The theme and ``style`` the memoized layout was made under: its spans
@@ -1600,6 +2118,7 @@ class MarkdownView(Widget):
             self._wrap_width = -1.0
 
     def set_source(self, source: str) -> None:
+        self._image_sizes = {}
         self._sems = parse_markdown(source)
         self._code_texts = _code_texts(self._sems)
         self._copied_block = -1
@@ -1799,6 +2318,26 @@ class MarkdownView(Widget):
             self._layout_cache[width] = (job.rows, job.tops, self._anchors, job.pitch, job)
         return done
 
+    def _memo_measure(self, lc: LayoutContext) -> Callable[..., float]:
+        """``lc.measure_text`` through the view's word-width memo, emptied when
+        what the widths depend on changes (a font, the base unit)."""
+        key = (self._epoch, lc.base_w, lc.base_h, lc.pixel_base)
+        if key != self._measure_key:
+            self._measure_key = key
+            self._measure_memo = {}
+        memo = self._measure_memo
+        raw = lc.measure_text
+
+        def measure(text: str, style: Style | None = None) -> float:
+            k = (text, style)
+            w = memo.get(k)
+            if w is None:
+                if len(memo) > 50000:
+                    memo.clear()
+                w = memo[k] = raw(text, style)
+            return w
+        return measure
+
     def _run_layout(
         self,
         job: _LayoutJob,
@@ -1811,7 +2350,7 @@ class MarkdownView(Widget):
         """Lay out ``job``'s remaining semantic lines until the document ends
         (True) or a stop condition of :meth:`_layout` holds (False)."""
         width = job.width
-        measure = lc.measure_text
+        measure = self._memo_measure(lc)
         # Row height is the line height of the row's font(s); cache per font so a
         # long document does not re-resolve the same face per row. The grid font
         # reports 1.0, so a terminal stays one unit per row.
@@ -1943,9 +2482,12 @@ class MarkdownView(Widget):
                 )
             )
             return
+        if sem.block == "images":
+            self._layout_images(sem, job, width, lc, theme, measure, line_height, body_size)
+            return
         if sem.block == "image":
             src = self._resolve_src(sem.data) if sem.data else None
-            size = lc.measure_image(src) if src else None
+            size = self._image_size(lc, src) if src else None
             alt = sem.runs[0][0] if sem.runs else None
             if src and size and size[0] > 0 and size[1] > 0 and not lc.images:
                 # No picture will be drawn, only the alt glyph: one line for
@@ -1994,24 +2536,120 @@ class MarkdownView(Widget):
             (text, _run_style(roles, base, theme, self.code_font), href)
             for text, roles, href in sem.runs
         ]
-        prefix_w = measure(sem.prefix, base) if sem.prefix else 0.0
-        avail = max(1.0, width - qind - prefix_w)
+        prefix = sem.prefix
+        prefix_w = measure(prefix, base) if prefix else 0.0
+        prefix_x, text_x = qind, qind + prefix_w
+        if sem.block == "list":
+            # GitHub's list: each level pads its text _LIST_INDENT further in,
+            # and the marker sits right-aligned against the text. A marker too
+            # wide for the padding (``100.`` on a grid) starts at the padding's
+            # left edge and pushes its own text right instead of overhanging.
+            prefix = prefix.lstrip(" ")
+            prefix_w = measure(prefix, base) if prefix else 0.0
+            text_x = qind + _LIST_INDENT * (sem.level + 1)
+            prefix_x = max(qind + _LIST_INDENT * sem.level, text_x - prefix_w)
+            text_x = prefix_x + prefix_w
+        avail = max(1.0, width - text_x)
         wrapped = _wrap_spans(spans, avail, measure, word=sem.wrap)
         # A list marker / task box stays a text cell on the first row; a
         # block quote's ``│`` bars are strokes drawn by draw() from the row's
         # quote depth, so the content simply hangs at qind (+ prefix width).
         for k, row in enumerate(wrapped):
-            if k == 0 and sem.prefix:
-                cells = [(sem.prefix, base, None)] + row
-                x0 = qind
+            if k == 0 and prefix:
+                cells = [(prefix, base, None)] + row
+                x0 = prefix_x
             else:
                 # Continuation rows hang under the text, indented by the
                 # measured prefix width (exact on every backend).
                 cells = row
-                x0 = qind + prefix_w
+                x0 = text_x
             height = max((line_height(st) for _, st, _ in cells), default=line_height(base))
             hlevel = sem.level if sem.block == "heading" else 0
             rows.append(_Row(x0, cells, height, quote=qd, heading=hlevel))
+
+    def _image_size(self, lc: LayoutContext, src: str) -> tuple[int, int] | None:
+        """``lc.measure_image(src)``, remembered for as long as the document."""
+        if src not in self._image_sizes:
+            self._image_sizes[src] = lc.measure_image(src)
+        return self._image_sizes[src]
+
+    def _layout_images(
+        self,
+        sem: _SemLine,
+        job: _LayoutJob,
+        width: float,
+        lc: LayoutContext,
+        theme: Theme,
+        measure: Callable[..., float],
+        line_height: Callable[[Style], float],
+        body_size: float,
+    ) -> None:
+        """Lay out an ``images`` block: its pictures left to right at their
+        natural size (an HTML ``width`` / ``height`` wins, as in a browser),
+        wrapping to another row when the next does not fit. Where a picture
+        cannot be drawn (a terminal without graphics, a format the backend
+        does not read) the block reads as its alt texts instead, each a link
+        when the picture was one."""
+        qd = sem.quote_depth
+        qind = qd * _QUOTE_INDENT + sem.inset
+        avail = max(1.0, width - qind)
+        pbw, pbh = lc.pixel_base
+        placed: list[tuple[str, str, str | None, float, float]] = []
+        for raw, alt, href, aw, ah in sem.images or []:
+            src = self._resolve_src(raw) if raw else None
+            size = self._image_size(lc, src) if src and lc.images else None
+            if not (size and size[0] > 0 and size[1] > 0):
+                placed = []
+                break
+            pw, ph = size
+            if aw and ah:
+                pw, ph = aw, ah
+            elif aw:
+                pw, ph = aw, ph * aw / pw
+            elif ah:
+                pw, ph = pw * ah / ph, ah
+            w = min(avail, _natural_width(pw, lc))
+            h = aspect_extent(w, True, pw, ph, pbw, pbh)
+            placed.append((src, alt, href, w, h))
+        if not placed:
+            runs: list[InlineRun] = []
+            for _raw, alt, href, _aw, _ah in sem.images or []:
+                if not alt:
+                    continue
+                if runs:
+                    runs.append(("   ", frozenset(), None))
+                runs.append((alt, frozenset({"link"}) if href else frozenset(), href))
+            if runs:
+                self._layout_sem_rows(replace(sem, block="para", runs=runs, images=None),
+                                      job, width, lc, theme, measure, line_height, body_size)
+            return
+        base = _block_style("para", 0, self.style, theme, self.text_font,
+                            self.code_font, self.heading_scales, body_size)
+        gap = measure("  ", base)
+        # Between wrapped rows, the room a browser's line box leaves under an
+        # inline image (a pixel layout; a grid has no fraction of a row).
+        gap_y = 0.0 if lc.snap else 0.3 * job.pitch
+        line: list[tuple[float, str, str | None, float, float, str | None]] = []
+        x = qind
+        first = [True]
+
+        def emit() -> None:
+            if line:
+                # A later row carries the gap above its pictures, which sit at
+                # its bottom: the space falls between the rows.
+                lead = 0.0 if first[0] else gap_y
+                first[0] = False
+                height = _snap_rows(max(h for *_, h, _href in line) + lead, lc)
+                job.rows.append(_Row(qind, [], height, quote=qd, images=list(line)))
+                line.clear()
+
+        for src, alt, href, w, h in placed:
+            if line and x + w > qind + avail + 1e-6:
+                emit()
+                x = qind
+            line.append((x, src, alt or None, w, h, href))
+            x += w + gap
+        emit()
 
     def _layout_code(
         self, sem: _SemLine, width: float, measure, line_height, theme: Theme, qd: int,
@@ -2105,11 +2743,14 @@ class MarkdownView(Widget):
         def norm(c: "list[InlineRun] | _CellImage") -> "list[InlineRun] | _CellImage":
             if isinstance(c, _CellImage):
                 src = self._resolve_src(c.path) if c.path else None
-                size = lc.measure_image(src) if lc is not None and src else None
+                size = self._image_size(lc, src) if lc is not None and src else None
                 if src and size and size[0] > 0 and size[1] > 0:
                     sized[id(c)] = (src, size)
                     return c
-                return [(c.alt, frozenset(), None)] if c.alt else []
+                alt = [(c.alt, frozenset(), None)] if c.alt else []
+                if alt and c.caption:
+                    alt.append(("\n", frozenset(), None))
+                return alt + list(c.caption)
             return c
 
         header_cells = [norm(c) for c in tbl.header]
@@ -2122,8 +2763,9 @@ class MarkdownView(Widget):
                 src_size = sized[id(c)]
                 # The image's own width in base units (physical pixels per base
                 # unit: a cell, on a grid). It shrinks to whatever its column
-                # gets, so it asks for no minimum.
-                return 0.0, _natural_width(src_size[1][0], lc)
+                # gets, so it asks for no minimum; a caption asks for its own.
+                lo, hi = _content_widths(to_spans(c.caption, b), measure) if c.caption else (0.0, 0.0)
+                return lo, max(hi, _natural_width(src_size[1][0], lc))
             return _content_widths(to_spans(c, b), measure)
 
         min_w = [0.0] * ncol
@@ -2165,8 +2807,8 @@ class MarkdownView(Widget):
             # draw() also fills the band across the row so the gaps carry it too.
             cells: list[tuple[float, float, str, list[list[Span]]]] = []
             images: list[tuple[str, str | None, float, float] | None] = []
-            n_lines = 1
-            img_h = 0.0
+            text_dy: list[float] = []
+            cell_h = self._line_pitch
             for j, (text_x, w, align) in enumerate(cols):
                 c = cell_runs[j] if j < len(cell_runs) else []
                 if isinstance(c, _CellImage):
@@ -2178,19 +2820,25 @@ class MarkdownView(Widget):
                     pbw, pbh = lc.pixel_base
                     iw = min(w, _natural_width(pw, lc))
                     ih = aspect_extent(iw, True, pw, ph, pbw, pbh)
-                    img_h = max(img_h, ih)
                     images.append((src, c.alt or None, iw, ih))
-                    cells.append((text_x, w, align, [[]]))
+                    dy = _snap_rows(ih, lc)
+                    cap = (_wrap_spans(to_spans(c.caption, base_style), w, measure, word=True)
+                           if c.caption else [[]])
+                    text_dy.append(dy if c.caption else 0.0)
+                    cell_h = max(cell_h, dy + (len(cap) * self._line_pitch if c.caption else 0.0))
+                    cells.append((text_x, w, align, cap))
                     continue
                 images.append(None)
+                text_dy.append(0.0)
                 lines = _wrap_spans(to_spans(c, base_style), w, measure, word=True)
-                n_lines = max(n_lines, len(lines))
+                cell_h = max(cell_h, len(lines) * self._line_pitch)
                 cells.append((text_x, w, align, lines))
-            height = max(n_lines * self._line_pitch, _snap_rows(img_h, lc)) + 2 * cell_pad_v
+            height = cell_h + 2 * cell_pad_v
             return _Row(
                 qind, [], height, quote=qd,
                 table=_TableRow(cells, edges, pad_v=cell_pad_v, bg=band_bg, header=header,
-                                images=images if any(images) else None),
+                                images=images if any(images) else None,
+                                text_dy=text_dy if any(text_dy) else None),
             )
 
         # The header always takes a distinct fill. Body rows: a vector backend
@@ -2229,6 +2877,7 @@ class MarkdownView(Widget):
         # Keep the style-aware measurement so a later mouse event can hit-test a
         # pointer to a glyph and the selection highlight can place itself.
         self._measure = ctx.measure_text
+        self._epoch = ctx.measure_epoch
         theme = ctx.theme or DEFAULT_THEME
         # Use the exact (fractional) width on pixel backends so proportional text
         # wraps to the real pane edge, not a column-snapped one.
@@ -2253,15 +2902,27 @@ class MarkdownView(Widget):
             self._styled_with = (theme, self.style)
         self._layout_lc, self._layout_theme = lc, theme
         self._drawn = True
-        self._layout(full_w, lc, theme, max_h=view_h)
-        show_bar = self._row_tops[-1] > view_h
+        # A draw at another width than the last one is a resize in progress,
+        # which draws a new width every frame: lay out only what shows, and
+        # leave the rest of the document to the ticks once the width holds.
+        resizing = self._drawn_w is not None and full_w != self._drawn_w
+        self._drawn_w = full_w
+        if resizing and self._drawn_bar and self._estimated_content_h() > 1.5 * view_h:
+            # Far longer than the view: the bar stays, so the probe at the
+            # full width (only there to learn that) is spared.
+            show_bar = True
+        else:
+            self._layout(full_w, lc, theme, max_h=view_h)
+            show_bar = self._row_tops[-1] > view_h
+        self._drawn_bar = show_bar
         if show_bar:
             # A long document is laid out a slice per frame: this frame lays out
             # what is on screen (and a little more, until the slice runs out),
             # the ticks below the rest. An open search or link focus works on
             # every row, so it finishes the layout here instead.
             sliced = not self._search_pattern and self._link_focus < 0 and not self._pin_end
-            deadline = time.perf_counter() + _LAYOUT_SLICE if sliced else None
+            slice_s = 0.0 if resizing else _LAYOUT_SLICE
+            deadline = time.perf_counter() + slice_s if sliced else None
             done = self._layout(full_w - 1.0, lc, theme, deadline=deadline,
                                 min_h=self.offset + view_h)
             if not done and not self._layout_ticking:
@@ -2312,6 +2973,13 @@ class MarkdownView(Widget):
             if row.image is not None:
                 path, alt, w, h = row.image
                 ctx.draw_image(row.x0, y, path, hints={"w": w, "h": h, "fit": "contain", "alt": alt})
+                continue
+            if row.images:
+                for ix, path, alt, w, h, href in row.images:
+                    iy = y + row.height - h
+                    ctx.draw_image(ix, iy, path, hints={"w": w, "h": h, "fit": "contain", "alt": alt})
+                    if href:
+                        self._link_hits.append((ix, iy, ix + w, iy + h, href))
                 continue
             if row.rule:
                 # A full-width horizontal rule centered in the row.
@@ -2434,7 +3102,7 @@ class MarkdownView(Widget):
                 continue
             if last is None:
                 continue
-            blank = (row.image is None and row.table is None and not row.rule
+            blank = (row.image is None and not row.images and row.table is None and not row.rule
                      and row.code_bg is None and row.copy_block < 0
                      and not any(t.strip() for t, _st, _h in row.spans))
             if row.box is not None or (not blank and row.inset < last[1] + _DIV_INDENT - 1e-6):
@@ -2588,7 +3256,8 @@ class MarkdownView(Widget):
                 else:
                     ox = 0.0
                 x = text_x + ox
-                ly = y + tr.pad_v + li * self._line_pitch
+                dy = tr.text_dy[ci] if tr.text_dy else 0.0
+                ly = y + tr.pad_v + dy + li * self._line_pitch
                 for si, (text, style, href) in enumerate(line):
                     if not text:
                         continue
@@ -2711,8 +3380,9 @@ class MarkdownView(Widget):
                     ox = max(0.0, (w - lw) / 2.0)
                 else:
                     ox = 0.0
+                dy = tr.text_dy[cell_idx] if tr.text_dy else 0.0
                 out.append((cell_idx, line_idx, spans, glyphs, text_x + ox,
-                            tr.pad_v + line_idx * self._line_pitch))
+                            tr.pad_v + dy + line_idx * self._line_pitch))
         return out
 
     def _glyph_in_line(self, spans: list[Span], x: float, x_start: float) -> int:
@@ -3485,7 +4155,7 @@ class MarkdownView(Widget):
                                 visit((r, ci, li, si), href)
                 prev = None
                 continue
-            if row.image is not None or row.rule:
+            if row.image is not None or row.images or row.rule:
                 prev = None
                 continue
             if row.copy_label >= 0:
@@ -3536,8 +4206,7 @@ class MarkdownView(Widget):
             runs = list(sem.runs)
             if sem.table is not None:
                 for cell in [*sem.table.header, *(c for row in sem.table.rows for c in row)]:
-                    if not isinstance(cell, _CellImage):
-                        runs.extend(cell)
+                    runs.extend(cell.caption if isinstance(cell, _CellImage) else cell)
             if any(href for _t, _r, href in runs):
                 kinds.add("link")
                 break

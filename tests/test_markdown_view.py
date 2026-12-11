@@ -13,6 +13,7 @@ from puikit.widgets.markdown_view import (
     DEFAULT_CODE_FONT,
     DEFAULT_HEADING_SCALES,
     DEFAULT_TEXT_FONT,
+    _CellImage,
     _block_style,
     _parse_inline,
     _search_bg,
@@ -166,6 +167,21 @@ def test_bullet_marker_rendered(backend):
     panel.add(MarkdownView("- one\n- two"), x=0, y=0, w=24, h=8)
     panel.render()
     assert "•" in backend.snapshot()[0]
+
+
+def test_list_is_indented_like_github():
+    # Each level pads its text _LIST_INDENT in from its parent's, the marker
+    # hanging right-aligned before the text; a wrapped line hangs under it.
+    b = MemoryBackend(width=24, height=8, capabilities=PROFILE_TUI)
+    panel = Panel(b)
+    src = "- one two three four five six\n  - nested\n1. first"
+    panel.add(MarkdownView(src), x=0, y=0, w=24, h=8)
+    panel.render()
+    lines = b.snapshot()
+    assert lines[0].startswith(" • one")
+    assert lines[1].startswith("   ") and lines[1][3] != " "
+    assert lines[2].startswith("    • nested")
+    assert lines[3].startswith("1. first")
 
 
 def test_long_paragraph_wraps(backend):
@@ -2354,3 +2370,213 @@ def test_a_field_box_has_half_block_bands_on_tui():
     assert backend.style_at(x, y - 1).fg == field
     assert backend.style_at(x, y + 1).fg == field
     assert backend.style_at(rows[y].index("hello"), y).bg == field
+
+
+# --- CommonMark / GitHub fidelity ---------------------------------------------
+
+
+def _plain(runs):
+    return [(t, set(r)) for t, r, _ in runs]
+
+
+def test_emphasis_nests_through_a_delimiter_stack():
+    runs = _parse_inline("*(none; **Subshell Here** in mode)*")
+    assert _plain(runs) == [("(none; ", {"italic"}), ("Subshell Here", {"italic", "bold"}),
+                            (" in mode)", {"italic"})]
+    runs = _parse_inline("**between *a* and *b***")
+    assert ("b", {"bold", "italic"}) in _plain(runs)
+    assert "*" not in "".join(t for t, _, _ in runs)
+
+
+def test_a_lone_star_does_not_pair_with_a_later_closer():
+    runs = _parse_inline("wildcards (*, ?, []) and *inside* one")
+    assert _plain(runs) == [("wildcards (*, ?, []) and ", set()), ("inside", {"italic"}),
+                            (" one", set())]
+
+
+def test_code_span_drops_one_padding_space_each_side():
+    assert _plain(_parse_inline("`` ` ``")) == [("`", {"code"})]
+    assert _plain(_parse_inline("`` `x` is `` y"))[0] == ("`x` is", {"code"})
+    assert _plain(_parse_inline("`  two  `")) == [(" two ", {"code"})]
+
+
+def test_code_span_closes_only_on_an_equal_backtick_run():
+    assert _plain(_parse_inline("``a`b``")) == [("a`b", {"code"})]
+
+
+def test_entities_decode():
+    assert "".join(t for t, _, _ in _parse_inline("a &amp; &lt;dir&gt; &#169;")) == "a & <dir> ©"
+
+
+def test_inline_html_tags_apply_their_roles():
+    assert _plain(_parse_inline("<kbd>method</kbd> x")) == [("method", {"code"}), (" x", set())]
+    assert _plain(_parse_inline("<b>`role`</b>: y"))[0] == ("role", {"bold", "code"})
+    runs = _parse_inline('<a href="https://x.y">go</a>')
+    assert runs == [("go", frozenset({"link"}), "https://x.y")]
+    assert "".join(t for t, _, _ in _parse_inline("a<br>b <span>c</span><!-- hid -->")) == "a\nb c"
+
+
+def test_a_placeholder_tag_stays_text():
+    assert "".join(t for t, _, _ in _parse_inline("run <dir> as <name>")) == "run <dir> as <name>"
+
+
+def test_list_item_takes_lazy_continuation_lines():
+    sems = [s for s in parse_markdown("- one\nlazy two\n- three") if s.block != "blank"]
+    assert [s.block for s in sems] == ["list", "list"]
+    assert "".join(t for t, _, _ in sems[0].runs) == "one lazy two"
+
+
+def test_only_an_item_numbered_one_interrupts_a_paragraph():
+    sems = [s for s in parse_markdown("default\n3) and more\n1. real") if s.block != "blank"]
+    assert [s.block for s in sems] == ["para", "list"]
+    assert "3) and more" in "".join(t for t, _, _ in sems[0].runs)
+
+
+def test_next_item_ends_a_paragraph_inside_an_item():
+    src = "1. a\n\n   para in a\n2. b\n3. c"
+    sems = [s for s in parse_markdown(src) if s.block != "blank"]
+    assert [s.block for s in sems] == ["list", "para", "list", "list"]
+
+
+def test_list_depth_follows_content_columns():
+    sems = [s for s in parse_markdown("10. a\n    - b\n- c") if s.block == "list"]
+    assert [s.level for s in sems] == [0, 1, 0]
+
+
+def test_indented_code_block():
+    sems = [s for s in parse_markdown("para\n\n    code line\n      more\n\nafter") if s.block != "blank"]
+    assert [s.block for s in sems] == ["para", "code", "para"]
+    assert [t for t, _, _ in sems[1].runs] == ["code line", "  more"]
+
+
+def test_four_spaces_continue_a_paragraph():
+    sems = [s for s in parse_markdown("para\n    still para") if s.block != "blank"]
+    assert [s.block for s in sems] == ["para"]
+
+
+def test_fence_in_a_list_item_loses_the_item_indent_and_sits_under_it():
+    src = "1. step\n\n   ```\n   cmd\n     arg\n   ```\n\n   more\n\nout"
+    sems = [s for s in parse_markdown(src) if s.block != "blank"]
+    code = next(s for s in sems if s.block == "code")
+    assert [t for t, _, _ in code.runs] == ["cmd", "  arg"]
+    assert code.inset > 0
+    more = next(s for s in sems if s.block == "para" and s.runs[0][0] == "more")
+    assert more.inset == code.inset
+    out = next(s for s in sems if s.block == "para" and s.runs[0][0] == "out")
+    assert out.inset == 0
+
+
+def test_html_comment_block_is_hidden():
+    sems = [s for s in parse_markdown("<!-- a\nb -->\ntext") if s.block != "blank"]
+    assert [s.block for s in sems] == ["para"]
+
+
+def test_html_block_images_and_heading():
+    src = '<p>\n  <a href="x"><img src="a.svg" alt="A" /></a>\n  <img src="b.png">\n</p>\n\n<h2 align="center">Title</h2>'
+    sems = [s for s in parse_markdown(src) if s.block != "blank"]
+    row = next(s for s in sems if s.block == "images")
+    assert [(src, alt, href) for src, alt, href, _w, _h in row.images] == [
+        ("a.svg", "A", "x"), ("b.png", "", None)]
+    assert any(s.block == "heading" and s.level == 2 for s in sems)
+
+
+def test_html_images_split_at_text_and_take_width_attrs():
+    src = '<p><img src="a.png" width="280"> <img src="b.png" height="20px"> words <img src="c.png" width="50%"></p>'
+    blocks = [s for s in parse_markdown(src) if s.block != "blank"]
+    assert [s.block for s in blocks] == ["images", "para", "images"]
+    assert [(w, h) for _s, _a, _h, w, h in blocks[0].images] == [(280, None), (None, 20)]
+    assert blocks[2].images[0][3] is None
+
+
+def _png_file(tmp_path, name, w, h):
+    path = tmp_path / name
+    path.write_bytes(_png_bytes(w, h))
+    return str(path)
+
+
+def _gui_rows(src, base_dir, width=60):
+    view = MarkdownView(src, base_dir=base_dir)
+    backend = MemoryBackend(width=width, height=20, capabilities=PROFILE_GUI_DESKTOP)
+    panel = Panel(backend)
+    panel.add(view, x=0, y=0, w=width, h=20)
+    panel.render()
+    return view, [r for r in view._rows if r.images]
+
+
+def test_html_images_flow_side_by_side_and_wrap(tmp_path):
+    for name in "abc":
+        _png_file(tmp_path, name + ".png", 190, 36)
+    src = ('<p>\n  <a href="https://w"><img src="a.png"></a>\n  &nbsp;\n'
+           '  <a href="https://m"><img src="b.png"></a>\n  <img src="c.png">\n</p>')
+    view, rows = _gui_rows(src, str(tmp_path), width=700)
+    assert len(rows) == 1 and len(rows[0].images) == 3
+    xs = [it[0] for it in rows[0].images]
+    assert xs == sorted(xs) and xs[1] > xs[0] + rows[0].images[0][3] - 1e-6
+    hrefs = [h for *_, h in view._link_hits if h in ("https://w", "https://m")]
+    assert hrefs == ["https://w", "https://m"]
+    # Too narrow for all three: they wrap, keeping their size, a gap
+    # between the rows.
+    _view, rows = _gui_rows(src, str(tmp_path), width=300)
+    assert len(rows) > 1
+    assert rows[1].height > rows[1].images[0][4] and rows[0].height == rows[0].images[0][4]
+
+
+def test_a_resize_lays_out_only_what_shows_and_reuses_measures(tmp_path):
+    _png_file(tmp_path, "a.png", 40, 10)
+    src = "\n\n".join(f"Paragraph {i} with some words to wrap" for i in range(400))
+    src += '\n\n<p><img src="a.png"></p>'
+    view = MarkdownView(src, base_dir=str(tmp_path))
+    backend = MemoryBackend(width=80, height=10, capabilities=PROFILE_GUI_DESKTOP)
+    sizes = []
+    real = backend.image_size
+    backend.image_size = lambda s: sizes.append(s) or real(s)
+    panel = Panel(backend)
+    panel.add(view, x=0, y=0, w=80, h=10)
+    view._layout_ticking = True   # no ticks: drive the slices by hand
+    panel.render()
+    view._extend_layout()
+    assert view._layout_done and len(sizes) == 1
+    measured = len(view._measure_memo)
+    panel2 = Panel(backend)
+    panel2.add(view, x=0, y=0, w=60, h=10)
+    panel2.render()
+    # The new width shows its rows at once and leaves the rest for later.
+    assert not view._layout_done and view._row_tops[-1] >= 10
+    assert len(view._measure_memo) == measured   # every word was measured before
+    view._extend_layout()
+    assert view._layout_done and len(sizes) == 1  # the image was not read again
+
+
+def test_html_images_read_as_alt_links_without_graphics(tmp_path):
+    _png_file(tmp_path, "a.png", 190, 36)
+    view = MarkdownView('<p><a href="https://w"><img src="a.png" alt="Get it"></a></p>',
+                        base_dir=str(tmp_path))
+    backend = MemoryBackend(width=30, height=6, capabilities=PROFILE_TUI)
+    panel = Panel(backend)
+    panel.add(view, x=0, y=0, w=30, h=6)
+    panel.render()
+    assert "Get it" in backend.snapshot()[0]
+    assert any(h == "https://w" for *_, h in view._link_hits)
+
+
+def test_html_table_becomes_a_table():
+    src = ('<table>\n<tr><th>GUI</th><th>TUI</th></tr>\n<tr><td>\n\nhttps://x.y/v\n\n</td>'
+           '<td><img src="t.gif" alt="T"></td></tr>\n</table>')
+    tbl = next(s.table for s in parse_markdown(src) if s.block == "table")
+    assert [r[0][0] for r in tbl.header] == ["GUI", "TUI"]
+    assert isinstance(tbl.rows[0][1], _CellImage) and tbl.rows[0][1].path == "t.gif"
+
+
+def test_table_cell_image_takes_a_caption():
+    src = "| a |\n|---|\n| <img src=\"d.jpg\" width=\"260\"><br>**Dark+** |"
+    cell = next(s.table for s in parse_markdown(src) if s.block == "table").rows[0][0]
+    assert isinstance(cell, _CellImage) and cell.path == "d.jpg"
+    assert _plain(cell.caption) == [("Dark+", {"bold"})]
+
+
+def test_br_breaks_a_table_cell_line(backend):
+    panel = Panel(backend)
+    panel.add(MarkdownView("| A |\n|---|\n| x<br>y |"), x=0, y=0, w=24, h=8)
+    panel.render()
+    text = "\n".join(backend.snapshot())
+    assert "<br>" not in text and "x" in text and "y" in text
