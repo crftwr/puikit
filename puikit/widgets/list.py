@@ -24,6 +24,8 @@ from ._input import is_activate
 from .base import SELECTION_OPACITY, Widget, draw_list_row, selected_row_style, tap_pitch
 
 
+_NO_IDENTITY = object()  # set_items(key=): nothing was selected
+
 class ListView(Widget):
     focusable = True
 
@@ -120,13 +122,47 @@ class ListView(Widget):
 
     # --- item management -----------------------------------------------------
 
-    def set_items(self, items: Sequence[Any]) -> None:
+    def set_items(self, items: Sequence[Any], *,
+                  key: Callable[[Any], Any] | None = None) -> None:
         """Replace the items, discarding cached row widgets so the factory
         rebuilds them. Use this instead of mutating ``items`` in place when a
-        row_factory is set, so the cached widgets stay in sync."""
+        row_factory is set, so the cached widgets stay in sync.
+
+        By default this is a new list to look at: the selection is clamped by
+        index and the view goes back to the top.
+
+        ``key`` is for the *same* list fetched again (a monitor, a process
+        list, a log tail): called on an item, it returns that item's identity.
+        The selection then follows the identity of the previously selected
+        item to wherever it now sits, and the scroll offset is kept, so a
+        refresh neither moves the cursor to a different item nor scrolls the
+        view. When the selected item is gone, the selection is clamped by
+        index as in the default, and the offset is still kept."""
+        old_items = self.items
+        previous = self.selected
+        identity = _NO_IDENTITY
+        if key is not None and 0 <= previous < len(old_items):
+            identity = key(old_items[previous])
         self.items = list(items)
         self._rows = [None] * len(self.items)
         self._measured_row_h = None  # re-measure the (possibly new) row widget
+        if key is not None:
+            # Keep the offset; draw clamps it to the new length. Write the
+            # selection directly: the setter would scroll it into view.
+            index = previous
+            if identity is not _NO_IDENTITY:
+                for i, item in enumerate(self.items):
+                    if key(item) == identity:
+                        index = i
+                        break
+            if index < 0:
+                pass
+            elif self.items:
+                index = max(0, min(index, len(self.items) - 1))
+            else:
+                index = -1 if self.allow_no_selection else 0
+            self._selected = index
+            return
         if self.selected < 0:
             pass                     # nothing was selected; nothing becomes selected
         elif self.items:
