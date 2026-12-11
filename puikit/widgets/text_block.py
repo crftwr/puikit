@@ -21,7 +21,7 @@ from ..backend import DEFAULT_STYLE, Style
 from ..event import Event
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
-from ..text import wrap_text
+from ..text import _split_lines, wrap_text
 from ..theme import DEFAULT_THEME
 from ._selection import SelectableText
 from .base import Widget
@@ -51,7 +51,7 @@ class TextBlock(SelectableText, Widget):
 
     @property
     def lines(self) -> list[str]:
-        return self.text.split("\n")
+        return _split_lines(self.text)
 
     def _display_lines(self, width: float, measure) -> list[str]:
         """The logical lines folded to ``width`` when wrapping is on, else the

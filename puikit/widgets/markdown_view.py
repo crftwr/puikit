@@ -845,9 +845,15 @@ def _code_texts(sems: list[_SemLine]) -> list[str]:
     return ["\n".join(t for t, _, _ in sem.runs) for sem in sems if sem.block == "code"]
 
 
+_MD_LINE_END_RE = re.compile(r"\r\n|\r|\n")
+
+
 def parse_markdown(src: str) -> list[_SemLine]:
     """Parse Markdown source into the semantic line list the view lays out."""
-    lines = src.split("\n")
+    # CommonMark's line endings: LF, CR or CRLF. A CRLF file split at LF alone
+    # kept a "\r" on every line: in code blocks it reached the draw, and a
+    # table's rows no longer ended in "|" (#217).
+    lines = _MD_LINE_END_RE.split(src)
     refs, lines = _collect_refs(lines)
     return _parse_lines(lines, refs)
 
