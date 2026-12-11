@@ -927,10 +927,14 @@ class Backend(ABC):
         with a native loader overrides this to ask it instead, which is what
         makes the size — and so the layout — available for every format that
         backend can actually draw, not just the four the header parse knows."""
+        from . import _resvg
         from .image import image_size, is_raster
 
         if is_raster(source):
             return source.size
+        if _resvg.is_svg(source):
+            # resvg, when it is installed, is every backend's SVG decoder.
+            return _resvg.size(source)
         return image_size(source)
 
     def image_formats(self) -> frozenset[str]:

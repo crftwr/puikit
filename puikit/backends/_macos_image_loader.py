@@ -86,6 +86,23 @@ def pixel_size(path: Any) -> tuple[int, int] | None:
         return None
 
 
+def vector_size(path: Any) -> tuple[int, int] | None:
+    """The ``(width, height)`` of a file ImageIO does not read but ``NSImage``
+    draws - an SVG - in points, which is the CSS pixel size a browser lays it
+    out at; ``None`` when ``NSImage`` cannot read it either."""
+    try:
+        with objc.autorelease_pool():
+            image = NSImage.alloc().initWithContentsOfFile_(str(path))
+            if image is None:
+                return None
+            size = image.size()
+            if size.width <= 0 or size.height <= 0:
+                return None
+            return (max(1, round(size.width)), max(1, round(size.height)))
+    except Exception:
+        return None
+
+
 def decode(path: Any, side: Any = 0) -> Decoded | None:
     """Decode ``path`` with its long side at most ``side`` pixels (0: full
     size). ``side`` may instead be a function of the file's upright pixel

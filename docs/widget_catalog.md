@@ -193,7 +193,7 @@ Inline mixed styles, links, flowing content.
   whatever its scheme, so a host can give links in-app meanings and decline the
   rest to the built-in behavior),
   and **block images** (sized to aspect ratio via `aspect_extent`, alt glyph on
-  TUI; a table cell that is *exactly one* image renders it fitted to its column
+  TUI; a table cell that opens with an image renders it fitted to its column
   — the side-by-side screenshot table. A relative path resolves against
   `base_dir` — `from_file` defaults it to the document's directory — and an
   `http(s)://` source is fetched once into a temp cache by a background thread,
@@ -215,6 +215,25 @@ Inline mixed styles, links, flowing content.
   steps, a thin line joining the dots of bullets that follow one another (a
   box or plain text between them breaks it); an unknown name keeps its content as is. `pad_x` pads the content on
   both sides inside the view, its scrollbar staying at the edge.
+  The parse follows CommonMark where GitHub's rendering depends on it:
+  emphasis pairs through a **delimiter stack** (`*a **b** c*` nests), a code
+  span drops one padding space each side (``` `` ` `` ``` is a backtick),
+  entities decode, a list item takes **lazy continuation** lines and a block
+  indented to its content column (a second paragraph, a fenced block, which
+  sits under the item's text and loses only the item's indentation), only an
+  item numbered 1 may start a list mid-paragraph, and a line indented four
+  columns past its container is an **indented code block**. Lists are padded
+  per level as GitHub pads them, the marker hanging right-aligned before the
+  text. **Raw HTML** reads the way GitHub's sanitized view does: `<b>` / `<i>` /
+  `<kbd>` / `<code>` / `<s>` / `<a href>` / `<br>` apply inline, other known
+  elements drop away, a comment is hidden, and an HTML block renders its
+  `<img>`s side by side as a browser flows them (natural size, a `width` /
+  `height` attribute winning; a click on one inside `<a href>` follows it; the
+  alt texts on a backend that cannot draw them), its `<h1>`..`<h6>` as headings
+  and a `<table>` as a table. On macOS an SVG has a size too
+  (`image_size` asks `NSImage`, which draws it). A tag name that is no HTML element (`<dir>`, `<name>`) stays text, the
+  placeholder its writer meant. A table cell that opens with an image takes
+  any text after it (`<img ...><br>**Dark+**`) as a caption under the image.
   Virtualized over variable row heights.
   **`measure(lc, "y", width)`** reports the document's laid-out height at a
   width — the same layout `draw` runs (which now takes a `LayoutContext`), on a

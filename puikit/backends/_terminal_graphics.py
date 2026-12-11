@@ -141,6 +141,7 @@ def detect_protocol(env: dict[str, str] | None = None) -> str | None:
 #: began keying their own caches through it too — the identity of an image
 #: source was never a terminal concern. Kept importable here because that is
 #: where every caller in the toolkit already reaches for it.
+from .. import _resvg  # noqa: E402
 from ..image import source_key  # noqa: E402,F401  (re-export)
 from ._image_cache import MISS, ImageCache  # noqa: E402
 
@@ -202,7 +203,9 @@ def extensions() -> frozenset[str]:
             ext.lower() for ext, fmt in Image.registered_extensions().items()
             if fmt in Image.OPEN
         )
-    return pillow | platform_extensions()
+    # resvg renders SVG into a Pillow image, so it counts only beside Pillow.
+    svg = _resvg.SUFFIXES if pillow and _resvg.available() else frozenset()
+    return pillow | platform_extensions() | svg
 
 
 def natural_size(path: Any) -> tuple[int, int] | None:
@@ -228,6 +231,8 @@ def natural_size(path: Any) -> tuple[int, int] | None:
     before a pixel is read, the JPEG one reports the stored size. The decode
     lands in the cache ``render`` draws from, as above. The common formats never
     get here tagged — the header parse answers a JPEG first."""
+    if _resvg.is_svg(path):
+        return _resvg.size(path)
     from ..image import ORIENTATION_TAG
 
     try:
@@ -350,6 +355,14 @@ def _open(source: Any):
     if is_raster(source):
         try:
             image = source.to_pillow()
+        except Exception:
+            image = None
+    elif _resvg.is_svg(source) and _resvg.available():
+        # Pillow reads no SVG: resvg renders it, at twice its own size so a
+        # cell box larger than its CSS pixels still has the detail.
+        raster = _resvg.raster(source, lambda w, h: 2 * max(w, h))
+        try:
+            image = raster.to_pillow() if raster is not None else None
         except Exception:
             image = None
     else:
