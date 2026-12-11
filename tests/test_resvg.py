@@ -2,6 +2,8 @@
 backends asking it. The rendering tests need the library in puikit/_bin/
 (scripts/fetch_resvg.py) and skip without it; the rest hold either way."""
 
+import sys
+
 import pytest
 
 from puikit import _resvg
@@ -90,3 +92,30 @@ def test_without_the_library_svg_is_unknown(monkeypatch, button):
     assert not _resvg.available()
     assert _resvg.size(button) is None and _resvg.render(button) is None
     assert MemoryBackend(width=4, height=4).image_size(button) is None
+
+
+needs_macos = pytest.mark.skipif(sys.platform != "darwin", reason="macOS image loader")
+
+
+@needs_lib
+@needs_macos
+def test_macos_decodes_svg_with_resvg_at_the_side_asked(button):
+    from puikit.backends import _macos_image_loader as loader
+    decoded = loader.decode(button, 380)
+    size = decoded.image.size()
+    rep = decoded.image.representations()[0]
+    # Points stay the SVG's own CSS size; the bitmap behind is what was asked.
+    assert (size.width, size.height) == (190, 36)
+    assert (rep.pixelsWide(), rep.pixelsHigh()) == (380, 72)
+    # A vector: any size up to resvg's limit may be asked for again.
+    assert decoded.pixels == 380 and decoded.full == _resvg.MAX_SIDE
+    blue = rep.colorAtX_y_(20, 36)
+    assert round(blue.blueComponent() * 255) == 0xDA and blue.alphaComponent() == 1.0
+
+
+@needs_macos
+def test_macos_without_the_library_keeps_the_lazy_nsimage(monkeypatch, button):
+    from puikit.backends import _macos_image_loader as loader
+    monkeypatch.setattr(_resvg, "available", lambda: False)
+    decoded = loader.decode(button, 380)
+    assert decoded is not None and decoded.pixels == 0 and decoded.full == 0

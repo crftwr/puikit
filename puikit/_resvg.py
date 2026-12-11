@@ -16,9 +16,11 @@ format elsewhere, where a document shows the picture's alt text instead.
 Why one decoder for every backend rather than each platform's: Direct2D's SVG
 support draws no ``<text>`` (a badge or a button comes out as a blank shape),
 the terminals decode through Pillow, which reads no SVG at all, and Android's
-decoder has none either. resvg renders the same picture everywhere, into the
-straight-alpha :class:`~puikit.image.RasterImage` (or, for Windows, the
-premultiplied BGRA its bitmaps take) that every backend already draws.
+decoder has none either. macOS's ``NSImage`` does draw SVG, but it goes to
+resvg too, so a document looks the same on every platform. resvg renders the
+same picture everywhere, into the straight-alpha
+:class:`~puikit.image.RasterImage` (or, for Windows and macOS, the
+premultiplied bitmap they take) that every backend already draws.
 
 The system fonts are loaded once, on the first SVG, and shared; a parse and a
 render hold a lock, so the worker threads decoding images take turns (an SVG

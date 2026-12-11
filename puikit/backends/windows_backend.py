@@ -1275,7 +1275,8 @@ def _decode_image_file(path: Any, side: Any) -> Any:
         if rendered is None:
             return None
         rgba, w, h, full_w, full_h = rendered
-        return _resvg.premultiplied_to_bgra(rgba), w, h, full_w, full_h
+        # The sixth item: a vector, which may be asked for any size.
+        return _resvg.premultiplied_to_bgra(rgba), w, h, full_w, full_h, True
     return native.wic_decode_pixels(native.wic_thread_factory(), str(path), side)
 
 
@@ -4941,13 +4942,16 @@ class WindowsBackend(Backend):
         else:
             if self._render_target is None:
                 return
-            data, w, h, full_w, full_h = result
+            data, w, h, full_w, full_h, *vector = result
+            # A vector (an SVG) has no resolution of its own: a zoom or a high
+            # DPI may ask for more pixels than its CSS size, up to resvg's limit.
+            full = _resvg.MAX_SIDE if vector and vector[0] else max(full_w, full_h)
             bitmap = native.rt_create_bitmap_from_premultiplied(
                 self._render_target, data, w, h)
             entry = None
             if bitmap is not None:
                 entry = _loader.Decoded((bitmap, w, h), pixels=max(w, h),
-                                        full=max(full_w, full_h), nbytes=w * h * 4,
+                                        full=full, nbytes=w * h * 4,
                                         size=(full_w, full_h))
             self._image_cache.put(key, entry, 0 if entry is None else entry.nbytes)
         if self._image_wait_deadline is not None:

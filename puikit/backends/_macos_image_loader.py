@@ -27,8 +27,14 @@ arrives.
 
 What stays as it was: ImageIO keeps the embedded colour profile (Display P3
 photos stay P3), applies the EXIF orientation (``WithTransform``), and reads
-every format AppKit's own loader reads. A file ImageIO cannot read (SVG) keeps
-the old lazy ``NSImage``, decoded on draw, because nothing else can draw it.
+every format AppKit's own loader reads.
+
+An SVG goes to resvg (``puikit._resvg``), the decoder every other backend uses,
+so a document's buttons and badges come out the same on every platform: it is
+rendered on the worker at the pixels the draw needs, like any picture, and,
+being a vector, it may be asked for more pixels than its own size (Retina, a
+zoom) up to resvg's limit. Without the library an SVG keeps the old lazy
+``NSImage``, decoded on draw.
 """
 
 from __future__ import annotations
@@ -36,7 +42,7 @@ from __future__ import annotations
 from typing import Any
 
 import objc
-from AppKit import NSImage
+from AppKit import NSBitmapImageRep, NSColorSpace, NSDeviceRGBColorSpace, NSImage
 from Foundation import NSURL
 
 try:
@@ -55,6 +61,7 @@ try:
 except ImportError:  # pragma: no cover - older/partial PyObjC
     HAVE_IMAGEIO = False
 
+from .. import _resvg
 from ..image import upright_size
 from ._image_loader import Decoded
 
@@ -103,14 +110,45 @@ def vector_size(path: Any) -> tuple[int, int] | None:
         return None
 
 
+def _svg_image(rgba: bytes, width: int, height: int, size: tuple[float, float]) -> Any:
+    """An ``NSImage`` over resvg's premultiplied RGBA (sRGB), sized in the
+    SVG's own CSS pixels as points - what a lazy ``NSImage`` of the file
+    reported - so the fit and ``src`` math is unchanged."""
+    rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel_(
+        (rgba, None, None, None, None), width, height, 8, 4, True, False,
+        NSDeviceRGBColorSpace, 0, width * 4, 32)   # 0: premultiplied, alpha last
+    if rep is None:
+        return None
+    rep = rep.bitmapImageRepByRetaggingWithColorSpace_(NSColorSpace.sRGBColorSpace()) or rep
+    image = NSImage.alloc().initWithSize_(size)
+    image.addRepresentation_(rep)
+    return image
+
+
+def _decode_svg(path: Any, side: Any) -> Decoded | None:
+    rendered = _resvg.render(path, side)
+    if rendered is None:
+        return None
+    rgba, width, height, full_w, full_h = rendered
+    image = _svg_image(rgba, width, height, (full_w, full_h))
+    if image is None:
+        return None
+    # full: a vector has no resolution of its own, so any size up to resvg's
+    # limit may be asked for again.
+    return Decoded(image, max(width, height), _resvg.MAX_SIDE, width * height * 4)
+
+
 def decode(path: Any, side: Any = 0) -> Decoded | None:
     """Decode ``path`` with its long side at most ``side`` pixels (0: full
     size). ``side`` may instead be a function of the file's upright pixel
     ``(width, height)``, for a caller that needs the aspect to know the size
     and should not read the file itself to learn it. Safe on any thread.
     ``None`` when the file is not an image at all; a file only ``NSImage``
-    reads comes back lazy (``pixels == 0``)."""
+    reads comes back lazy (``pixels == 0``); an SVG goes to resvg when it is
+    there."""
     with objc.autorelease_pool():
+        if _resvg.is_svg(path) and _resvg.available():
+            return _decode_svg(path, side)
         lazy = NSImage.alloc().initWithContentsOfFile_(str(path))
         if lazy is None:
             return None

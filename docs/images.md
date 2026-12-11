@@ -232,7 +232,7 @@ know the mode ignores it. Text-only frames are left alone.
 
 | Backend | Decoder | `image_formats()` comes from |
 |---|---|---|
-| macOS | ImageIO on a worker thread, sized to what is shown (§11); `NSImage` for what ImageIO cannot read (SVG). `NSImage.size` reports **points**, not pixels (see §3), so `image_size` reads the pixel size from `CGImageSourceCopyPropertiesAtIndex` instead, turned upright (§10) | `NSImage.imageFileTypes()`, minus the Classic OSType codes it mixes in |
+| macOS | ImageIO on a worker thread, sized to what is shown (§11); resvg for SVG (§12), `NSImage` for one without it. `NSImage.size` reports **points**, not pixels (see §3), so `image_size` reads the pixel size from `CGImageSourceCopyPropertiesAtIndex` instead, turned upright (§10) | `NSImage.imageFileTypes()`, minus the Classic OSType codes it mixes in |
 | Windows | WIC decode on a worker thread, sized to what is shown (§11), then **manual alpha premultiply** with numpy — neither WIC's converter nor `CreateBitmap` will do it. See [`windows_backend.md`](windows_backend.md) §4 | the installed WIC decoders, enumerated (`CreateComponentEnumerator`) |
 | Web | The browser decodes (the page fetches the file's own bytes, see [`web_backend.md`](web_backend.md) §3); the replayer draws to canvas | a fixed list — the decoder is on the far end of the socket and cannot be asked |
 | VT / curses | `_terminal_graphics.py`, or the alt glyph | Pillow's own registry, plugins included, **plus the OS decoder** (§9) |
@@ -552,14 +552,19 @@ ctypes by `puikit/_resvg.py` from `puikit/_bin/` (`make resvg`, i.e.
 - **Size.** `Backend.image_size` asks resvg for an SVG: the document's own
   width and height, which are CSS pixels - the size a browser lays it out at.
   Memoized on the path, its mtime and length.
-- **Windows** renders it on the image worker at the side the draw needs (§11),
-  straight into the premultiplied BGRA its bitmaps take.
+- **Windows** and **macOS** render it on the image worker at the side the draw
+  needs (§11), straight into the premultiplied bitmap they draw (BGRA for
+  Direct2D; RGBA tagged sRGB in an `NSBitmapImageRep` on macOS, sized in the
+  SVG's own CSS pixels as points). A vector has no resolution of its own, so
+  its `Decoded.full` is resvg's limit (`MAX_SIDE`): a high DPI or a zoom asks
+  for more pixels than its CSS size, as sharp as a browser draws it.
 - **VT / curses** render it to a `RasterImage` at twice its own size, then on
   through Pillow like any picture.
 - **Android** renders it at three times its own size (a handheld's density)
   and sends it the way a `RasterImage` goes.
-- **macOS** keeps drawing it with `NSImage`, which needs no library; resvg
-  only answers the size there. **Web** leaves it to the browser.
+- **macOS** could draw SVG with `NSImage` alone, and does when the library is
+  absent; with it, resvg draws there too, so a document's SVGs look the same on
+  every platform. **Web** leaves it to the browser.
 
 Without the library nothing changes from before: an SVG is drawn where the
 platform reads it and is an unknown format elsewhere (a document shows its alt
