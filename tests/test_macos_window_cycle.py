@@ -79,3 +79,21 @@ def test_closing_another_window_leaves_the_pointers_window_alone():
     second.close()
     assert backend._cursor_window is first
     assert first in backend._clear_colors
+
+
+def test_closing_the_backend_cuts_the_main_views_way_back():
+    # #195: AppKit still holds the main view after close() and can call into
+    # it on the next turn of the run loop (a pending display, among others).
+    # With view.backend still set, that call went into a backend whose window
+    # and view were gone, and CFRunLoopRun / NSApp.run - or a second backend's
+    # event loop - died of SIGTRAP. Every view and delegate callback stops at
+    # `backend is None`, so close() has to set it.
+    from puikit.backends.macos_backend import MacOSBackend
+    backend = MacOSBackend()
+    window = SimpleNamespace(setDelegate_=lambda d: None, orderOut_=lambda s: None)
+    view = SimpleNamespace(backend=backend)
+    delegate = SimpleNamespace(backend=backend)
+    backend._window, backend._view, backend._delegate = window, view, delegate
+    backend.close()
+    assert view.backend is None and delegate.backend is None
+    assert backend._window is None and backend._view is None and backend._delegate is None

@@ -2820,6 +2820,19 @@ class MacOSBackend(Backend):
         if self._window is not None:
             self._window.setDelegate_(None)
             self._window.orderOut_(None)
+            # Cut the view's and the delegate's way back to this backend before
+            # forgetting them. AppKit still holds the view, and the next turn of
+            # the run loop can call into it (the pending display of the window
+            # just shown, among others); with its backend still set it went on
+            # into a backend whose window and view are gone, and the process
+            # died of SIGTRAP inside CFRunLoopRun / NSApp.run - which is also
+            # what an app reopening a backend runs into (#195). Each callback
+            # already stops at `backend is None`; the secondary windows' close
+            # (_let_go) does the same.
+            if self._view is not None:
+                self._view.backend = None
+            if self._delegate is not None:
+                self._delegate.backend = None
             self._window = None
             self._view = None
             self._delegate = None
