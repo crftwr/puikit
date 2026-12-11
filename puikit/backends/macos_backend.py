@@ -173,7 +173,7 @@ from ._macos_image_loader import pixel_size as _imageio_pixel_size
 from ..easing import resolve as _resolve_easing
 from ..event import CONTROL_CHAR_KEYS, Event, EventType, char_key_event, is_typed_char
 from ..font import Font, FontMetrics, FontWeight, default_face
-from ..text import cjk_segments, display_width, glyph_runs as _glyph_runs, utf16_units
+from ..text import _one_line, cjk_segments, display_width, glyph_runs as _glyph_runs, utf16_units
 
 try:
     from Quartz import (
@@ -3163,7 +3163,9 @@ class MacOSBackend(Backend):
     def measure_text(self, text: str, style: Style = DEFAULT_STYLE) -> float:
         """Displayed width of ``text`` in base units — see _measure_text_uncached.
         A frame measures the same strings in the same few styles many times (a
-        file list elides every name), so the answer is kept by (text, style)."""
+        file list elides every name), so the answer is kept by (text, style).
+        A line break counts as a space, as draw_text draws it (#217)."""
+        text = _one_line(text)
         key = (text, style)
         width = self._measure_memo.get(key)
         if width is None:
@@ -3313,7 +3315,8 @@ class MacOSBackend(Backend):
         self._back = []
 
     def draw_text(self, x: int, y: int, text: str, style: Style = DEFAULT_STYLE) -> None:
-        self._back.append(("text", x, y, text, style))
+        # One line: a break would make drawAtPoint start a second (#217).
+        self._back.append(("text", x, y, _one_line(text), style))
 
     def draw_block(self, block: Any, x: float, y: float) -> None:
         """A recorded block (DrawContext.draw_block): the display-list commands

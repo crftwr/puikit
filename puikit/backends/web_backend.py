@@ -55,6 +55,7 @@ from ..backend import (_block_commands, _moved_command,
 from ..capability import PROFILE_GUI_WEB, CapabilityProfile
 from ..event import Event, EventType, char_key_event, is_typed_char
 from ..font import Font, FontMetrics, grid_aligned
+from ..text import _one_line
 from . import _ttf
 from ._web_server import WebServer
 
@@ -608,6 +609,7 @@ class WebBackend(Backend):
         # ~1.67-column natural advance. This matches the native backends and the
         # grid draw path in _ser_text, so a mixed CJK/Latin monospace layout
         # stays column-aligned. Proportional/sized text measures by advance.
+        text = _one_line(text)     # a line break is a space, as drawn (#217)
         if grid_aligned(style.font):
             from ..text import display_width
             return float(display_width(text))
@@ -638,7 +640,8 @@ class WebBackend(Backend):
         self._back = []
 
     def draw_text(self, x: int, y: int, text: str, style: Style = DEFAULT_STYLE) -> None:
-        self._back.append(("text", x, y, text, style))
+        # One line, measured and drawn alike: a break is a space (#217).
+        self._back.append(("text", x, y, _one_line(text), style))
 
     def draw_box(
         self, x: int, y: int, w: int, h: int,

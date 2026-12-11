@@ -1750,6 +1750,24 @@ def test_flow_run_with_a_line_break_keeps_the_first_lines_baseline(monkeypatch, 
         backend.close()
 
 
+@pytest.mark.parametrize("line_break", ["\n", "\r", "\v", "\f", "\x85", "\u2028", "\u2029"])
+def test_a_line_break_draws_and_measures_as_a_space(line_break):
+    """#217: draw_text is one line. DirectWrite would start a second line at
+    the break (NO_WRAP included) and measure the run as its longest line; a
+    break now draws and measures as one space, as the VT backend's blank
+    cell does."""
+    backend = WindowsBackend(width=60, height=16, title="puikit-one-line-test")
+    backend.open()
+    try:
+        style = Style(font=Font())
+        assert backend.measure_text(f"first{line_break}second", style) == \
+            backend.measure_text("first second", style)
+        backend.draw_text(1, 1, f"first{line_break}second", style=style)
+        assert backend._back[-1][3] == "first second"
+    finally:
+        backend.close()
+
+
 @pytest.mark.parametrize("mono, ui", [
     (None, None),                    # the bundled, metrics-matched Noto pair
     ("Courier New", "MS Gothic"),    # UI face shorter in both ascent and descent
