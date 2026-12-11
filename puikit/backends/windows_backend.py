@@ -48,13 +48,6 @@ from ._win32_keys import chord_glyph, chord_vk
 from ._d3d_scene import D3DSceneRenderer
 from ._d3d_shader import HAVE_D3D_SHADER, D3DShaderBackground
 
-#: What runs on the scene surfaces: a Shader, or a Scene (puikit.gpu, #308).
-_SCENES = (Shader, Scene)
-
-
-def _renderer_kind(scene: Any) -> type:
-    return D3DSceneRenderer if isinstance(scene, Scene) else D3DShaderBackground
-
 
 def _params_settled(renderer: Any) -> bool:
     """No graph parameter still easing (a renderer without parameters is)."""
@@ -78,6 +71,14 @@ from ..event import CONTROL_CHAR_KEYS, Event, EventType, char_key_event, is_type
 from ..font import Font, FontMetrics, default_face, grid_aligned
 from .. import text as _text
 from ..text import display_width, glyph_runs as _glyph_runs, is_cjk, cjk_segments, utf16_units
+
+#: What runs on the scene surfaces: a Shader, or a Scene (puikit.gpu, #308).
+_SCENES = (Shader, Scene)
+
+
+def _renderer_kind(scene: Any) -> type:
+    return D3DSceneRenderer if isinstance(scene, Scene) else D3DShaderBackground
+
 
 # Bundled default fonts (puikit/fonts): Noto Sans + Noto Sans Mono, a
 # designed-together superfamily whose proportional and monospace faces share
