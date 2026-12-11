@@ -17,7 +17,7 @@ Between them they cover the two seams every other system hangs off.
 | [`interaction_states.md`](interaction_states.md) | Hover / focus / active / disabled — the channel model and per-backend resolution |
 | [`keyboard_contract.md`](keyboard_contract.md) | Normalized key identity across backends, modifiers, terminal limits, command keys vs. focus-gated text input |
 | [`animation.md`](animation.md) | The two playback models, the stepped 2-frame policy, and group compositing (why `fade` needs an offscreen layer) |
-| [`color_system.md`](color_system.md) | APCA/OKLab legibility math, `legible_ink`, auto-ink at the draw seam, `derive_theme` |
+| [`color_system.md`](color_system.md) | APCA/OKLab legibility math, `legible_ink`, auto-ink at the draw seam, `derive_theme`, terminals with fewer colors (`PUIKIT_COLOR_DEPTH`) |
 | [`font_system.md`](font_system.md) | The `Font` descriptor, `Style.font`, the fallback seam, measuring text |
 | [`drag_drop.md`](drag_drop.md) | Drop-in (`drag_and_drop`) vs. drag-out (`os_drag_drop`) and the intent API |
 | [`images.md`](images.md) | `ImageView`'s five fits, the shared fit/aspect geometry, normalized zoom crops, and terminals that really draw images |

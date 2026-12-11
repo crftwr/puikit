@@ -73,6 +73,7 @@ from ._textgrid import (
 )
 from ._loop_timers import LoopTimers
 from ._vt import VTGrid
+from ._vt_color import color_depth_from_env
 
 _IS_WINDOWS = sys.platform == "win32"
 
@@ -404,6 +405,9 @@ class VTBackend(Backend):
         # Whether a colored underline (SGR 58) may be sent at all. Detected once:
         # it is read for every underlined cell of every frame.
         self._underline_colors = _supports_underline_color()
+        # 24 unless PUIKIT_COLOR_DEPTH asks for fewer (#169). Never guessed:
+        # see _vt_color for why.
+        self._color_depth = color_depth_from_env()
         # Both are per-instance: what this terminal turns out to be, not what a
         # terminal is. A widget reads them through the DrawContext.
         detected = {}
@@ -422,6 +426,11 @@ class VTBackend(Backend):
 
     # --- lifecycle -----------------------------------------------------------
 
+    @property
+    def color_depth(self) -> int:
+        """24, or the 256 / 16 that ``PUIKIT_COLOR_DEPTH`` asked for."""
+        return self._color_depth
+
     def open(self) -> None:
         self._console.open()
         # Same contract every other backend's open() honors: this thread runs
@@ -432,6 +441,7 @@ class VTBackend(Backend):
         self._note_ui_thread()
         w, h = self._console.size()
         self._grid = VTGrid(w, h)
+        self._grid.color_depth = self._color_depth
         self._quit_requested = False
 
     def close(self) -> None:

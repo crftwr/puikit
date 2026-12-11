@@ -1346,6 +1346,18 @@ class Backend(ABC):
     def run_event_loop(self, handler: EventHandler) -> None:
         """Run until quit() is called, delivering events to ``handler``."""
 
+    @property
+    def color_depth(self) -> int:
+        """How many colors this backend actually shows: ``24`` (24-bit color),
+        ``256`` (the xterm palette) or ``16`` (the ANSI colors). @preview.
+
+        24 everywhere, unless the user set ``PUIKIT_COLOR_DEPTH`` for a terminal
+        that cannot show 24-bit color; the VT backend then maps every color to
+        the nearest palette entry by itself. An app needs to do nothing, but
+        may read this to pick a theme made for fewer colors
+        (docs/color_system.md, "Terminals with fewer colors")."""
+        return 24
+
     @abstractmethod
     def run_event_loop_iteration(self, handler: EventHandler, timeout_ms: int = 0) -> bool:
         """Process pending input (usually one event), waiting up to
