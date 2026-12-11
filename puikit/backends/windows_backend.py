@@ -70,7 +70,7 @@ from ..easing import resolve as _resolve_easing
 from ..event import CONTROL_CHAR_KEYS, Event, EventType, char_key_event, is_typed_char
 from ..font import Font, FontMetrics, default_face, grid_aligned
 from .. import text as _text
-from ..text import display_width, glyph_runs as _glyph_runs, is_cjk, cjk_segments, utf16_units
+from ..text import _one_line, display_width, glyph_runs as _glyph_runs, is_cjk, cjk_segments, utf16_units
 
 #: What runs on the scene surfaces: a Shader, or a Scene (puikit.gpu, #308).
 _SCENES = (Shader, Scene)
@@ -2254,7 +2254,9 @@ class WindowsBackend(Backend):
     def measure_text(self, text: str, style: Style = DEFAULT_STYLE) -> float:
         """Displayed width of ``text`` in base units — see _measure_text_uncached.
         A frame measures the same strings in the same few styles many times (a
-        file list elides every name), so the answer is kept by (text, style)."""
+        file list elides every name), so the answer is kept by (text, style).
+        A line break counts as a space, as draw_text draws it (#217)."""
+        text = _one_line(text)
         key = (text, style)
         width = self._measure_memo.get(key)
         if width is None:
@@ -2477,6 +2479,10 @@ class WindowsBackend(Backend):
         # changing the widget-level per-character API at all. Grid text
         # (style.font is None) never has this problem — each glyph already
         # gets its own clipped cell — so only the flow-text path is merged.
+        #
+        # One line: DirectWrite starts a new line at a break even in a NO_WRAP
+        # layout, so the run would draw below itself (#217).
+        text = _one_line(text)
         if style.font is not None and self._back and self._back[-1][0] == "text":
             _, px, py, ptext, pstyle = self._back[-1]
             if pstyle == style and py == y:

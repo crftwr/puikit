@@ -421,6 +421,25 @@ def _break_glyphs(glyphs: list[str], width: float, measure) -> list[str]:
 _LINE_BREAK_RE = re.compile("\r\n|[\r\n\v\f\x85\u2028\u2029]")
 
 
+_LINE_BREAK_BLANKS = str.maketrans(dict.fromkeys("\r\n\v\f\x85\u2028\u2029", " "))
+
+
+def _one_line(text: str) -> str:
+    """``text`` with every line-break character as a space, for a one-line draw.
+
+    ``draw_text`` and ``measure_text`` lay out one line. Handed a break, the
+    native text engines start a second one anyway (DirectWrite even in a
+    NO_WRAP layout, Core Text in drawAtPoint), so the run draws below itself
+    and measures as its longest line (#217). The VT backend has always drawn a
+    control character as one blank cell; this gives the pixel backends the
+    same answer, one space per break character, so measuring and drawing
+    agree everywhere. Text that is all printable, nearly every call, is
+    returned as is."""
+    if text.isprintable():
+        return text
+    return text.translate(_LINE_BREAK_BLANKS)
+
+
 def _split_lines(text: str) -> list[str]:
     """``text`` split into logical lines at any line break, not only ``\\n``.
 
