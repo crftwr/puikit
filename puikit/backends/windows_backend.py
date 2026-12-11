@@ -69,6 +69,7 @@ from ._render_thread import RenderThread, pipeline_wanted
 from ..easing import resolve as _resolve_easing
 from ..event import CONTROL_CHAR_KEYS, Event, EventType, char_key_event, is_typed_char
 from ..font import Font, FontMetrics, default_face, grid_aligned
+from .. import _resvg
 from .. import text as _text
 from ..text import _one_line, display_width, glyph_runs as _glyph_runs, is_cjk, cjk_segments, utf16_units
 
@@ -1266,7 +1267,15 @@ def _autosave_rect_on_screen(x: int, y: int, w: int, h: int) -> bool:
 
 def _decode_image_file(path: Any, side: Any) -> Any:
     """The image worker's decode (xefm#732): WIC, with this thread's own
-    factory, down to premultiplied pixels — see ``native.wic_decode_pixels``."""
+    factory, down to premultiplied pixels — see ``native.wic_decode_pixels``.
+    An SVG goes to resvg instead (Direct2D's own SVG draws no text), rendered
+    at the size the draw needs, in the same premultiplied BGRA."""
+    if _resvg.is_svg(path) and _resvg.available():
+        rendered = _resvg.render(path, side)
+        if rendered is None:
+            return None
+        rgba, w, h, full_w, full_h = rendered
+        return _resvg.premultiplied_to_bgra(rgba), w, h, full_w, full_h
     return native.wic_decode_pixels(native.wic_thread_factory(), str(path), side)
 
 
@@ -4967,6 +4976,8 @@ class WindowsBackend(Backend):
         well would be reported unknown."""
         if is_raster(source):
             return source.size
+        if _resvg.is_svg(source):
+            return _resvg.size(source)
         try:
             size = native.wic_image_size(self._factory(), str(source))
         except Exception:
@@ -4987,6 +4998,8 @@ class WindowsBackend(Backend):
                 self._formats_cache = native.wic_decoder_extensions(self._factory())
             except Exception:
                 self._formats_cache = frozenset()
+            if _resvg.available():
+                self._formats_cache |= _resvg.SUFFIXES
         return self._formats_cache
 
     def _render_image(self, x: int, y: int, source: Any, hints: dict[str, Any]) -> None:

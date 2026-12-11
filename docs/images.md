@@ -237,6 +237,9 @@ know the mode ignores it. Text-only frames are left alone.
 | Web | The browser decodes (the page fetches the file's own bytes, see [`web_backend.md`](web_backend.md) §3); the replayer draws to canvas | a fixed list — the decoder is on the far end of the socket and cannot be asked |
 | VT / curses | `_terminal_graphics.py`, or the alt glyph | Pillow's own registry, plugins included, **plus the OS decoder** (§9) |
 
+SVG is the one format every backend except the web hands to the same decoder,
+when it is installed: resvg (§12).
+
 `image_formats()` answers **"which extensions do you draw from a path?"** and is
 empty by default — which claims nothing, and must never be read as "nothing
 works".
@@ -532,3 +535,41 @@ which belongs to the render target ([`windows_backend.md`](windows_backend.md)
 §4). The render target is in device pixels, so there is no backing scale. The
 fit works in the source's own pixels, and the `src` rect is scaled down to the
 smaller bitmap when it is drawn.
+
+---
+
+## 12. SVG: resvg, one decoder for every backend (`_resvg`)
+
+The platforms do not agree on SVG. `NSImage` renders it whole; Direct2D's SVG
+support draws shapes but **no `<text>`, `<tspan>` or `<style>`** (a button or a
+badge comes out a blank shape); Pillow, which the terminals decode with, reads
+none, and neither does Android's decoder. So SVG goes to **resvg** - its C API,
+built by crftwr/puikit-bin-deps as `puikit-resvg` (text with the system's
+fonts, SVGZ, embedded rasters; nothing but the OS linked) and loaded with
+ctypes by `puikit/_resvg.py` from `puikit/_bin/` (`make resvg`, i.e.
+`scripts/fetch_resvg.py`, in a checkout; an app ships its copy there).
+
+- **Size.** `Backend.image_size` asks resvg for an SVG: the document's own
+  width and height, which are CSS pixels - the size a browser lays it out at.
+  Memoized on the path, its mtime and length.
+- **Windows** renders it on the image worker at the side the draw needs (§11),
+  straight into the premultiplied BGRA its bitmaps take.
+- **VT / curses** render it to a `RasterImage` at twice its own size, then on
+  through Pillow like any picture.
+- **Android** renders it at three times its own size (a handheld's density)
+  and sends it the way a `RasterImage` goes.
+- **macOS** keeps drawing it with `NSImage`, which needs no library; resvg
+  only answers the size there. **Web** leaves it to the browser.
+
+Without the library nothing changes from before: an SVG is drawn where the
+platform reads it and is an unknown format elsewhere (a document shows its alt
+text). The system fonts are scanned once, on the first SVG (about 30 ms), and
+a parse and a render share one lock; a render at UI sizes takes a millisecond
+or two.
+
+puikit-resvg adds one function to resvg's API, `pkr_image_size`, which writes
+the size through two pointers. `resvg_get_image_size` returns a struct of two
+floats by value, and ctypes on Windows ARM64 reads that return from the wrong
+registers (the width came back as garbage, though a `c_float` return reads it
+right). `_resvg` uses the pointer version when the library has it and the
+struct return otherwise (a system libresvg).

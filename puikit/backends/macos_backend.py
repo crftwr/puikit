@@ -170,6 +170,7 @@ from . import _image_loader as _loader
 from ..widgets import _terminal_trace
 from ._macos_image_loader import decode as _decode_image
 from ._macos_image_loader import pixel_size as _imageio_pixel_size
+from ._macos_image_loader import vector_size as _vector_size
 from ..easing import resolve as _resolve_easing
 from ..event import CONTROL_CHAR_KEYS, Event, EventType, char_key_event, is_typed_char
 from ..font import Font, FontMetrics, FontWeight, default_face
@@ -4642,7 +4643,13 @@ class MacOSBackend(Backend):
         if is_raster(source):
             return source.size
         size = _imageio_pixel_size(source)
-        return size if size is not None else super().image_size(source)
+        if size is None:
+            size = super().image_size(source)
+        if size is None and isinstance(source, (str, os.PathLike)):
+            # An SVG: ImageIO does not read it, but the draw does (NSImage
+            # renders it), so it has a size - in points, a browser's pixels.
+            size = _vector_size(source)
+        return size
 
     def image_formats(self) -> frozenset[str]:
         """The file extensions AppKit's own image loader reads — ImageIO's list,
@@ -4659,7 +4666,8 @@ class MacOSBackend(Backend):
         is borrowed by a backend that has none of its own (a terminal)."""
         from .._platform_image import extensions
 
-        return extensions()
+        # ImageIO lists no SVG, but the draw reads it: NSImage renders SVG.
+        return extensions() | {".svg"}
 
     def _fit_rects(self, fit: str, target, iw: float, ih: float, src=None):
         """Destination and source rects for an object-fit. The geometry lives

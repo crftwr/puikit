@@ -757,6 +757,10 @@ class AndroidBackend(WebBackend):
     def image_formats(self) -> frozenset[str]:
         """What Android's decoders read from a file (ImageDecoder, API 28+):
         the browser list minus the vector and icon formats."""
+        from .. import _resvg
+
+        if _resvg.available():
+            return _ANDROID_IMAGE_FORMATS | _resvg.SUFFIXES
         return _ANDROID_IMAGE_FORMATS
 
     def _ensure_image(self, source: Any) -> None:
@@ -767,6 +771,7 @@ class AndroidBackend(WebBackend):
         A path goes as it is. A RasterImage is encoded to a file first, on a
         worker thread, so neither decoding nor encoding happens on the UI
         thread; until it lands the frame draws nothing in its place."""
+        from .. import _resvg
         from ..image import is_raster
 
         asset = _asset_id(source)
@@ -774,12 +779,18 @@ class AndroidBackend(WebBackend):
             return
         self._sent_images.add(asset)
         transport = _BridgeTransport(self._bridge)
-        if not is_raster(source):
+        # Android's decoder reads no SVG: resvg renders it (three times its
+        # own size, a handheld's density) into a raster that goes the raster's way.
+        svg = not is_raster(source) and _resvg.is_svg(source) and _resvg.available()
+        if not is_raster(source) and not svg:
             transport.send(json.dumps({"type": "asset", "id": asset, "path": str(source)}))
             return
 
         def encode() -> None:
-            encoded = _encode_raster(source)
+            raster = _resvg.raster(source, lambda w, h: 3 * max(w, h)) if svg else source
+            if raster is None:
+                return
+            encoded = _encode_raster(raster)
             if encoded is None:
                 return
             data, mime = encoded
