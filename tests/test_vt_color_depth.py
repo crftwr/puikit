@@ -11,8 +11,13 @@ import re
 import pytest
 
 from puikit.backend import Style
-from puikit.backends._vt import VTGrid
-from puikit.backends._vt_color import _LIGHTNESS, color_depth_from_env, reduce_pen
+from puikit.backends._vt import VTGrid, _color_code
+from puikit.backends._vt_color import (
+    _LIGHTNESS,
+    color_depth_from_env,
+    is_block_element,
+    reduce_pen,
+)
 from puikit.backends.vt_backend import VTBackend, _StreamConsole
 
 
@@ -148,6 +153,29 @@ def test_a_moved_foreground_keeps_its_side_of_the_background(depth):
 def test_identical_colors_stay_identical():
     # Text drawn in its own background color (a hidden placeholder) stays hidden.
     assert len(set(reduce_pen((40, 40, 40), (40, 40, 40), 256))) == 1
+
+
+@pytest.mark.parametrize("depth", [256, 16])
+def test_a_shadow_band_keeps_the_pages_color(depth):
+    # The drop-shadow band is "▄" with the page's color as fg and the shade as
+    # bg. On a dark page both can land on one index; the page half must still
+    # be the page's own index, not pushed to a lighter one (a gray stripe
+    # beside every popup at 16 colors).
+    page, shade = (30, 30, 30), (24, 24, 24)
+    grid = VTGrid(3, 1)
+    grid.color_depth = depth
+    grid.draw_text(0, 0, " ", bg=page)
+    grid.draw_text(1, 0, "\u2584", fg=page, bg=shade)
+    vt = grid.render()
+    page_index = reduce_pen(None, page, depth)[1]
+    sgr_before_band = re.findall(r"\x1b\[([0-9;]*)m\u2584", vt)[0].split(";")
+    assert _color_code(page_index, 38) in ";".join(sgr_before_band)
+
+
+def test_block_elements():
+    assert is_block_element("\u2584") and is_block_element("\u2588")
+    assert is_block_element("\u2591")                     # light shade
+    assert not is_block_element("a") and not is_block_element("\u2500")
 
 
 # --- the backend --------------------------------------------------------------

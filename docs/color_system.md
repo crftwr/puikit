@@ -380,7 +380,11 @@ it on the remote side (in the shell profile, or forwarded with `SendEnv` /
   actually shown are the profile's, so this is a best effort.
 - At either depth a cell whose text and background differ never gets one index
   for both: the text moves to the nearest other index on the same side of the
-  background (lighter or darker), so it stays readable.
+  background (lighter or darker), so it stays readable. Block elements (half
+  blocks, shades) are exempt, because both of their colors are areas: a
+  drop-shadow band's page half must stay the page's color. Where the palette
+  cannot tell the page from its shade (a very dark page at 16 colors), the
+  shadow simply merges into the page.
 - Colored underlines (SGR 58) are not sent at a reduced depth; the underline
   stays.
 

@@ -29,7 +29,10 @@ Mapping:
   one index for both: the foreground moves to the nearest index that differs
   and keeps the side of the background it was on (lighter or darker), or, when
   the background took the end of the range, to the nearest index that
-  differs at all, so text does not vanish into its own background.
+  differs at all, so text does not vanish into its own background. Block
+  elements (half blocks, shades) are exempt: both of their colors are areas,
+  and two areas the palette cannot tell apart simply merge, as a drop shadow
+  on a very dark page does at 16 colors.
 """
 
 from __future__ import annotations
@@ -108,15 +111,26 @@ def _ranked(rgb: tuple[int, int, int], depth: int) -> tuple[int, ...]:
         for n, (l, a, b) in _PALETTES[depth]))
 
 
+def is_block_element(glyph: str) -> bool:
+    """A Block Elements glyph (U+2580-U+259F: half blocks, eighths, shades).
+    Both its colors are areas of paint - a drop-shadow band, a scrollbar cap -
+    not text on paper, so reduce_pen must not keep them apart: pushing the
+    "text" side to another index repaints the page half in a color the page
+    around it does not have."""
+    return len(glyph) == 1 and "\u2580" <= glyph <= "\u259f"
+
+
 @lru_cache(maxsize=8192)
-def reduce_pen(fg, bg, depth: int) -> tuple:
+def reduce_pen(fg, bg, depth: int, keep_apart: bool = True) -> tuple:
     """``(fg, bg)`` as palette indices for ``depth``; None (the terminal's own
-    default) stays None. See the module docstring for the rules."""
+    default) stays None. See the module docstring for the rules;
+    ``keep_apart=False`` skips the text-never-on-its-own-background one (for
+    block elements, see is_block_element)."""
     f = None if fg is None else tuple(fg[:3])
     b = None if bg is None else tuple(bg[:3])
     fi = None if f is None else _ranked(f, depth)[0]
     bi = None if b is None else _ranked(b, depth)[0]
-    if fi is not None and fi == bi and f != b:
+    if keep_apart and fi is not None and fi == bi and f != b:
         lightness = _LIGHTNESS[depth]
         lighter = rgb_to_oklab(f)[0] >= rgb_to_oklab(b)[0]
         ranked = _ranked(f, depth)

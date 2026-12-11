@@ -29,7 +29,7 @@ from functools import lru_cache
 from typing import Iterator
 
 from ..text import display_width, glyph_runs, is_emoji_glyph, is_widened
-from ._vt_color import reduce_pen
+from ._vt_color import is_block_element, reduce_pen
 
 # The second cell of a wide glyph. It is owned by the lead cell to its left and
 # is never drawn: the terminal advances two columns for the lead by itself.
@@ -426,7 +426,7 @@ class VTGrid:
                         # two colors that land on one index cost no SGR. No
                         # underline color: the terminals that draw one (SGR 58)
                         # all show truecolor anyway.
-                        fi, bi = reduce(fg, bg, depth)
+                        fi, bi = reduce(fg, bg, depth, not is_block_element(glyph))
                         style = (fi, bi, attr, None)
                     if style != pen:
                         append(_sgr_delta(style, pen))
