@@ -1348,8 +1348,15 @@ class Backend(ABC):
 
     @abstractmethod
     def run_event_loop_iteration(self, handler: EventHandler, timeout_ms: int = 0) -> bool:
-        """Process at most one pending event. Returns False once quit() was
-        requested, True otherwise."""
+        """Process pending input (usually one event), waiting up to
+        ``timeout_ms`` for some (``0`` never waits). Returns False once
+        quit() was requested, True otherwise: the loop is still alive.
+
+        Supported for apps, not only tests: pumping this from the UI thread
+        (for example from an asyncio task) drives the same loop
+        ``run_event_loop`` does, timers and animation ticks included. The
+        contract is in docs/window_management.md, "Driving the loop
+        yourself"."""
 
     @abstractmethod
     def quit(self) -> None:
