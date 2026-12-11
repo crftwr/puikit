@@ -220,10 +220,10 @@ the backend once (typically from the active theme), never a renderer the app
 drives, and each no-ops safely where the capability is absent:
 
 - **Backgrounds** ([`docs/backgrounds.md`](docs/backgrounds.md)) — what sits
-  behind the UI: a GPU `Shader` (MSL / HLSL / GLSL, one dialect per backend) or
-  a static `Wallpaper`. A shader may sample `ShaderTexture`s, cap its `frame_rate`,
-  and run as `Pass`es through `Target`s (2D or 3D, per frame or baked once) — the
-  app's own bloom, lens or bake, with PuiKit only allocating, binding and drawing.
+  behind the UI: a render graph (`Scene(graph=)`, one GLSL 450 source compiled
+  for every backend) or a static `Wallpaper`. The older GPU `Shader` (MSL / HLSL /
+  GLSL, one dialect per backend, with `ShaderTexture`s, `Pass`es and `Target`s)
+  is deprecated since 1.54 and goes in 2.0: new work uses the graph.
   `set_surface_opacity` is the theme's one "how
   see-through is the UI" knob.
 - **Post effects** ([`docs/post_effects.md`](docs/post_effects.md)) — what

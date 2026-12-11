@@ -128,3 +128,9 @@ testpaths = ["tests"]
 # it interrupts even a pure-Python busy loop and reports which test hung.
 timeout = 60
 timeout_method = "signal"
+# Shader is deprecated (1.54, removed in 2.0), and its own tests construct it
+# on purpose; test_shader_deprecation.py checks the warning itself.
+filterwarnings = [
+    "ignore:puikit.Shader is deprecated:DeprecationWarning",
+    "ignore:puikit.background.glsl_from_hlsl is deprecated:DeprecationWarning",
+]

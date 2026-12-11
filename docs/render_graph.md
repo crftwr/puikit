@@ -550,8 +550,9 @@ removed in PuiKit 1.56 (the table in [`gpu.md`](gpu.md)). The capability
 `RenderGraph`, and the macOS and Windows backends run a Shader with only
 `source_glsl` as that `Scene(graph=)` - replacing the textual
 GLSL -> MSL / HLSL translators (#305) wherever the stages can be had (the
-compiler installed, or a bundle holding them). The translators stay as the
-fallback until the compiler ships with PuiKit.
+compiler there - puikit-shaderc or the command-line tools - or a bundle
+holding them). The translators stay as the fallback, which warns, until
+PuiKit 1.56.
 
 - One uniform block (binding 0) carries the prelude's names; `pass_inputs`
   comes from an internal value source (`graph._InputSizes`, Python executor

@@ -43,8 +43,25 @@ def test_without_the_compiler_the_translation_runs(monkeypatch):
     # stages: the Shader stays a Shader and is translated.
     monkeypatch.setattr(shaderc, "missing", lambda: "no glslang")
     monkeypatch.setattr(shaderc, "bundled", lambda *a, **k: False)
+    monkeypatch.setattr(_shader_graph, "_warned", set())
     shader = Shader(source="", source_glsl=SINGLE, label="untouched")
-    assert _shader_graph.as_scene(shader, "msl") is shader
+    with pytest.warns(DeprecationWarning, match=r"untouched.*removed in PuiKit 1\.56"):
+        assert _shader_graph.as_scene(shader, "msl") is shader
+
+
+def test_the_translation_warns_once_a_shader(monkeypatch, recwarn):
+    monkeypatch.setattr(shaderc, "missing", lambda: "no glslang")
+    monkeypatch.setattr(shaderc, "bundled", lambda *a, **k: False)
+    monkeypatch.setattr(_shader_graph, "_warned", set())
+    shader = Shader(source="", source_glsl=SINGLE, label="once")
+    for _ in range(3):
+        _shader_graph.as_scene(Shader(**shader.__dict__), "hlsl")
+    assert len([w for w in recwarn if "translator" in str(w.message)]) == 1
+
+
+def test_with_the_stages_nothing_warns(compiler, recwarn):
+    _shader_graph.as_scene(Shader(source="", source_glsl=SINGLE, label="quiet"), "msl")
+    assert not [w for w in recwarn if "translator" in str(w.message)]
 
 
 def test_a_bundle_holding_its_stages_is_enough(monkeypatch):

@@ -8,8 +8,9 @@ compiler is installed, or a loaded bundle holds them - the backend runs it as
 ``Scene(graph=)`` instead:
 :func:`shader_graph` describes the Shader's passes as a graph, and its GLSL
 goes through glslang and SPIRV-Cross like every other graph's. The
-translator stays as the fallback on a machine without the compiler, until
-PuiKit ships the compiler itself.
+translator stays as the fallback where neither the compiler (puikit-shaderc,
+or the command-line tools) nor a bundle holding the stages is there; the
+fallback warns, and goes in PuiKit 1.56.
 
 What the GLSL ES source sees is kept:
 
@@ -34,13 +35,17 @@ the picture goes over the backdrop whole.
 from __future__ import annotations
 
 import functools
+import logging
 import re
 from typing import Any
 
 from .. import gpu
 from ..background import MAX_PASS_INPUTS, SHADER_ENTRY, Scene, Shader
 from ..gpu import graph as g
+from .._deprecation import warn_deprecated
 from . import _bg_graph
+
+logger = logging.getLogger(__name__)
 
 #: Ahead of the source: GLSL 450 and the uniforms a Shader's source reads.
 PRELUDE = """#version 450
@@ -340,6 +345,28 @@ def as_scene(background: Any, native: str) -> Any:
     if not can_run(background, native):
         return background
     scene = _scene(background)
-    if isinstance(scene, Scene) and stages_available(scene.graph):
+    if not isinstance(scene, Scene):
+        return background                 # the Shader renderer reports why
+    if stages_available(scene.graph):
         return scene
+    _warn_translated(background)
     return background
+
+
+#: The Shaders already warned about (by label and source), so setting one
+#: again does not warn again.
+_warned: "set[tuple[str, str]]" = set()
+
+
+def _warn_translated(shader: Shader) -> None:
+    key = (shader.label or "", shader.source_glsl)
+    if key in _warned:
+        return
+    _warned.add(key)
+    what = (f"Running a GLSL-only Shader ({shader.label or 'unlabelled'}) through "
+            f"PuiKit's GLSL translator, without its compiled stages,")
+    use = ("the shader compiler (puikit-shaderc in puikit/_bin, or glslang and "
+           "spirv-cross on PATH) or a shader bundle holding its stages")
+    logger.warning("%s is deprecated and will be removed in PuiKit 1.56; use %s instead.",
+                   what, use)
+    warn_deprecated(what, use=use, removed_in="1.56", stacklevel=2)

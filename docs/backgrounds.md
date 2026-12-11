@@ -10,6 +10,14 @@ also [`post_effects.md`](post_effects.md), the same model applied *over* the UI.
 
 ---
 
+> **`Shader` is deprecated (1.54) and goes in PuiKit 2.0.** Write an animated
+> background as `Scene(graph=...)`, a [render graph](render_graph.md): one
+> GLSL 450 source for every backend, with everything a Shader does and
+> parameters, depth and vertex buffers besides. `ShaderTexture`, `Target`,
+> `Pass`, `glsl_from_hlsl` and the `*_PRELUDE` sources go with it. Building a
+> Shader raises a `DeprecationWarning`; it still runs until 2.0. The rest of
+> this page describes it for the apps that still use it.
+
 ## 1. Three kinds, one call
 
 ```python
@@ -23,7 +31,7 @@ backend.set_background(Scene(graph=graph))   # a render graph (@preview)
 |---|---|---|
 | `None` | — | Nothing behind the UI but the surfaces' own color |
 | `Wallpaper` | `background` | One static image scaled to fill the window, no tick |
-| `Shader` | `background_shader` | A fragment shader painted across the window by the GPU, with its own redraw tick |
+| `Shader` | `background_shader` | Deprecated (1.54, removed in 2.0). A fragment shader painted across the window by the GPU, with its own redraw tick |
 | `Scene` | `background_scene` | A [render graph](render_graph.md) the backend runs with a Shader's tick, idle rules and render scale (@preview, #308; [`gpu.md`](gpu.md)) |
 
 A backend lacking the matching capability inherits the base no-op, so the call
@@ -342,8 +350,8 @@ the GL ES backends already run - instead of three. A source of either native
 dialect still wins where it is set. There are two ways it runs:
 
 - **As a render graph** (since 1.54), wherever its stages can be had: the
-  shader compiler (glslang and SPIRV-Cross) is installed, or a loaded bundle
-  holds them. The backend runs the Shader as a `Scene(graph=)`
+  shader compiler is there (puikit-shaderc, or glslang and SPIRV-Cross; see
+  [shaderc.md](shaderc.md)), or a loaded bundle holds them. The backend runs the Shader as a `Scene(graph=)`
   (`puikit/backends/_shader_graph.py`): each pass a graph pass, its GLSL
   compiled to MSL or HLSL from SPIR-V like any graph's. The source sees what
   it saw - the prelude's uniforms by name (`pass_inputs` the bound textures'
@@ -352,7 +360,10 @@ dialect still wins where it is set. There are two ways it runs:
   test scenes within 1/255 on Metal.
 - **Translated**, as the fallback where neither is there: by `msl_from_glsl`
   on Metal and `hlsl_from_glsl` on Direct3D (`Shader.hlsl_sources()` gives
-  each entry's HLSL). The translators go once PuiKit ships the compiler.
+  each entry's HLSL). The fallback is deprecated: it logs a warning and
+  raises a `DeprecationWarning` once per Shader, and goes in PuiKit 1.56.
+  After that a GLSL-only Shader needs the compiler or its stages in a bundle
+  (record them with `PUIKIT_SHADER_BUNDLE_RECORD`) on macOS and Windows.
 
 The translators are textual, like `glsl_from_hlsl`, and keep the GLSL to a few rules
 (`puikit/_glsl_dialects.py` lists them): uniforms are the prelude's and a scene
