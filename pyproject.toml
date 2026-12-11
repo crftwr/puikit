@@ -42,10 +42,13 @@ dependencies = [
     # themselves and do not use it. test_dependencies.py holds this list.
     "pillow>=9; (sys_platform == 'darwin' and (platform_machine == 'x86_64' or platform_machine == 'arm64')) or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'x86'))",
     # numpy vectorizes WindowsBackend's WIC->D2D alpha premultiply (~12-14x
-    # faster on large images; see _win32_native._premultiply_bgra). Only the
-    # Windows native backend imports it, and _win32_native (raw WinDLL) loads
-    # only on Windows, so the win32 marker keeps numpy off macOS/Linux base
-    # installs, which would never touch it.
+    # faster on large images; see _win32_native._premultiply_bgra), which
+    # imports it outright, so Windows requires it. Elsewhere it is optional:
+    # the terminal sixel encoder (_terminal_graphics._sixel_bands) soft-imports
+    # it on every platform and falls back to a pure-Python loop that gives the
+    # same bytes (tests/test_sixel_bands_parity.py), so the win32 marker keeps
+    # it off macOS/Linux base installs. The dev extra installs it so both
+    # paths are tested everywhere.
     "numpy>=1.21; sys_platform == 'win32'",
     # windows-curses is no longer a dependency (1.19.0). It backported _curses
     # for the curses backend on Windows, which "tui" has not chosen since the
@@ -88,7 +91,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-timeout>=2"]
+dev = ["pytest>=8", "pytest-timeout>=2", "numpy>=1.21"]
 
 [project.urls]
 Homepage = "https://github.com/crftwr/puikit"
