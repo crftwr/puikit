@@ -17,6 +17,7 @@ character therefore depends on whether an emoji selector follows it, so
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from functools import lru_cache
 
@@ -411,6 +412,23 @@ def _break_glyphs(glyphs: list[str], width: float, measure) -> list[str]:
     if cur:
         segs.append(cur)
     return segs
+
+
+# What a renderer may start a new line at: CRLF as one break, then CR, LF,
+# VT, FF, NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR — the set DirectWrite
+# breaks at even in a NO_WRAP layout (#217). str.splitlines also splits at
+# the C0 separators 0x1C-0x1E and drops a trailing break, so it is not used.
+_LINE_BREAK_RE = re.compile("\r\n|[\r\n\v\f\x85\u2028\u2029]")
+
+
+def _split_lines(text: str) -> list[str]:
+    """``text`` split into logical lines at any line break, not only ``\\n``.
+
+    Shaped like ``text.split("\\n")`` (a trailing break leaves a trailing
+    empty line), so a caller can swap it in; the difference is that text with
+    Windows line ends, or another break character, no longer hands a line
+    ending in ``\\r`` (or holding a break) to a one-line draw (#217)."""
+    return _LINE_BREAK_RE.split(text)
 
 
 def wrap_text(text: str, width: float, measure, *, word: bool = True) -> list[str]:

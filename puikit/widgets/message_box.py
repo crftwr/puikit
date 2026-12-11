@@ -24,7 +24,7 @@ from ..event import Event, EventType
 from ..font import Font
 from ..layout import LayoutContext
 from ..panel import DrawContext
-from ..text import wrap_text
+from ..text import _split_lines, wrap_text
 from .button import Button
 from .markdown_view import MarkdownView
 
@@ -127,7 +127,7 @@ class MessageBox:
 
     def _lines(self) -> list[str]:
         # The rows show_message_box wrapped the message to, where it did.
-        return self._rows if self._rows is not None else self.message.split("\n")
+        return self._rows if self._rows is not None else _split_lines(self.message)
 
     def _row_metrics(self, lc: LayoutContext) -> tuple[list[float], float]:
         """Per-button widths and the shared row height, each button measuring
@@ -428,7 +428,7 @@ def show_message_box(
 
         msg_w = max((_sem_w(s) for s in sems), default=0.0)
     else:
-        lines = message.split("\n")
+        lines = _split_lines(message)
         msg_w = max((mt(line, prop) for line in lines), default=0.0)
         n_rows = len(lines)
     # Reserve the buttons' own measured widths (the same intrinsic sizing the
