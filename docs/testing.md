@@ -77,7 +77,9 @@ backend.run_animation_ticks()                             # advance registered t
 ```
 
 `feed_event` queues; `run_event_loop_iteration` pumps exactly one iteration and
-returns whether it did work, so a test never blocks. `run_animation_ticks()`
+returns whether the loop is still alive (`False` after `quit()`), so a test
+never blocks. Apps use the same call to drive the loop themselves
+([`window_management.md`](window_management.md#driving-the-loop-yourself-backendrun_event_loop_iterationhandler-timeout_ms0---bool)). `run_animation_ticks()`
 drives the callbacks registered through `request_animation_ticks`, which is how
 stepped-animation and busy-indicator behavior is tested deterministically —
 without wall-clock sleeps.

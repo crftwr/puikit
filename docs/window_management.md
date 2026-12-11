@@ -305,6 +305,66 @@ One-shot timer on the UI thread; returns a zero-argument cancel function
   arms in `open()`; before it, headless construction stays unrestricted.)
 
 
+## Driving the loop yourself: `Backend.run_event_loop_iteration(handler, timeout_ms=0) -> bool`
+
+`run_event_loop` blocks until quit. An app that needs its own loop on the UI
+thread, most often an `asyncio` loop beside the UI, pumps
+`run_event_loop_iteration` instead. This is a supported way to build an app,
+not only a test tool, and it is the one design that keeps a single code path
+across every backend: `call_on_main_thread` (a UI thread plus a worker thread)
+exists only where the backend has the `main_thread_dispatch` capability.
+
+```python
+import asyncio
+
+async def main(backend, panel):
+    def on_event(event):
+        panel.dispatch_event(event)
+        panel.render()
+
+    while backend.run_event_loop_iteration(on_event, 50):
+        await asyncio.sleep(0)      # let the other tasks run
+
+with backend:
+    panel = Panel(backend)
+    ...
+    asyncio.run(main(backend, panel))
+```
+
+What a caller can depend on, on every backend:
+
+- **The return value means "the loop is still alive".** `False` once `quit()`
+  was requested (by the app, or by the platform: the main window closed, the
+  application menu's Quit); the caller should stop pumping. `True` otherwise,
+  whether or not an event arrived.
+- **Events go to `handler` on the calling thread**, as under
+  `run_event_loop`. How many one call delivers is the backend's business:
+  usually one (a coalesced burst of wheel or drag reports counts as one), and
+  the web backend hands over everything already queued. Write the handler so
+  it does not care, as `run_event_loop`'s already must.
+- **`timeout_ms` bounds the wait.** With nothing pending the call waits up to
+  `timeout_ms` for input, and returns early when an event arrives. `0` never
+  waits. The backend may wake sooner than asked for its own work: a
+  `call_later` timer that falls due, or an animation tick.
+- **Timers and animation run inside the pump.** `call_later` callbacks and
+  `request_animation_ticks` callbacks fire during these calls, so an app that
+  pumps steadily gets them as it would under `run_event_loop`. An app that
+  stops pumping stops them too.
+- **Call it from the UI thread**, the thread that opened the backend.
+
+Choosing `timeout_ms`: it is how long the loop may sit in its input read while
+other `asyncio` tasks wait. 10-50 ms keeps a keypress feeling instant and
+costs nothing visible beside work that runs every few seconds; the terminal
+backends' own `run_event_loop` uses 50. A smaller value only spends CPU
+waking. If the other tasks need finer timing than that, give them a shorter
+`timeout_ms` rather than `0` in a busy loop.
+
+Per backend, for the curious: the terminal backends read input with the
+timeout; macOS asks `NSApp` for the next event until the deadline; Windows
+peeks the message queue and, with nothing there, sleeps up to
+`min(timeout_ms, 50)` and never past the next animation frame; the web backend
+waits on its event queue; `MemoryBackend` never waits.
+
 ## Quit requests: `Panel.set_quit_handler(handler, shortcut=None)`
 
 The platform asks an app to quit in places the app never sees as a key: the
