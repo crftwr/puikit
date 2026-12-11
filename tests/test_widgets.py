@@ -365,6 +365,57 @@ def test_listview_row_factory_caches_row_widgets(backend):
     assert calls == ["a", "b", "x", "y"]
 
 
+def test_listview_set_items_default_resets_to_top(backend):
+    from puikit import Panel
+    panel = Panel(backend)
+    lst = ListView([f"i{n}" for n in range(30)])
+    panel.add(lst, x=0, y=0, w=12, h=5)
+    panel.render()
+    lst.selected = 20
+    assert lst.offset > 0
+    lst.set_items([f"i{n}" for n in range(30)])
+    assert lst.offset == 0
+    assert lst.selected == 20
+
+
+def test_listview_set_items_key_follows_identity_and_keeps_offset(backend):
+    # #128: the same list fetched again in another order.
+    from puikit import Panel
+    panel = Panel(backend)
+    items = [f"res{n}" for n in range(30)]
+    lst = ListView(items)
+    panel.add(lst, x=0, y=0, w=12, h=5)
+    panel.render()
+    lst.selected = 20
+    offset = lst.offset
+    assert offset > 0
+    refetched = list(reversed(items))
+    lst.set_items(refetched, key=lambda it: it)
+    assert lst.items[lst.selected] == "res20"
+    assert lst.offset == offset
+
+
+def test_listview_set_items_key_clamps_when_the_item_is_gone(backend):
+    from puikit import Panel
+    panel = Panel(backend)
+    lst = ListView([str(n) for n in range(30)])
+    panel.add(lst, x=0, y=0, w=12, h=5)
+    panel.render()
+    lst.selected = 25
+    lst.set_items([str(n) for n in range(10)], key=lambda it: it)
+    assert lst.selected == 9
+    panel.render()             # draw clamps the kept offset to the new length
+    assert lst.offset <= 10
+
+
+def test_listview_set_items_key_none_identity_is_an_identity(backend):
+    lst = ListView(["a", "b", "c"])
+    lst.selected = 1
+    ident = {"a": 1, "b": None, "c": 3}
+    lst.set_items(["c", "a", "b"], key=lambda it: ident[it])
+    assert lst.items[lst.selected] == "b"
+
+
 def test_listview_row_height_scales_scroll_geometry(backend):
     # Rows two units tall: ten items make a 20-unit content height, so a
     # 6-unit pane scrolls and the offset clamps in base units, not item counts.
