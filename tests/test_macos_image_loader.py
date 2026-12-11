@@ -90,7 +90,10 @@ def test_decode_of_a_non_image_is_none(tmp_path):
     assert decode(str(tmp_path / "missing.png")) is None
 
 
-def test_decode_of_what_only_nsimage_reads_stays_lazy(tmp_path):
+def test_decode_of_what_only_nsimage_reads_stays_lazy(tmp_path, monkeypatch):
+    # An SVG without puikit-resvg (with it, tests/test_resvg.py).
+    from puikit import _resvg
+    monkeypatch.setattr(_resvg, "available", lambda: False)
     path = tmp_path / "a.svg"
     path.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18">'
                     '<rect width="18" height="18" fill="red"/></svg>')

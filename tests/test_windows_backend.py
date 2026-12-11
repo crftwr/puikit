@@ -731,6 +731,42 @@ def test_image_file_is_decoded_on_the_worker_at_the_shown_size(tmp_path):
         backend.close()
 
 
+def test_svg_is_decoded_by_resvg_and_may_be_zoomed_past_its_own_size(tmp_path):
+    from conftest import Inbox
+    from puikit import _resvg
+    from puikit.backends import _image_loader
+
+    if not _resvg.available():
+        pytest.skip("puikit-resvg not installed")
+    path = str(tmp_path / "button.svg")
+    with open(path, "w") as f:
+        f.write('<svg xmlns="http://www.w3.org/2000/svg" width="190" height="36">'
+                '<rect width="190" height="36" fill="#0969da"/></svg>')
+    backend = WindowsBackend()
+    backend.open()
+    inbox = Inbox()
+    backend._image_loader = _image_loader.ImageLoader(
+        backend._image_decoded, inbox, windows_backend._decode_image_file)
+    try:
+        hints = {"w": 30, "h": 30, "fit": "contain"}
+        assert backend._get_image(path, 0, 0, hints) is None
+        inbox.run(1)
+        entry = backend._get_image(path, 0, 0, hints)
+        target = backend._unit_rect(0, 0, 30, 30)
+        # Laid out at its CSS size; the bitmap is what the box needs, and a
+        # vector has no full resolution to stop at.
+        assert entry.size == (190, 36) and entry.full == _resvg.MAX_SIDE
+        assert abs(entry.pixels - (target.right - target.left)) <= 1
+        backend.draw_image(0, 0, path, {**hints, "src": (0.0, 0.0, 0.25, 0.25)})
+        backend.present()
+        backend._render()
+        inbox.run(1)
+        zoomed = backend._get_image(path, 0, 0, hints)
+        assert zoomed.pixels > 190 and zoomed.pixels >= 3 * entry.pixels
+    finally:
+        backend.close()
+
+
 def test_wic_decode_pixels_scales_and_turns_upright(tmp_path):
     Image = pytest.importorskip("PIL.Image")
     # Stored 64x32, red left / blue right, orientation 6: shown 32x64, red on top.

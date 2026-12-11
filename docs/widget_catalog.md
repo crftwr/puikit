@@ -230,8 +230,8 @@ Inline mixed styles, links, flowing content.
   `<img>`s side by side as a browser flows them (natural size, a `width` /
   `height` attribute winning; a click on one inside `<a href>` follows it; the
   alt texts on a backend that cannot draw them), its `<h1>`..`<h6>` as headings
-  and a `<table>` as a table. On macOS an SVG has a size too
-  (`image_size` asks `NSImage`, which draws it). A tag name that is no HTML element (`<dir>`, `<name>`) stays text, the
+  and a `<table>` as a table. An SVG is drawn by resvg where it is installed
+  (`puikit/_resvg.py`; on macOS `NSImage` without it). A tag name that is no HTML element (`<dir>`, `<name>`) stays text, the
   placeholder its writer meant. A table cell that opens with an image takes
   any text after it (`<img ...><br>**Dark+**`) as a caption under the image.
   Virtualized over variable row heights.
