@@ -3130,8 +3130,10 @@ class MacOSBackend(Backend):
 
     def _cached_attr_string(self, key: tuple, text: str, attrs, cjk_bold: bool = False) -> Any:
         """An NSAttributedString for (text, style ``key``), reused across frames.
-        ``attrs`` is only built by the caller on a miss. See _attr_string for the
-        leak this prevents and _ATTR_CACHE_MAX for the bound.
+        ``attrs`` is the attribute dictionary, or a callable returning it, so a
+        caller whose dictionary is costly to build (the flow path: colours,
+        paragraph style) builds it only on a miss (#204). See _attr_string for
+        the leak this prevents and _ATTR_CACHE_MAX for the bound.
 
         ``cjk_bold`` emboldens the run's Japanese in place (see
         _with_cjk_faux_bold). It is folded into the cached object rather than
@@ -3139,6 +3141,8 @@ class MacOSBackend(Backend):
         (text, style) instead of one per frame."""
         s = self._attr_cache.get(key)
         if s is None:
+            if callable(attrs):
+                attrs = attrs()
             s = _attr_string(text, attrs)
             if cjk_bold:
                 s = _with_cjk_faux_bold(s, text)
@@ -4210,28 +4214,34 @@ class MacOSBackend(Backend):
         bold = bool(style.attr & TextAttribute.BOLD) or (
             style.font is not None and style.font.bold)
         cjk_bold = self._wants_cjk_faux_bold(bold)
-        attrs = {
-            NSFontAttributeName: ns_font,
-            NSForegroundColorAttributeName: _ns_color(fg, alpha),
-            NSParagraphStyleAttributeName: (self._default_para(ns_font)
-                                            if default_face(style.font)
-                                            else self._line_height_para(ns_font)),
-        }
-        if underline:
-            attrs[NSUnderlineStyleAttributeName] = (
-                NSUnderlineStyleThick if thick else NSUnderlineStyleSingle
-            )
-            if style.underline_color is not None:
-                attrs[NSUnderlineColorAttributeName] = _ns_color(style.underline_color, alpha)
-        if strike:
-            attrs[NSStrikethroughStyleAttributeName] = NSUnderlineStyleSingle
         shadow = self._drop_shadow_ns()
-        if shadow is not None:
-            attrs[NSShadowAttributeName] = shadow
         key = ("f", text, id(ns_font), tuple(fg) if fg else None, alpha,
                underline, thick, strike, shadow is not None, cjk_bold,
                style.underline_color if underline else None)
-        ns_text = self._cached_attr_string(key, text, attrs, cjk_bold)
+
+        def build_attrs() -> dict:
+            # Only on a cache miss: a kept string never reads these (#204).
+            attrs = {
+                NSFontAttributeName: ns_font,
+                NSForegroundColorAttributeName: _ns_color(fg, alpha),
+                NSParagraphStyleAttributeName: (self._default_para(ns_font)
+                                                if default_face(style.font)
+                                                else self._line_height_para(ns_font)),
+            }
+            if underline:
+                attrs[NSUnderlineStyleAttributeName] = (
+                    NSUnderlineStyleThick if thick else NSUnderlineStyleSingle
+                )
+                if style.underline_color is not None:
+                    attrs[NSUnderlineColorAttributeName] = _ns_color(
+                        style.underline_color, alpha)
+            if strike:
+                attrs[NSStrikethroughStyleAttributeName] = NSUnderlineStyleSingle
+            if shadow is not None:
+                attrs[NSShadowAttributeName] = shadow
+            return attrs
+
+        ns_text = self._cached_attr_string(key, text, build_attrs, cjk_bold)
         origin = self._unit_rect(x, y, 1, 1).origin
         if bg is not None and not is_transparent(bg):
             width = ns_text.size().width

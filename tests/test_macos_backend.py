@@ -1775,3 +1775,19 @@ def test_a_block_puts_on_the_display_list_what_its_calls_would():
     assert b._back == [("fill", 3.0, 4.0, 10, 1, Style(bg=(1, 2, 3))),
                        ("text", 4.0, 4.0, "ab", Style(fg=(9, 9, 9))),
                        ("fill", 3.0, 4.0, 2, 1, Style(bg=(4, 5, 6)), 0.5)]
+
+
+def test_cached_attr_string_builds_attrs_only_on_a_miss():
+    # #204: the flow path passes a builder, so a kept string costs no colour or
+    # paragraph-style construction on later frames.
+    be = MacOSBackend()
+    calls = []
+
+    def build():
+        calls.append(1)
+        return {}
+
+    first = be._cached_attr_string(("t204", "abc"), "abc", build)
+    again = be._cached_attr_string(("t204", "abc"), "abc", build)
+    assert again is first
+    assert len(calls) == 1
