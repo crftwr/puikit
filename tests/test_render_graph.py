@@ -5,8 +5,9 @@ import pytest
 
 from puikit import Scene, gpu, shaderc
 from puikit.gpu import graph as g
+from puikit.gpu import _device, _runner
 
-HAVE_GPU = bool(gpu.available_backends()) and shaderc.available()
+HAVE_GPU = bool(_device.available_backends()) and shaderc.available()
 needs_gpu = pytest.mark.skipif(not HAVE_GPU, reason="no GPU backend or shader tools here")
 
 FULL = """#version 450
@@ -141,7 +142,7 @@ def test_params_are_checked_and_put_in_canonical_form():
 
 
 def test_param_state_eases_toward_a_new_value_and_settles():
-    state = g.ParamState([g.Param("x", "float", 0.0, smooth=0.1)])
+    state = _runner.ParamState([g.Param("x", "float", 0.0, smooth=0.1)])
     state.step(0.0)
     state.set({"x": 1.0})
     assert state.current["x"] == 0.0 and not state.settled
@@ -153,7 +154,7 @@ def test_param_state_eases_toward_a_new_value_and_settles():
 
 
 def test_param_state_jumps_ints_matrices_and_zero_transitions():
-    state = g.ParamState([g.Param("n", "int", smooth=1.0), g.Param("x", "float", smooth=1.0)])
+    state = _runner.ParamState([g.Param("n", "int", smooth=1.0), g.Param("x", "float", smooth=1.0)])
     v = state.version
     state.set({"n": 4, "x": 2.0}, transition=0.0)
     assert state.current == {"n": 4, "x": 2.0} and state.settled and state.version > v
@@ -163,7 +164,7 @@ def test_param_state_jumps_ints_matrices_and_zero_transitions():
 
 
 def test_param_state_refuses_unknown_names_and_changes_nothing():
-    state = g.ParamState([g.Param("x", "float")])
+    state = _runner.ParamState([g.Param("x", "float")])
     with pytest.raises(ValueError, match="no parameter 'y'"):
         state.set({"x": 1.0, "y": 2.0})
     assert state.target["x"] == 0.0
@@ -188,7 +189,7 @@ def test_scene_takes_a_draw_or_a_graph_and_checks_params():
 def device():
     if not HAVE_GPU:
         pytest.skip("no GPU backend or shader tools here")
-    return gpu.Device()
+    return _device.Device()
 
 
 def _px(device, tex, x=0, y=0):
@@ -200,8 +201,8 @@ def _px(device, tex, x=0, y=0):
 @needs_gpu
 def test_a_graph_draws_with_built_ins_and_parameters(device):
     graph = _fill_graph()
-    assert _px(device, g.render(device, graph, 4, 4, time=1.0)) == (255, 0, 0, 255)
-    assert _px(device, g.render(device, graph, 4, 4, time=0.0,
+    assert _px(device, _runner.render(device, graph, 4, 4, time=1.0)) == (255, 0, 0, 255)
+    assert _px(device, _runner.render(device, graph, 4, 4, time=0.0,
                                 params={"tint": (0, 255, 0)})) == (0, 128, 0, 128)
 
 
@@ -221,7 +222,7 @@ def test_a_graph_reads_the_opacity_and_may_answer_it_itself(device):
                 0: g.Block({"opacity": g.OPACITY})})])], **kw)
     assert graph().opacity == "composite"
     assert graph(opacity="scene").opacity == "scene"
-    assert _px(device, g.render(device, graph(), 4, 4, opacity=0.5))[0] == 128
+    assert _px(device, _runner.render(device, graph(), 4, 4, opacity=0.5))[0] == 128
     with pytest.raises(g.GraphError, match="opacity"):
         graph(opacity="backend")
 
@@ -239,25 +240,25 @@ def test_a_draw_may_give_bindings_its_pipeline_does_not_read():
 @needs_gpu
 def test_a_change_bake_runs_again_when_its_parameter_changes(device):
     graph = _bake_graph()
-    runner = g.GraphRunner(graph)
-    assert _px(device, g.render(device, graph, 4, 4, runner=runner)) == (128, 0, 64, 255)
-    assert _px(device, g.render(device, graph, 4, 4, runner=runner,
+    runner = _runner.GraphRunner(graph)
+    assert _px(device, _runner.render(device, graph, 4, 4, runner=runner)) == (128, 0, 64, 255)
+    assert _px(device, _runner.render(device, graph, 4, 4, runner=runner,
                                 params={"level": 1.0})) == (255, 0, 64, 255)
 
 
 @needs_gpu
 def test_a_once_bake_does_not(device):
     graph = _bake_graph(when="once")
-    runner = g.GraphRunner(graph)
-    g.render(device, graph, 4, 4, runner=runner)
-    assert _px(device, g.render(device, graph, 4, 4, runner=runner,
+    runner = _runner.GraphRunner(graph)
+    _runner.render(device, graph, 4, 4, runner=runner)
+    assert _px(device, _runner.render(device, graph, 4, 4, runner=runner,
                                 params={"level": 1.0})) == (128, 0, 64, 255)
 
 
 @needs_gpu
 def test_a_slices_bake_writes_every_slice_of_a_3d_target(device):
     graph = _bake_graph(when="once", size=(2, 2, 4), slices=True, use=USE3D)
-    assert _px(device, g.render(device, graph, 4, 4)) == (128, 191, 0, 255)
+    assert _px(device, _runner.render(device, graph, 4, 4)) == (128, 191, 0, 255)
 
 
 @needs_gpu
@@ -271,8 +272,8 @@ def test_vertex_buffers_and_an_int_count_parameter(device):
             gpu.VertexBufferLayout(8, (gpu.VertexAttribute(0, "float32x2", 0),))])],
         passes=[g.Pass(color=[g.Color(g.SCREEN, clear=g.CLEAR)], draws=[
             g.Draw("tri", count=g.param("n"), vertex_buffers=["tri"])])])
-    assert _px(device, g.render(device, graph, 4, 4)) == (0, 255, 0, 255)
-    assert _px(device, g.render(device, graph, 4, 4, params={"n": 0},
+    assert _px(device, _runner.render(device, graph, 4, 4)) == (0, 255, 0, 255)
+    assert _px(device, _runner.render(device, graph, 4, 4, params={"n": 0},
                                 clear=(0, 0, 1, 1))) == (0, 0, 255, 255)
 
 
@@ -284,7 +285,7 @@ def test_an_image_from_data_is_sampled(device):
         pipelines=[g.Pipeline("use", FULL, fragment_source=USE.replace("baked", "img"))],
         passes=[g.Pass(color=[g.Color(g.SCREEN)],
                        draws=[g.Draw("use", bindings={1: ("img", "near")})])])
-    assert _px(device, g.render(device, graph, 2, 2)) == (10, 20, 94, 255)
+    assert _px(device, _runner.render(device, graph, 2, 2)) == (10, 20, 94, 255)
 
 
 @needs_gpu
@@ -295,14 +296,14 @@ def test_reflection_finds_what_the_graph_could_not(device):
                              passes=[g.Pass(color=[g.Color(g.SCREEN)],
                                             draws=[g.Draw("fill", bindings=block)])])
     with pytest.raises(g.GraphError, match="nothing feeds time"):
-        g.render(device, graph({0: g.Block({"tint": (1, 0, 0, 1)})}), 2, 2)
+        _runner.render(device, graph({0: g.Block({"tint": (1, 0, 0, 1)})}), 2, 2)
     with pytest.raises(g.GraphError, match="no member nope"):
-        g.render(device, graph({0: g.Block({"tint": (1, 0, 0, 1), "time": 0.0,
+        _runner.render(device, graph({0: g.Block({"tint": (1, 0, 0, 1), "time": 0.0,
                                             "nope": 1.0})}), 2, 2)
     with pytest.raises(g.GraphError, match="is a vec4; parameter 'tint' .vec3. gives 3"):
-        g.render(device, graph({0: g.Block({"tint": g.param("tint"), "time": g.TIME})}), 2, 2)
+        _runner.render(device, graph({0: g.Block({"tint": g.param("tint"), "time": g.TIME})}), 2, 2)
     with pytest.raises(g.GraphError, match="binding 0 .Frame. is not given"):
-        g.render(device, graph({}), 2, 2)
+        _runner.render(device, graph({}), 2, 2)
 
 
 # --- the surfaces --------------------------------------------------------------------------

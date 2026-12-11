@@ -10,21 +10,29 @@ also [`post_effects.md`](post_effects.md), the same model applied *over* the UI.
 
 ---
 
+> **`Shader` is deprecated (1.54) and goes in PuiKit 2.0.** Write an animated
+> background as `Scene(graph=...)`, a [render graph](render_graph.md): one
+> GLSL 450 source for every backend, with everything a Shader does and
+> parameters, depth and vertex buffers besides. `ShaderTexture`, `Target`,
+> `Pass`, `glsl_from_hlsl` and the `*_PRELUDE` sources go with it. Building a
+> Shader raises a `DeprecationWarning`; it still runs until 2.0. The rest of
+> this page describes it for the apps that still use it.
+
 ## 1. Three kinds, one call
 
 ```python
 backend.set_background(None)                 # solid — surfaces' own color only
 backend.set_background(Wallpaper("~/pic.png", fit="fill", opacity=0.6))
 backend.set_background(Shader(source=MSL, source_hlsl=HLSL, source_glsl=GLSL))
-backend.set_background(Scene(draw=draw))     # the app's own puikit.gpu draw (@preview)
+backend.set_background(Scene(graph=graph))   # a render graph (@preview)
 ```
 
 | Kind | Capability | What it is |
 |---|---|---|
 | `None` | — | Nothing behind the UI but the surfaces' own color |
 | `Wallpaper` | `background` | One static image scaled to fill the window, no tick |
-| `Shader` | `background_shader` | A fragment shader painted across the window by the GPU, with its own redraw tick |
-| `Scene` | `background_scene` | The app's `draw(frame)` with [`puikit.gpu`](gpu.md), run with a Shader's tick, idle rules and render scale (@preview, #308) |
+| `Shader` | `background_shader` | Deprecated (1.54, removed in 2.0). A fragment shader painted across the window by the GPU, with its own redraw tick |
+| `Scene` | `background_scene` | A [render graph](render_graph.md) the backend runs with a Shader's tick, idle rules and render scale (@preview, #308; [`gpu.md`](gpu.md)) |
 
 A backend lacking the matching capability inherits the base no-op, so the call
 is always safe — and the gate is per *kind*: a backend with `background` but not
@@ -336,13 +344,28 @@ frag`); XeFM's four picture scenes translate and compile clean.
 
 ### 3.6 One source: `source_glsl` on Metal and Direct3D
 
-A `Shader` whose `source` is empty runs its `source_glsl` on Metal, translated
-by `msl_from_glsl`; one with no `source_hlsl` runs it on Direct3D, translated by
-`hlsl_from_glsl` (`Shader.hlsl_sources()` gives each entry's HLSL). So a scene
-can ship one dialect - the one the GL ES backends already run - instead of
-three. A source of either native dialect still wins where it is set.
+A `Shader` whose `source` is empty runs its `source_glsl` on Metal; one with no
+`source_hlsl` runs it on Direct3D. So a scene can ship one dialect - the one
+the GL ES backends already run - instead of three. A source of either native
+dialect still wins where it is set. There are two ways it runs:
 
-The two are textual, like `glsl_from_hlsl`, and keep the GLSL to a few rules
+- **As a render graph** (since 1.54), wherever its stages can be had: the
+  shader compiler is there (puikit-shaderc, or glslang and SPIRV-Cross; see
+  [shaderc.md](shaderc.md)), or a loaded bundle holds them. The backend runs the Shader as a `Scene(graph=)`
+  (`puikit/backends/_shader_graph.py`): each pass a graph pass, its GLSL
+  compiled to MSL or HLSL from SPIR-V like any graph's. The source sees what
+  it saw - the prelude's uniforms by name (`pass_inputs` the bound textures'
+  sizes), `pos` with row 0 at the top, GL's clip space in a geometry pass -
+  and a scene draws what the translation draws: every XeFM scene and the
+  test scenes within 1/255 on Metal.
+- **Translated**, as the fallback where neither is there: by `msl_from_glsl`
+  on Metal and `hlsl_from_glsl` on Direct3D (`Shader.hlsl_sources()` gives
+  each entry's HLSL). The fallback is deprecated: it logs a warning and
+  raises a `DeprecationWarning` once per Shader, and goes in PuiKit 1.56.
+  After that a GLSL-only Shader needs the compiler or its stages in a bundle
+  (record them with `PUIKIT_SHADER_BUNDLE_RECORD`) on macOS and Windows.
+
+The translators are textual, like `glsl_from_hlsl`, and keep the GLSL to a few rules
 (`puikit/_glsl_dialects.py` lists them): uniforms are the prelude's and a scene
 declares only its samplers, `puikit_s<N>_<name>`; no matrices for Direct3D (its
 `*` is per component, and telling a matrix product apart needs types); array
@@ -371,7 +394,9 @@ each in MSL, a program each in HLSL. A source that does not translate gets an
 as it reports any other mistake: the plain backdrop and an error string.
 
 Every XeFM scene, its GLSL translated, draws byte-for-byte what its hand-written
-MSL draws (rain differs by 1/255 in a few pixels), at the same GPU cost.
+MSL draws (rain differs by 1/255 in a few pixels), at the same GPU cost. The
+rules above are the translators'; the graph route takes any GLSL 450 that
+glslang accepts, matrices included.
 
 ### 3.7 Geometry passes (`@preview`)
 
@@ -625,9 +650,9 @@ of the UI). It is provisional in this release.
   says whether it may be softened (`adaptive_scale`), the app how much GPU it
   may use. A post effect is never counted.
 - Capability `foreground_shader`; a backend without it no-ops.
-- A `Scene` (the app's puikit.gpu draw, [`gpu.md`](gpu.md)) is a foreground
-  too, under `foreground_scene`: `frame.clear` is transparent, and a
-  composite pass scales its colour by `opacity` times the idle fade.
+- A `Scene` (a render graph, [`gpu.md`](gpu.md)) is a foreground too, under
+  `foreground_scene`: its screen starts transparent, and a composite pass
+  scales its colour by `opacity` times the idle fade.
 
 | Backend | Realization |
 |---|---|

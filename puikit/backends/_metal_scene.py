@@ -87,7 +87,7 @@ class MetalSceneRenderer:
 
     def set_shader(self, scene: Any) -> bool:
         """Take ``scene`` (the name is the renderer contract's). A scene with a
-        graph is drawn by a :class:`~puikit.gpu.graph.GraphRunner` of its own,
+        graph is drawn by a :class:`~puikit.gpu._runner.GraphRunner` of its own,
         which holds its parameters."""
         if scene is not self._scene:
             self._scene = scene
@@ -96,7 +96,7 @@ class MetalSceneRenderer:
             self.gpu_watch.reset(getattr(scene, "label", "") or "scene")
             self._runner = None
             if getattr(scene, "graph", None) is not None:
-                from ..gpu.graph import GraphRunner, ParamState
+                from ..gpu._runner import GraphRunner, ParamState
                 self._runner = GraphRunner(scene.graph, ParamState(scene.graph.params,
                                                                    scene.params))
         self._error = None
@@ -104,7 +104,7 @@ class MetalSceneRenderer:
 
     @property
     def params(self) -> Any:
-        """The running scene's :class:`~puikit.gpu.graph.ParamState`, or None
+        """The running scene's :class:`~puikit.gpu._runner.ParamState`, or None
         (a draw scene has no parameters)."""
         return self._runner.params if self._runner is not None else None
 
@@ -149,6 +149,7 @@ class MetalSceneRenderer:
         """One frame of the scene into ``layer``; as MetalBackground's."""
         from .. import gpu
         from ..background import SceneFrame
+        from ..gpu._device import ColorAttachment
         from ..gpu._metal import CommandEncoder, Texture
         scene = self._scene
         if scene is None or not self.available or self.gpu_watch.stopped is not None:
@@ -187,7 +188,7 @@ class MetalSceneRenderer:
                 values = pipeline.pack("Composite", {
                     "backdrop": list(clear),
                     "params": [shown, 1.0 if self.transparent else 0.0, 0.0, 0.0]})
-                rp = encoder.begin_render_pass([gpu.ColorAttachment(full, clear=(0, 0, 0, 0))])
+                rp = encoder.begin_render_pass([ColorAttachment(full, clear=(0, 0, 0, 0))])
                 rp.set_pipeline(pipeline)
                 rp.set_bindings({0: values, 1: (color, sampler)})
                 rp.draw(3)

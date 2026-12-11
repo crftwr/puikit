@@ -9,7 +9,9 @@ on every GPU backend:
 - the GL ES 3 executor in XeFM Pocket (Android).
 
 The last two run the background and foreground only. Phase 5 is not started.
-The decisions in §12 are taken; §14 lists what phases 2-4 added. Layer 1 (`puikit.gpu`, `Scene(draw=)`, `SceneView`) is described in
+The decisions in §12 are taken; §14 lists what phases 2-4 added. Since
+PuiKit 1.54 the render graph is the public 3D API and Layer 1 is internal
+(§15). Where a graph is drawn (`SceneView`, `Scene`, `gpu.Offscreen`) is in
 [`gpu.md`](gpu.md).
 
 The tie-breaker for every choice here: first, can XeFM's backgrounds be
@@ -384,7 +386,7 @@ The surface's composite pass applies opacity and the fade, as for a Layer 1
 
 | Executor | Where | Notes |
 |---|---|---|
-| Python | `puikit/gpu/graph.py`, on `puikit.gpu` | A `draw(frame)`. Runs on Metal and Direct3D 11. Also the offscreen runner: `g.render(device, graph, width, height, time=, params=)` returns a texture, for tests and thumbnails. |
+| Python | `puikit/gpu/_runner.py`, on Layer 1 (internal) | Runs on Metal and Direct3D 11. Also behind `gpu.Offscreen(graph).render(width, height, time=)`, which returns pixels, for tests and thumbnails. |
 | JavaScript | the web client (`makeRenderGraph` in `client.js`) | WebGL2. Checks `EXT_color_buffer_float` (§9). |
 | Kotlin | XeFM Pocket's `RenderGraph.kt` | GL ES 3; a port of the JavaScript one. |
 
@@ -408,6 +410,9 @@ reports it, as a compile error does today.
 
 - `Shader` stays as it is: released, stable, used by XeFM. It is not
   deprecated by this.
+- Since 1.54 a Shader with only `source_glsl` runs as a graph on Metal and
+  Direct3D 11 where its stages can be had (§16). Hand-written MSL and HLSL,
+  and the web's GLSL ES, run as before.
 - Later, `Shader` can become a front end that builds a `RenderGraph`:
   - its `BackgroundUniforms` and `PassUniforms` as `Block`s fed by built-ins;
   - its passes and targets as passes and targets;
@@ -468,8 +473,9 @@ All taken as proposed.
 
 - `SceneView(on_pointer=, on_scroll=)`: the pointer's place over the view
   (0..1) and wheel steps, which a graph's parameters usually follow.
-- `GraphRunner` and `render(device, graph, w, h, time=, params=)` are
-  public, for tests, thumbnails and an app's own surfaces.
+- `GraphRunner` and `render(device, graph, w, h, time=, params=)` were
+  public, for tests, thumbnails and an app's own surfaces. Since 1.54 they
+  are internal; `gpu.Offscreen` replaces them (§15).
 - The demos have three graphs (`examples/gpu_demos/graphs.py`): a globe
   whose light and distance follow the pointer and the wheel, a starfield
   whose star count is an `int` parameter, and an HDR bloom whose glow
@@ -514,3 +520,51 @@ Not yet:
 - A `SceneView` on the web and Android: those clients run a graph on a
   surface only.
 - Per-pass GPU timing on the client executors.
+
+## 15. Layer 1 internal (PuiKit 1.54)
+
+Layer 1 exists only on Metal and Direct3D 11: a scene written on it cannot
+run on the web or Android, where the client executes the graph. Porting it
+there would mean a per-frame Python round trip or a second GPU API in each
+client. A game-engine-like use grows the graph instead (per-frame data as
+parameters, buffer parameters later), so Layer 1 became the part the
+executors run on rather than an app API:
+
+- `puikit.gpu` keeps what a graph's pipelines are described with
+  (`VertexBufferLayout`, `ColorTarget`, `Primitive`, `DepthStencil`, the
+  blends, the format tables, `GpuError`) and gains `gpu.Offscreen`.
+- The device, encoders and attachments moved to `puikit/gpu/_device.py`; the
+  Python executor (`GraphRunner`, `ParamState`, `render`) to
+  `puikit/gpu/_runner.py`.
+- `Scene(draw=)`, `SceneView(draw)` and `SceneFrame` are deprecated.
+- The demos are graphs only; the Layer 1 demos are gone, and the cube that
+  `tests/test_gpu.py` draws lives in `tests/gpu_cube.py`.
+
+The old public names resolve with a `DeprecationWarning` until they are
+removed in PuiKit 1.56 (the table in [`gpu.md`](gpu.md)). The capability
+`scene_draw` stays while `Scene(draw=)` does.
+
+## 16. A GLSL-only `Shader` as a graph (PuiKit 1.54)
+
+`puikit/backends/_shader_graph.py` describes a Shader's passes as a
+`RenderGraph`, and the macOS and Windows backends run a Shader with only
+`source_glsl` as that `Scene(graph=)` - replacing the textual
+GLSL -> MSL / HLSL translators (#305) wherever the stages can be had (the
+compiler there - puikit-shaderc or the command-line tools - or a bundle
+holding them). The translators stay as the fallback, which warns, until
+PuiKit 1.56.
+
+- One uniform block (binding 0) carries the prelude's names; `pass_inputs`
+  comes from an internal value source (`graph._InputSizes`, Python executor
+  only), the sizes of the textures the draw binds.
+- Sampler slot N is binding N+1. Varyings get one location per name, so the
+  two stages, compiled from one text, agree.
+- A geometry pass maps GL's clip space onto the graph's: depth halved onto
+  0..w, and y turned over for an offscreen target (GL fills it bottom row
+  first), not for the screen. Points are quads of six vertices on every
+  backend, `gl_PointSize` and `gl_PointCoord` kept.
+- The graph answers its opacity (`opacity="scene"`); the screen pass clears
+  to the frame's clear, the backdrop, as a Shader's screen starts.
+- A Shader draws, through the graph, what it draws translated: the test
+  scenes exactly and every XeFM scene within 1/255 on Metal
+  (`tests/test_shader_graph.py` compares the two wherever both run).

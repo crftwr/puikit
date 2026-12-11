@@ -265,7 +265,7 @@ logger = logging.getLogger(__name__)
 def _translated(hlsl: str) -> str:
     """A scene with passes and no ``source_glsl`` runs on GLSL as its HLSL
     respelled (``glsl_from_hlsl``), translated once per source."""
-    from ..background import glsl_from_hlsl
+    from .._hlsl_glsl import glsl_from_hlsl
     return glsl_from_hlsl(hlsl)
 
 
@@ -1328,7 +1328,7 @@ class WebBackend(Backend):
                 and self.capabilities.supports("scene_graph")):
             wire = self._scene_wire.get(layer)
             if wire is None or wire[0] is not scene:
-                from ..gpu.graph import ParamState
+                from ..gpu._runner import ParamState
                 self._scene_state[layer] = ParamState(scene.graph.params, scene.params)
                 self._scene_wire[layer] = (scene, None)
             return
@@ -1472,8 +1472,8 @@ class WebBackend(Backend):
         if not glsl:
             return None
         if glsl is not bg.source_glsl:
-            from dataclasses import replace
-            bg = replace(bg, source_glsl=glsl)
+            from ..background import _copy_shader
+            bg = _copy_shader(bg, source_glsl=glsl)
         resolved = plan(bg)
         if resolved.error:
             logger.warning("background shader not drawn: %s", resolved.error)

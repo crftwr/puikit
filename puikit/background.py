@@ -36,6 +36,7 @@ you need the old implementation.
 
 from __future__ import annotations
 
+import copy
 import functools
 import os
 from dataclasses import dataclass
@@ -314,7 +315,11 @@ def glsl_from_hlsl(source: str) -> str:
     form :data:`GLSL_PASS_PRELUDE` expects, for ``Shader.source_glsl`` of a
     scene with passes or textures. Textual and best effort: HLSL that relies on
     implicit int -> float or scalar -> vector conversions must spell them out
-    first (see ``puikit._hlsl_glsl``); check the result with a GLSL compiler."""
+    first (see ``puikit._hlsl_glsl``); check the result with a GLSL compiler.
+
+    Deprecated with :class:`Shader` (1.54), removed in 2.0."""
+    from ._deprecation import warn_deprecated
+    warn_deprecated("puikit.background.glsl_from_hlsl", use=_SHADER_INSTEAD, removed_in="2.0")
     from ._hlsl_glsl import glsl_from_hlsl as convert
     return convert(source)
 
@@ -563,11 +568,34 @@ class Pass:
         object.__setattr__(self, "once", bool(self.once))
 
 
+#: What a deprecated Shader-era name says to use instead.
+_SHADER_INSTEAD = ("Scene(graph=...), a puikit.gpu.graph.RenderGraph - one GLSL 450 "
+                   "source for every backend (docs/render_graph.md)")
+
+
+def _copy_shader(shader: "Shader", **changes: Any) -> "Shader":
+    """``shader`` with ``changes``, made without ``__init__`` - PuiKit's own
+    copies of an app's Shader must not warn that Shader is deprecated."""
+    out = copy.copy(shader)
+    for name, value in changes.items():
+        object.__setattr__(out, name, value)
+    return out
+
+
 @dataclass(frozen=True)
 class Shader:
     """The **animated** background kind: a fragment shader painted across the whole
     window by the GPU, behind the UI (see :class:`Wallpaper` for a static image,
     ``None`` for solid).
+
+    **Deprecated since 1.54, removed in 2.0**: use ``Scene(graph=...)``, a
+    :class:`puikit.gpu.graph.RenderGraph`. A graph does everything a Shader does
+    (a GLSL-only Shader already runs as one, docs/render_graph.md 16) from one
+    GLSL 450 source that the shader compiler writes for every backend, with
+    parameters, depth, vertex buffers and bakes besides; keeping both meant
+    two executors on every backend and three textual translators.
+    :class:`ShaderTexture`, :class:`Target`, :class:`Pass`,
+    :func:`glsl_from_hlsl` and the ``*_PRELUDE`` sources go with it.
 
     This is the only animated kind, and replaced a CPU one that generated line
     segments for the backend to stroke. Three things make the GPU form strictly
@@ -711,6 +739,9 @@ class Shader:
     adaptive_scale: bool = True
 
     def __post_init__(self) -> None:
+        # warn_deprecated -> __post_init__ -> __init__ -> the app's call.
+        from ._deprecation import warn_deprecated
+        warn_deprecated("puikit.Shader", use=_SHADER_INSTEAD, removed_in="2.0", stacklevel=4)
         object.__setattr__(self, "frame_rate", max(0.0, float(self.frame_rate or 0.0)))
         object.__setattr__(self, "pixel_density", max(0.0, float(self.pixel_density or 0.0)))
         # A dict is what dataclasses.asdict() turns a ShaderTexture, Target or
@@ -870,15 +901,14 @@ class SceneFrame:
 @dataclass(frozen=True, eq=False)
 class Scene:
     """A background or foreground the app draws itself with :mod:`puikit.gpu`
-    (#308, @preview). The content is one of:
+    (#308, @preview): ``graph``, a :class:`puikit.gpu.graph.RenderGraph` - data
+    the backend runs with no per-frame Python, on every GPU backend (Metal,
+    Direct3D 11, the web's WebGL2, Android's GL ES). ``params`` sets its
+    parameters' first values; ``set_scene_params`` changes them while it runs.
 
-    - ``draw(frame)`` (layer 1): the app's Python records each frame into a
-      :class:`SceneFrame`, as a :class:`~puikit.widgets.SceneView`'s does, so
-      one scene class serves a view, the background and the foreground.
-    - ``graph`` (layer 2): a :class:`puikit.gpu.graph.RenderGraph`, data the
-      backend runs with no per-frame Python - on any GPU backend, as the web
-      and Android clients will. ``params`` sets its parameters' first values;
-      ``set_scene_params`` changes them while it runs.
+    ``draw(frame)`` - the app's Python recording each frame with the device of
+    layer 1 - is deprecated (layer 1 is internal since 1.54: it runs only on
+    the desktop) and goes in 1.56.
 
     The backend runs it as it runs a :class:`Shader`: drawn with each UI frame
     and by its tick between them, at most ``frame_rate`` times a second, at
@@ -913,8 +943,14 @@ class Scene:
     def __post_init__(self) -> None:
         if (self.draw is None) == (self.graph is None):
             raise ValueError("a Scene takes a draw or a graph, one of them")
+        if self.draw is not None:
+            # Layer 1 is internal since 1.54: a draw runs only on the desktop.
+            from ._deprecation import warn_deprecated
+            warn_deprecated("Scene(draw=...)", use="Scene(graph=...), a puikit.gpu.graph.RenderGraph",
+                            removed_in="1.56", stacklevel=4)
         if self.graph is not None:
-            from .gpu.graph import ParamState, RenderGraph
+            from .gpu._runner import ParamState
+            from .gpu.graph import RenderGraph
             if not isinstance(self.graph, RenderGraph):
                 raise ValueError(f"graph must be a RenderGraph, not {type(self.graph).__name__}")
             ParamState(self.graph.params, self.params)     # checks the names and values

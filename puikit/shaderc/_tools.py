@@ -1,12 +1,15 @@
 """The compilers behind :mod:`puikit.shaderc`: glslang and SPIRV-Cross (#308).
 
-For now they run as the command-line tools - ``glslang`` (or
-``glslangValidator``) and ``spirv-cross`` from ``PATH``, as Homebrew and the
-Vulkan SDK install them - or from ``PUIKIT_GLSLANG`` / ``PUIKIT_SPIRV_CROSS``.
-That is the development path; a packaged app ships its shaders precompiled
-and needs neither. The libraries bundled under ``puikit/_bin`` and called
-through their C APIs are planned to take this module's place without changing
-its functions.
+Two ways to reach them, the same settings either way:
+
+- **puikit-shaderc**, the two as one library in ``puikit/_bin/`` (or on the
+  system's library path), called through ctypes (:mod:`._lib`). What an app
+  ships, and what is used whenever it is there.
+- **The command-line tools** - ``glslang`` (or ``glslangValidator``) and
+  ``spirv-cross`` from ``PATH``, as Homebrew and the Vulkan SDK install them,
+  or from ``PUIKIT_GLSLANG`` / ``PUIKIT_SPIRV_CROSS`` - otherwise.
+
+An app may also ship its shaders precompiled and need neither.
 """
 
 from __future__ import annotations
@@ -71,14 +74,22 @@ def spirv_cross() -> "str | None":
     return _find("PUIKIT_SPIRV_CROSS", "spirv-cross")
 
 
+def _library():
+    from . import _lib
+    return _lib.load()
+
+
 def missing() -> "str | None":
     """Why shaders cannot be compiled here, or None when they can."""
+    if _library() is not None:
+        return None
     lacking = [name for name, path in (("glslang", glslang()), ("spirv-cross", spirv_cross()))
                if path is None]
     if not lacking:
         return None
-    return (f"{' and '.join(lacking)} not found: install them (Homebrew: brew install "
-            f"glslang spirv-cross; or the Vulkan SDK) or ship the shaders precompiled")
+    return (f"{' and '.join(lacking)} not found: ship puikit-shaderc in puikit/_bin/, "
+            f"install them (Homebrew: brew install glslang spirv-cross; or the Vulkan SDK) "
+            f"or ship the shaders precompiled")
 
 
 def _run(args: "list[str]", what: str) -> "subprocess.CompletedProcess[str]":
@@ -94,6 +105,9 @@ def _run(args: "list[str]", what: str) -> "subprocess.CompletedProcess[str]":
 def version() -> str:
     """Both tools' versions, part of every cache key: a new compiler may write
     different code from the same source."""
+    if _library() is not None:
+        from . import _lib
+        return _lib.version()
     parts = []
     g, s = glslang(), spirv_cross()
     if g:
@@ -116,9 +130,21 @@ def to_spirv(source: str, stage: str, defines: "tuple[tuple[str, str], ...]" = (
              name: str = "shader") -> bytes:
     """``source`` (GLSL 450, Vulkan semantics) compiled for ``stage`` to SPIR-V.
     ``defines`` are put in as ``-D``; ``name`` stands for the file in errors."""
-    tool = _need(glslang())
     if stage not in STAGE_FLAGS:
         raise ToolError(f"unknown stage {stage!r} (one of {', '.join(STAGE_FLAGS)})")
+    if _library() is not None:
+        from . import _lib
+        # -D's preamble: "#define NAME VALUE" a line (glslang's TPreamble).
+        preamble = "".join(f"#define {k} {v}\n" if v != "" else f"#define {k}\n"
+                           for k, v in defines)
+        try:
+            return _lib.to_spirv(source, stage, preamble)
+        except _lib.LibError as e:
+            # Source string 0 is the file the tool would have named.
+            text = re.sub(r"(ERROR|WARNING): 0:", rf"\1: {name}:", str(e))
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            raise ToolError(f"{name} ({stage}): " + "\n".join(lines)) from None
+    tool = _need(glslang())
     with tempfile.TemporaryDirectory(prefix="puikit-shaderc-") as tmp:
         src, out = Path(tmp) / "shader.glsl", Path(tmp) / "shader.spv"
         src.write_text(source, encoding="utf-8")
@@ -152,6 +178,17 @@ def cross(spirv: bytes, stage: str, target: str) -> str:
     # counts every std140 block in the source active, used or not, and one the
     # graph does not bind for that pass fails each draw (INVALID_OPERATION).
     args = (*TARGET_OPTIONS[target], "--remove-unused-variables")
+    if _library() is not None:
+        from . import _lib
+        flags = _lib.REMOVE_UNUSED
+        if target == "essl" and stage == "vertex":
+            flags |= _lib.FIXUP_CLIPSPACE | _lib.FLIP_VERT_Y
+        if target == "hlsl":
+            flags |= _lib.HLSL_COMPAT
+        try:
+            return _lib.cross(spirv, target, flags)
+        except _lib.LibError as e:
+            raise ToolError(f"spirv-cross ({target}): {e}") from None
     if target == "essl" and stage == "vertex":
         args = (*args, "--fixup-clipspace", "--flip-vert-y")
     if target == "hlsl":
@@ -243,7 +280,14 @@ def reflect(spirv: bytes) -> "dict[str, Any]":
     """SPIRV-Cross's reflection of ``spirv``, as parsed JSON: the resources its
     entry points use (used_bindings), not every one declared, so a source
     shared by several passes binds in each only what that pass reads."""
-    data = json.loads(_cross(spirv, ("--reflect",), "reflect"))
+    if _library() is not None:
+        from . import _lib
+        try:
+            data = json.loads(_lib.cross(spirv, "reflect"))
+        except _lib.LibError as e:
+            raise ToolError(f"spirv-cross (reflect): {e}") from None
+    else:
+        data = json.loads(_cross(spirv, ("--reflect",), "reflect"))
     found = _used(spirv)
     if found is not None:
         where, used, names = found

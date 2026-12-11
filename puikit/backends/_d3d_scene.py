@@ -4,7 +4,7 @@ twin of ``_metal_scene.py``, behind the same contract as
 render-scale and compositing code runs either.
 
 The scene (its ``draw``, or its graph through a
-:class:`~puikit.gpu.graph.GraphRunner`) draws with :mod:`puikit.gpu` on the
+:class:`~puikit.gpu._runner.GraphRunner`) draws with :mod:`puikit.gpu` on the
 backend's own D3D device into a frame texture of the fraction's size; a
 composite pass (``_metal_scene.COMPOSITE``) then writes it into the top-left
 of the output texture with the opacity and the idle fade - over the backdrop
@@ -89,7 +89,7 @@ class D3DSceneRenderer:
             self.stopped = None
             self._runner = None
             if getattr(scene, "graph", None) is not None:
-                from ..gpu.graph import GraphRunner, ParamState
+                from ..gpu._runner import GraphRunner, ParamState
                 self._runner = GraphRunner(scene.graph, ParamState(scene.graph.params,
                                                                    scene.params))
         self._error = None
@@ -156,6 +156,7 @@ class D3DSceneRenderer:
         Within the scene's frame_rate the last frame stands."""
         from .. import gpu
         from ..background import SceneFrame
+        from ..gpu._device import ColorAttachment
         scene = self._scene
         if scene is None or self._gpu is None or self.stopped is not None:
             return None
@@ -188,7 +189,7 @@ class D3DSceneRenderer:
             values = pipeline.pack("Composite", {
                 "backdrop": list(clear),
                 "params": [shown, 1.0 if self.transparent else 0.0, 0.0, 0.0]})
-            rp = encoder.begin_render_pass([gpu.ColorAttachment(out, clear=(0, 0, 0, 0))])
+            rp = encoder.begin_render_pass([ColorAttachment(out, clear=(0, 0, 0, 0))])
             rp.set_pipeline(pipeline)
             rp.set_bindings({0: values, 1: (color, sampler)})
             rp.draw(3)

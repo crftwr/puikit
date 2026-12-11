@@ -1,6 +1,7 @@
-"""A lit, textured cube, instanced - the first of PuiKit's 3D demos (#308).
+"""A lit, textured cube, instanced: the scene test_gpu.py draws with layer 1
+(puikit.gpu._device, internal since PuiKit 1.54; #308).
 
-What it shows of :mod:`puikit.gpu`:
+What it exercises:
 
 - a vertex buffer (position, normal, uv) and a 16-bit index buffer;
 - a second vertex buffer stepped per instance (offset, spin, tint);
@@ -10,7 +11,7 @@ What it shows of :mod:`puikit.gpu`:
 - a depth buffer, back faces culled.
 
 :class:`CubeScene` records one frame into any colour/depth pair, so the same
-code draws into the demo's view and into the test's offscreen texture.
+code draws into any offscreen texture the test makes.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import math
 import struct
 
 from puikit import gpu
+from puikit.gpu._device import ColorAttachment, DepthAttachment
 from puikit.gpu import mat
 
 SHADER = """#version 450
@@ -147,8 +149,8 @@ class CubeScene:
         # The block goes with the draw (bytes), not through a buffer the GPU
         # may still be reading for the frame before.
         frame = self.pipeline.pack("Frame", self.uniforms(time, color.width / color.height))
-        rp = encoder.begin_render_pass([gpu.ColorAttachment(color, clear=clear or (0.05, 0.06, 0.09, 1.0))],
-                                       gpu.DepthAttachment(depth))
+        rp = encoder.begin_render_pass([ColorAttachment(color, clear=clear or (0.05, 0.06, 0.09, 1.0))],
+                                       DepthAttachment(depth))
         rp.set_pipeline(self.pipeline)
         rp.set_vertex_buffer(0, self.vertices)
         rp.set_vertex_buffer(1, self.instance_buffer)
@@ -156,9 +158,3 @@ class CubeScene:
         rp.set_bindings({0: frame, 1: (self.texture, self.sampler)})
         rp.draw_indexed(self.index_count, self.instance_count)
         rp.end()
-
-
-class CubeDemo(CubeScene):
-    title = "Lit cubes"
-    elements = ("vertex + index buffers, a per-instance buffer, a uniform block, "
-                "a sampled texture, depth, back-face culling")

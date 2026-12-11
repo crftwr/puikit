@@ -23,7 +23,7 @@ from .capability import (
 from .easing import EASINGS, Easing, resolve as resolve_easing
 from .event import Event, EventType
 from .font import Font, FontSlant, FontWeight
-from .background import Pass, Scene, SceneFrame, Shader, ShaderTexture, Target, Wallpaper
+from .background import Pass, Scene, Shader, ShaderTexture, Target, Wallpaper
 from .layout import HSplit, Item, VSplit
 from .menu import SEPARATOR, Menu, MenuItem, MenuSeparator
 from .panel import TOP_LEVEL, DrawContext, LayerGroup, Panel, Rect
@@ -44,7 +44,6 @@ __all__ = [
     "MainWindowHandle",
     "Pass",
     "Scene",
-    "SceneFrame",
     "Shader",
     "ShaderTexture",
     "Target",
@@ -92,3 +91,16 @@ __all__ = [
     "theme_for",
     "VSplit",
 ]
+
+# SceneFrame left the public API in 1.54: it is what a layer-1 draw gets, and
+# layer 1 is internal (puikit.gpu._device).
+def _scene_frame():
+    from .background import SceneFrame
+    return SceneFrame
+
+
+from ._deprecation import module_getattr as _module_getattr  # noqa: E402
+
+__getattr__ = _module_getattr("puikit", {
+    "SceneFrame": (_scene_frame, "a render graph (Scene(graph=), SceneView(graph=))", "1.56"),
+})

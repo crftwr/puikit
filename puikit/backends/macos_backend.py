@@ -144,7 +144,7 @@ import objc
 from PyObjCTools import AppHelper
 
 from ..background import Scene, Shader, Wallpaper
-from . import _screen_mark
+from . import _screen_mark, _shader_graph
 from ._drop_policy import drop_operation_macos
 from ._metal import HAVE_METAL as _HAS_METAL, MetalBackground, PIXEL_FORMAT as _METAL_PIXEL_FORMAT
 from ._metal_scene import MetalSceneRenderer
@@ -4898,6 +4898,8 @@ class MacOSBackend(Backend):
         background drops any tick and the next frame paints without it. Survives
         window resizes — the background re-fits to the live bounds."""
         self._background = None if (background is None or background.is_noop) else background
+        # A GLSL-only Shader runs as a render graph where the compiler is here.
+        self._background = _shader_graph.as_scene(self._background, "msl")
         if isinstance(self._background, _SCENES):
             # A new background starts from the beginning of its own clock, at full
             # rate and fully present — switching theme is itself user activity, so
@@ -5249,6 +5251,7 @@ class MacOSBackend(Backend):
     def set_foreground(self, scene: Any | None) -> None:
         """See ``Backend.set_foreground``."""
         scene = scene if isinstance(scene, _SCENES) and not scene.is_noop else None
+        scene = _shader_graph.as_scene(scene, "msl")
         self._foreground = scene
         if scene is not None:
             self._fg_motion.scene_set()

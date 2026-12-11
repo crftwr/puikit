@@ -220,10 +220,10 @@ the backend once (typically from the active theme), never a renderer the app
 drives, and each no-ops safely where the capability is absent:
 
 - **Backgrounds** ([`docs/backgrounds.md`](docs/backgrounds.md)) — what sits
-  behind the UI: a GPU `Shader` (MSL / HLSL / GLSL, one dialect per backend) or
-  a static `Wallpaper`. A shader may sample `ShaderTexture`s, cap its `frame_rate`,
-  and run as `Pass`es through `Target`s (2D or 3D, per frame or baked once) — the
-  app's own bloom, lens or bake, with PuiKit only allocating, binding and drawing.
+  behind the UI: a render graph (`Scene(graph=)`, one GLSL 450 source compiled
+  for every backend) or a static `Wallpaper`. The older GPU `Shader` (MSL / HLSL /
+  GLSL, one dialect per backend, with `ShaderTexture`s, `Pass`es and `Target`s)
+  is deprecated since 1.54 and goes in 2.0: new work uses the graph.
   `set_surface_opacity` is the theme's one "how
   see-through is the UI" knob.
 - **Post effects** ([`docs/post_effects.md`](docs/post_effects.md)) — what
@@ -407,10 +407,28 @@ An incompatible change needs a **migration period**, never a flag day:
    migration path — it is a nuisance the app will silence.
 3. **Overlap for at least one minor release**, and document the swap in
    `docs/` beside the feature it belongs to.
-4. **Remove only in a major version.**
+4. **Remove only in a major version** — except for @preview names (below).
 
-There is no deprecation helper in the tree yet — nothing has needed one. The
-first change that does should add one rather than hand-roll a second style.
+Use the helpers in `puikit/_deprecation.py` rather than a hand-rolled
+`warnings.warn`: `warn_deprecated(what, use=, removed_in=)` for a deprecated
+argument or call, and `module_getattr(module, moved, extra)` as a module's
+`__getattr__` (PEP 562) for a name that left `__all__` but still resolves.
+Both produce the one message shape: "X is deprecated and will be removed in
+PuiKit N; use Y instead."
+
+### @preview names
+
+A name or field documented as **@preview** is public but not yet promised:
+its shape may still change. It follows the migration steps above with one
+difference — it may be **removed in a minor release**, provided it warned
+for **at least one minor release** first (deprecated in 1.N, removed in
+1.N+2 at the earliest; the warning names that version). A patch release
+never removes one. A stable name — one not marked @preview — still goes only
+in a major version.
+
+Example: Layer 1 of the GPU API (`gpu.Device`, `Scene(draw=)`, …) was
+@preview; it became internal in 1.54 with warnings and is removed in 1.56
+([`docs/gpu.md`](docs/gpu.md)).
 
 ### Versioning
 
