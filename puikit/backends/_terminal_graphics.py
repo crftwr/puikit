@@ -755,18 +755,20 @@ def _sixel_bands(raw: bytes, width: int, height: int):
     pass makes it (width x 6), which is the pure-Python path below.
 
     That is still a Python loop over every pixel: half a million iterations for a
-    screenshot scaled to a terminal pane, paid again on every scroll step,
-    because a partially visible picture's crop genuinely changes and so its
-    encoding must. numpy removes the loop — one scatter per row into a
-    (256, width) accumulator, then one slice per color present.
+    screenshot scaled to a terminal pane. It is paid once per image per size —
+    prepare_sixel keeps the bands, and encode_rect cuts each scroll step's crop
+    out of them — but a pane of pictures, or a resize, still pays it per image.
+    numpy removes the loop — one scatter per row into a (256, width)
+    accumulator, then one slice per color present.
 
     The obvious numpy shape, a masked reduction per (band, color), is SLOWER than
     the Python loop it replaces: the arrays are small and per-operation overhead
     dominates at a few hundred colors a band. Scattering instead makes the work
     per band proportional to its six rows rather than to its color count.
 
-    numpy is a win32-only dependency here, so the pure-Python path remains the
-    contract and the two are verified to produce identical bytes.
+    numpy is required only on Windows, so the pure-Python path remains the
+    contract; tests/test_sixel_bands_parity.py runs both in one process and
+    checks they produce identical bands.
     """
     try:
         import numpy as np
