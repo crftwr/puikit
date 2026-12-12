@@ -296,8 +296,11 @@ shrunk to the width when it is wider, never enlarged. Its height follows the
 aspect however tall that makes it, and the document scrolls. The size is worked
 out in the base unit's *physical* pixels (`LayoutContext.pixel_base`), because
 on a character grid the base unit is a cell, about twice as tall as it is wide.
-The natural size is in logical pixels, as a browser's CSS pixels are: a
-GUI's base unit already is one (points on macOS), but a terminal reports its
+The natural size is in logical pixels, as a browser's CSS pixels are: on
+macOS the base unit is measured in them already (points); on Windows it is in
+device pixels, so the size is first multiplied by `LayoutContext.pixel_scale`
+(`Backend.logical_pixel_scale`, @preview: the DPI scale there, 1.0 elsewhere),
+and a badge is as wide at 150% as on macOS. A terminal reports its
 cell in device pixels, twice as many on a Retina display, and cannot say what
 the scale is. So on a character grid the cell is taken to be 16 logical pixels
 tall, with the width its real aspect gives it (`_natural_width`). Otherwise a

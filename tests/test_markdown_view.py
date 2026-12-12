@@ -530,6 +530,32 @@ def test_a_screenshot_is_as_wide_on_a_retina_terminal(tmp_path):
     assert view._rows[0].image[2] == 120
 
 
+class _DevicePixelBackend(MemoryBackend):
+    """A GUI whose base unit is in device pixels at 150%, as Windows' is: a
+    10x20 px unit, 1.5 of them to a logical pixel."""
+
+    @property
+    def base_size(self):
+        return (10, 20)
+
+    @property
+    def logical_pixel_scale(self):
+        return 1.5
+
+
+def test_an_image_is_as_big_at_150_percent_as_at_100(tmp_path):
+    # 40x20 logical px is 60x30 device px: 6 units of 10 px wide, 1.5 rows of
+    # 20 tall - not the 4 units one device px a pixel gives (xefm's README
+    # badges, two thirds of their macOS size on Windows).
+    png = tmp_path / "badge.png"
+    png.write_bytes(_png_bytes(40, 20))
+    panel = Panel(_DevicePixelBackend(width=20, height=40, capabilities=PROFILE_GUI_DESKTOP))
+    view = MarkdownView(f"![b]({png})")
+    panel.add(view, x=0, y=0, w=20, h=40)
+    panel.render()
+    assert view._rows[0].image[2:] == (pytest.approx(6.0), pytest.approx(1.5))
+
+
 def test_without_pictures_an_image_takes_one_line(tmp_path):
     row = _tui_image_row(tmp_path, images=False)
     assert row.height == 1.0

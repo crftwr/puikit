@@ -116,6 +116,11 @@ class LayoutContext:
     tap_height: float = 0.0
     # Divider rects emitted during resolve, for the Panel to draw.
     dividers: list[Divider] = field(default_factory=list)
+    # Pixels of pixel_base per logical (CSS) pixel: Backend.logical_pixel_scale.
+    # An image's natural size is in logical pixels, so a widget multiplies by
+    # this before dividing by pixel_base. 1.0 where the base unit is logical
+    # already. @preview.
+    pixel_scale: float = 1.0
 
     @property
     def pixel_base(self) -> tuple[float, float]:

@@ -2469,6 +2469,13 @@ class WindowsBackend(Backend):
     def base_size(self) -> tuple[int, int]:
         return (int(self._base_w), int(self._base_h))
 
+    @property
+    def logical_pixel_scale(self) -> float:
+        """The base unit is in device pixels (its fonts are made at the
+        window's DPI), so a logical pixel is the DPI scale of them: an image
+        then shows at the size macOS gives it, in points."""
+        return self._dpi_scale
+
     # --- drawing (display list, base-unit coordinates) ----------------------
 
     def clear(self) -> None:
