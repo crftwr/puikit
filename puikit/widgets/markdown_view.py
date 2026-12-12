@@ -62,7 +62,8 @@ Raw HTML reads as GitHub's sanitized view shows it: ``<b>`` / ``<kbd>`` /
 ``<a href>`` / ``<br>`` and their kin apply inline, other known elements drop
 away, and an HTML block's ``<img>``s flow side by side at their natural size
 (``width`` / ``height`` winning, a click following an ``<a href>`` around one),
-its ``<h1>`` a heading and its ``<table>`` a table. A tag name that is no HTML element (``<dir>``) stays
+its ``<h1>`` a heading and its ``<table>`` a table (a cell's ``width="50%"``
+sizing its column). A tag name that is no HTML element (``<dir>``) stays
 text: the placeholder its writer meant.
 
 Links are reachable from the keyboard as well as the mouse: Tab / Shift+Tab step
@@ -360,11 +361,14 @@ _Cell = "list[InlineRun] | _CellImage"
 class _Table:
     """A parsed GFM pipe table: each header/body cell is a list of inline runs
     (or a whole-cell image), and ``aligns`` is one of ``left`` / ``center`` /
-    ``right`` per column."""
+    ``right`` per column. ``widths`` is each column's share of the table width
+    from an HTML cell's ``width="50%"`` (a fraction, or None where none was
+    given); empty for a pipe table."""
 
     header: list[_Cell]
     aligns: list[str]
     rows: list[list[_Cell]]
+    widths: list[float | None] = field(default_factory=list)
 
 
 @dataclass
@@ -1468,25 +1472,33 @@ def _html_block_sems(html: str, refs: dict[str, str]) -> list[_SemLine]:
     """Render an HTML block the way GitHub's sanitized view reads: a
     ``<table>`` as a table (its cells' images and text), an ``<img>`` as an
     image block, an ``<h1>``..``<h6>`` as a heading, and the text between as
-    paragraphs with their inline tags applied. Attributes such as ``width``
-    and ``align`` are layout hints this view does not take."""
+    paragraphs with their inline tags applied. A cell's ``align`` and a
+    percentage ``width`` lay its column out as a browser would."""
     out: list[_SemLine] = []
     rows = _HTML_ROW_RE.findall(html)
     if re.search(r"<table\b", html, re.I) and rows:
         grid: list[list["list[InlineRun] | _CellImage"]] = []
         aligns: list[str] = []
+        widths: dict[int, float] = {}
         for row in rows:
             cells = _HTML_CELL_RE.findall(row)
             grid.append([_cell_content(re.sub(r"\s+", " ", body), refs) for _, _, body in cells])
             if not aligns:
                 aligns = [(_html_attrs(attrs).get("align", "left").lower()) for _, attrs, _ in cells]
+            for j, (_, attrs, _) in enumerate(cells):
+                pct = _html_percent(_html_attrs(attrs).get("width"))
+                if pct is not None:
+                    # The widest any row asks for, as a browser takes it.
+                    widths[j] = max(widths.get(j, 0.0), pct)
         ncol = max((len(r) for r in grid), default=0)
         if ncol:
             aligns = [a if a in ("left", "center", "right") else "left"
                       for a in (aligns + ["left"] * ncol)[:ncol]]
             grid = [(r + [[]] * ncol)[:ncol] for r in grid]
             out.append(_SemLine("table", 0, "", [], wrap=False,
-                                table=_Table(header=grid[0], aligns=aligns, rows=grid[1:])))
+                                table=_Table(header=grid[0], aligns=aligns, rows=grid[1:],
+                                             widths=[widths.get(j) for j in range(ncol)]
+                                             if widths else [])))
         return out
 
     def text_block(chunk: str) -> None:
@@ -1550,6 +1562,15 @@ def _html_px(value: str | None) -> int | None:
     - a percentage depends on a container this view does not have."""
     m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*", value or "")
     return max(1, round(float(m.group(1)))) if m else None
+
+
+def _html_percent(value: str | None) -> float | None:
+    """An HTML ``width="50%"`` as a fraction of the container (0.5), else None."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*%\s*", value or "")
+    if not m:
+        return None
+    pct = float(m.group(1)) / 100.0
+    return min(1.0, pct) if pct > 0 else None
 
 
 # --- styling (roles -> concrete Style, theme-driven) --------------------------
@@ -1811,9 +1832,48 @@ def _content_widths(spans: list[Span], measure) -> tuple[float, float]:
 _MIN_COLUMN = 3.0
 
 
-def _column_widths(min_w: list[float], max_w: list[float], avail: float) -> list[float]:
+def _column_widths(
+    min_w: list[float], max_w: list[float], avail: float,
+    shares: "list[float | None] | None" = None,
+) -> list[float]:
     """Share ``avail`` among table columns as a browser's automatic table layout
-    does. Every column fits unwrapped -> its max-content width. Otherwise each
+    does, by content alone (:func:`_auto_column_widths`) unless ``shares`` says
+    otherwise.
+
+    ``shares`` gives a column its fraction of the table width (an HTML
+    ``width="50%"``). The table then grows until every such column holds its
+    unwrapped content at its share, up to ``avail``; each such column takes its
+    share and the columns without one share what is left. The share is the
+    author's word, so it holds even below the column's longest word, which then
+    breaks: a long URL beside a screenshot no longer squeezes the screenshot.
+    Shares adding up to more than the whole are ignored."""
+    n = len(min_w)
+    shares = (list(shares or []) + [None] * n)[:n]
+    fixed = [j for j in range(n) if shares[j]]
+    if not fixed or sum(shares[j] for j in fixed) > 1.0 + 1e-9:
+        return _auto_column_widths(min_w, max_w, avail)
+    max_w = [max(lo, hi) for lo, hi in zip(min_w, max_w)]
+    free = [j for j in range(n) if not shares[j]]
+    want = max([max_w[j] / shares[j] for j in fixed] + [sum(max_w)])
+    rest_share = 1.0 - sum(shares[j] for j in fixed)
+    free_max = sum(max_w[j] for j in free)
+    if free_max > 0:
+        want = max(want, free_max / rest_share) if rest_share > 1e-9 else avail
+    table = max(0.0, min(avail, want))
+    out = [0.0] * n
+    for j in fixed:
+        out[j] = max(_MIN_COLUMN, shares[j] * table)
+    if free:
+        rest = max(0.0, table - sum(out))
+        sub = _auto_column_widths([min_w[j] for j in free], [max_w[j] for j in free], rest)
+        for j, w in zip(free, sub):
+            out[j] = w
+    return out
+
+
+def _auto_column_widths(min_w: list[float], max_w: list[float], avail: float) -> list[float]:
+    """Share ``avail`` among table columns by content alone. Every column fits
+    unwrapped -> its max-content width. Otherwise each
     column first gets its min-content width (no word is broken) and the rest is
     shared in proportion to how much more each would take unwrapped, so a short
     key column keeps its words whole and the long prose beside it does the
@@ -2779,7 +2839,7 @@ class MarkdownView(Widget):
                 min_w[j] = max(min_w[j], lo)
                 max_w[j] = max(max_w[j], hi)
         fixed = ncol * 2 * _TABLE_PAD + (ncol + 1) * _TABLE_BORDER
-        content_w = _column_widths(min_w, max_w, width - fixed)
+        content_w = _column_widths(min_w, max_w, width - fixed, tbl.widths)
         if lc is not None and lc.snap:
             # Whole cells on a grid, so every column bar, band fill and cell
             # text lands on one agreed column instead of each rounding a
