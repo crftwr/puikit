@@ -56,6 +56,7 @@ from AppKit import (
     NSEventMaskKeyDown,
     NSEventMaskKeyUp,
     NSEventMaskLeftMouseDown,
+    NSEventMaskLeftMouseDragged,
     NSEventMaskLeftMouseUp,
     NSEventMaskOtherMouseDown,
     NSEventMaskOtherMouseUp,
@@ -1575,7 +1576,7 @@ class _PuiKitWindowDelegate(NSObject):
 
     def windowDidResize_(self, notification):
         if self.backend is not None:
-            self.backend._on_resize()
+            self.backend._on_window_did_resize()
 
     def windowWillStartLiveResize_(self, notification):
         if self.backend is not None:
@@ -2166,6 +2167,10 @@ class MacOSBackend(Backend):
         # _on_live_resize — so the shader tracks the dragged edge instead of
         # lagging it.
         self._in_live_resize: bool = False
+        # A live-resize step left undrawn because a newer one was already
+        # queued (_on_window_did_resize): drawn when the drag ends, should no
+        # later step draw it first.
+        self._resize_deferred: bool = False
         # Opacity of UI surface fills (1 = opaque UI); lower composites them
         # translucently so a wallpaper behind them shows through. Backend-wide and
         # wallpaper-agnostic — set from the active theme via set_surface_opacity,
@@ -6024,6 +6029,36 @@ class MacOSBackend(Backend):
         if self._fg_layer is not None and self._fg_ui_drawn_at < started:
             self._render_foreground(time.monotonic())
 
+    def _on_window_did_resize(self) -> None:
+        """A window size change: lay out and draw at the new size, except a
+        step of a live resize that a newer one already waits behind.
+
+        AppKit resizes from the drag events in the app's own queue, one step
+        per event. A step that takes about as long as the pointer takes to
+        send the next one leaves the app a step behind for the whole drag, and
+        while the window shrinks macOS shows no step until it gets the frame for
+        the size the window has now - so it showed nothing at all, for a fifth
+        of a second at a time, until the drag turned and the app caught up.
+        Skipping a step the queue already has a successor for keeps the app on
+        the newest size."""
+        if self._in_live_resize and self._drag_pending():
+            self._resize_deferred = True
+            return
+        self._resize_deferred = False
+        self._on_resize()
+
+    def _drag_pending(self) -> bool:
+        """A left-button drag event waits in the queue (looked at without
+        removing it, in the input peek's own run-loop mode: input_pending)."""
+        if NSApp is None:
+            return False
+        try:
+            event = NSApp.nextEventMatchingMask_untilDate_inMode_dequeue_(
+                NSEventMaskLeftMouseDragged, None, _INPUT_PEEK_MODE, False)
+        except Exception:   # noqa: BLE001 - never let a peek break a resize
+            return False
+        return event is not None
+
     def _on_live_resize(self, active: bool) -> None:
         """Bracket a live window resize (delegate will-start / did-end).
 
@@ -6038,6 +6073,9 @@ class MacOSBackend(Backend):
             self._metal_layer.setPresentsWithTransaction_(active)
         if self._fg_layer is not None:
             self._fg_layer.setPresentsWithTransaction_(active)
+        if not active and self._resize_deferred:
+            self._resize_deferred = False
+            self._on_resize()
 
     def run_event_loop(self, handler: EventHandler) -> None:
         self._handler = self._watch_handler(handler)
