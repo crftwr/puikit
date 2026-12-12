@@ -238,6 +238,7 @@ class MemoryBackend(Backend):
         self.tray_calls: list[tuple] = []  # (title, menu, tooltip, image) per set_tray
         self.tray_badges = []   # set_tray(badge=...) per call, in order
         self.tray_images = []   # set_tray_image(...) per call, in order
+        self.shared: list[tuple[list[str], Any]] = []  # (paths, anchor) per share_files
         self.clear()
 
 
@@ -257,6 +258,14 @@ class MemoryBackend(Backend):
 
     def clipboard_change_count(self) -> int | None:
         return getattr(self, "_clipboard_count", 0)
+
+    # --- share sheet: recorded, for tests -------------------------------------
+    # As with the file clipboard, the profile does not declare ``os_share``: a
+    # test that wants a share sheet sets it, and the calls are recorded.
+
+    def share_files(self, paths: list[str], anchor: Any = None) -> bool:
+        self.shared.append((list(paths), anchor))
+        return True
 
     def set_clipboard(self, text: str) -> None:
         # Text replaces files, as on a real clipboard.

@@ -208,7 +208,9 @@ menu is never gated: it is raised by whatever surface is already on top.
 
 **Drag & drop** splits into two capabilities — drop-*in* (`drag_and_drop`) and
 drag-*out* (`os_drag_drop`, which a terminal app can never have, since the
-emulator owns the window). See [`docs/drag_drop.md`](docs/drag_drop.md).
+emulator owns the window). The share sheet (`os_share`, `Panel.share_files`)
+is their sibling, and has no terminal fallback. See
+[`docs/drag_drop.md`](docs/drag_drop.md).
 
 ---
 

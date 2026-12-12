@@ -62,6 +62,8 @@ PROFILE_ANDROID = CapabilityProfile(
         "pointer_shape": False,
         # open_url hands a URL or a file to another app (an intent).
         "os_open": True,
+        # share_files: an ACTION_SEND(_MULTIPLE) chooser.
+        "os_share": True,
         "system_notifications": True,
         "touch": True,
         "virtual_keyboard": True,
@@ -565,6 +567,14 @@ class AndroidBackend(WebBackend):
         """Hand ``url`` - a link, or a file path - to the app Android picks
         (an intent; a file goes through the app's FileProvider)."""
         self._bridge.onMessage(json.dumps({"type": "open_url", "url": url}))
+        return True
+
+    def share_files(self, paths: list[str], anchor: Any = None) -> bool:
+        """Hand ``paths`` to the system's share sheet (an ``ACTION_SEND`` or
+        ``ACTION_SEND_MULTIPLE`` chooser; the files go through the app's
+        FileProvider). Android's sheet comes up from the bottom of the screen,
+        so ``anchor`` is not used."""
+        self._bridge.onMessage(json.dumps({"type": "share", "paths": [str(p) for p in paths]}))
         return True
 
     def get_clipboard(self) -> str:

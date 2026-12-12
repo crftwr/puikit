@@ -3939,6 +3939,25 @@ class Panel:
         if the clipboard fallback was used. The caller never branches."""
         return self.backend.open_url(url)
 
+    # --- share files ----------------------------------------------------------
+
+    def share_files(
+        self, paths: Any, anchor: tuple[float, float, float, float] | None = None
+    ) -> bool:
+        """Offer ``paths`` to other apps through the OS share sheet (capability
+        ``os_share``): the user picks where they go. ``anchor`` is the base-unit
+        rect ``(x, y, w, h)`` of what is being shared - a row - for a sheet
+        that is a popover to point at; None centres it. Returns True when a
+        sheet was shown, False without the capability (every terminal backend)
+        or when the platform refused; there is no fallback, so an app offers
+        the command only where ``os_share`` is supported.
+
+        @preview (docs/drag_drop.md)."""
+        paths = [str(p) for p in paths]
+        if not paths or not self.backend.capabilities.supports("os_share"):
+            return False
+        return bool(self.backend.share_files(paths, anchor))
+
     # --- drag source ----------------------------------------------------------
 
     def begin_file_drag(
