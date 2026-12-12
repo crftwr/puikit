@@ -1275,6 +1275,20 @@ def test_column_widths_follow_automatic_table_layout():
     assert _column_widths([1, 40], [1, 40], 20)[0] == 3.0
 
 
+def test_column_widths_take_html_percentages():
+    from puikit.widgets.markdown_view import _column_widths
+    # Half and half of the whole width: a long word on the left (the README's
+    # video URL) no longer takes the room an image on the right wanted.
+    assert _column_widths([80, 0], [80, 60], 100, [0.5, 0.5]) == [50, 50]
+    # The table grows only as far as its content needs at those shares.
+    assert _column_widths([5, 5], [10, 20], 100, [0.5, 0.5]) == [20, 20]
+    # A column without a share gets what the others leave.
+    assert _column_widths([5, 5], [10, 200], 100, [0.25, None]) == [25, 75]
+    # Shares over the whole are ignored, as are none at all.
+    assert _column_widths([3, 4], [5, 10], 20, [0.8, 0.8]) == [5, 10]
+    assert _column_widths([3, 4], [5, 10], 20, [None, None]) == [5, 10]
+
+
 def test_table_right_alignment(backend):
     panel = Panel(backend)
     doc = "| N |\n| --: |\n| 7 |\n"
@@ -2591,6 +2605,22 @@ def test_html_table_becomes_a_table():
     tbl = next(s.table for s in parse_markdown(src) if s.block == "table")
     assert [r[0][0] for r in tbl.header] == ["GUI", "TUI"]
     assert isinstance(tbl.rows[0][1], _CellImage) and tbl.rows[0][1].path == "t.gif"
+
+
+def test_html_table_cell_width_percent_sets_its_column(tmp_path):
+    src = ('<table>\n<tr><th width="50%">GUI</th><th width="50%">TUI</th></tr>\n<tr><td>\n\n'
+           'https://github.com/user-attachments/assets/f121401d-990b-445d-aa79-526d34e4a44e\n\n</td>'
+           '<td>x</td></tr>\n</table>')
+    tbl = next(s.table for s in parse_markdown(src) if s.block == "table")
+    assert tbl.widths == [0.5, 0.5]
+    view = MarkdownView(src)
+    backend = MemoryBackend(width=60, height=20, capabilities=PROFILE_TUI)
+    panel = Panel(backend)
+    panel.add(view, x=0, y=0, w=60, h=20)
+    panel.render()
+    edges = next(r.table.edges for r in view._rows if r.table)
+    left, right = edges[1] - edges[0], edges[2] - edges[1]
+    assert abs(left - right) <= 1, edges
 
 
 def test_table_cell_image_takes_a_caption():
