@@ -590,6 +590,15 @@ class Backend(ABC):
         return self.base_size
 
     @property
+    def logical_pixel_scale(self) -> float:
+        """How many of ``base_pixel_size``'s pixels make one logical pixel - a
+        CSS pixel, the unit an image's natural size is shown in. 1.0 where the
+        base unit is measured in logical units already (macOS points). The
+        Windows backend measures it in device pixels, so it reports its DPI
+        scale (1.5 at 150%). @preview."""
+        return 1.0
+
+    @property
     def tap_height(self) -> float:
         """The least height, in base units, of a part a finger taps - a row,
         a menu item, a button - where the screen is touched (capability

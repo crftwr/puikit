@@ -2469,6 +2469,13 @@ class WindowsBackend(Backend):
     def base_size(self) -> tuple[int, int]:
         return (int(self._base_w), int(self._base_h))
 
+    @property
+    def logical_pixel_scale(self) -> float:
+        """The base unit is in device pixels (its fonts are made at the
+        window's DPI), so a logical pixel is the DPI scale of them: an image
+        then shows at the size macOS gives it, in points."""
+        return self._dpi_scale
+
     # --- drawing (display list, base-unit coordinates) ----------------------
 
     def clear(self) -> None:
@@ -3852,7 +3859,11 @@ class WindowsBackend(Backend):
                 x, y, text, style = command[1:5]
                 x0, y0 = min(x0, x * bw), min(y0, y * bh)
                 x1 = max(x1, (x + self._text_width(text, style)) * bw)
-                y1 = max(y1, (y + 1) * bh)
+                # The run's own line, not one row: a heading's font is two
+                # rows and more, and a slot of one row cut its glyphs at the
+                # baseline (xefm's README title, its descenders gone).
+                lines = self.measure_line_height(style) if style.font is not None else 1.0
+                y1 = max(y1, (y + max(1.0, lines)) * bh)
             # Rounded first: a row at (0.88 + i) * 25 px is 22 px give or take
             # a float's last bit, and the same row must get the same rect
             # wherever it is drawn (its key, _run_key).

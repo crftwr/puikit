@@ -1768,7 +1768,10 @@ def _natural_width(px_w: float, lc: LayoutContext) -> float:
     """An image's natural width in base units: its pixels at one logical pixel
     each, as a browser shows an image (CSS pixels, not the display's).
 
-    A GUI's base unit is measured in logical units already (points on macOS).
+    A GUI's base unit is measured in logical units on macOS (points) but in
+    device pixels on Windows; ``lc.pixel_scale`` says how many of them make a
+    logical pixel (the DPI scale there), so a 190 px badge is as wide at 150%
+    on Windows as on macOS.
     A terminal reports its cell in *device* pixels, twice as many on a Retina
     display, and has no way to say what the display's scale is, so a 1280 px
     screenshot came out half as wide in the terminal as in the GUI. On a
@@ -1778,8 +1781,8 @@ def _natural_width(px_w: float, lc: LayoutContext) -> float:
     this; the aspect of what is drawn still comes from the real pixels."""
     pbw, pbh = lc.pixel_base
     if lc.snap and pbh > 0:
-        pbw = pbw * _LOGICAL_CELL_H / pbh
-    return px_w / max(1e-6, pbw)
+        return px_w / max(1e-6, pbw * _LOGICAL_CELL_H / pbh)
+    return px_w * lc.pixel_scale / max(1e-6, pbw)
 
 
 def _content_widths(spans: list[Span], measure) -> tuple[float, float]:
