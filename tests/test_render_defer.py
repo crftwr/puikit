@@ -11,8 +11,8 @@ from puikit.backends.memory_backend import MemoryBackend
 
 
 class _Backend(MemoryBackend):
-    def __init__(self):
-        super().__init__(width=40, height=10)
+    def __init__(self, capabilities=None):
+        super().__init__(width=40, height=10, capabilities=capabilities)
         self.pending = False
         self.timers = []
 
@@ -107,6 +107,41 @@ class RenderDefer(unittest.TestCase):
         self.b.timers.pop()()
         self.assertEqual(drawn, [1])
         self.assertEqual(self.frames, 2)
+
+
+
+class TransitionEndNotDeferred(unittest.TestCase):
+    """The frame a finished fade draws is never put off: the backend repaints
+    right after the hook, and a deferred frame left it painting the last
+    frame's layer at rest - a viewer that had faded out flashed back when the
+    key-up of the Esc that closed it was waiting (xefm viewer flicker)."""
+
+    def test_fade_out_end_renders_even_with_input_waiting(self):
+        from puikit.capability import PROFILE_GUI_DESKTOP
+        from puikit.widgets.label import Label
+        b = _Backend(PROFILE_GUI_DESKTOP)
+        b.open()
+        try:
+            panel = Panel(b)
+            view = Label("viewer")
+            panel.push_layer(view, hints={"cover": True})
+            panel.render()
+            frames = []
+            impl = panel._render_impl
+            panel._render_impl = lambda: (frames.append(1), impl())[1]
+            closed = []
+            panel.animate(view, hints={
+                "transition": "fade", "out": True, "duration_ms": 70,
+                "on_complete": lambda: (panel.remove_layer(view), closed.append(1))})
+            hook = b.animate_calls[-1][1]["on_complete"]
+            b.pending = True            # the Esc key-up is in the queue
+            hook()
+            self.assertEqual(closed, [1])
+            self.assertEqual(frames, [1], "drawn at once, not owed")
+            self.assertFalse(panel._frame_owed)
+            self.assertFalse(panel._paying_owed)
+        finally:
+            b.close()
 
 if __name__ == "__main__":
     unittest.main()
