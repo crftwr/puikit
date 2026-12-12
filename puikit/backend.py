@@ -1268,6 +1268,23 @@ class Backend(ABC):
         self.set_clipboard(url)
         return False
 
+    # --- share files (capability "os_share"; no fallback) -------------------
+
+    def share_files(
+        self, paths: list[str], anchor: tuple[float, float, float, float] | None = None
+    ) -> bool:
+        """Offer ``paths`` (local files) to other apps through the platform's
+        share sheet - the user picks where they go (mail, messages, AirDrop,
+        Quick Share, a cloud drive, ...). ``anchor`` is the base-unit rect
+        ``(x, y, w, h)`` the sheet points at where it is a popover (macOS;
+        iOS on iPad), the window's middle when None.
+
+        Only backends with ``os_share`` show a sheet. It is asynchronous: True
+        means it was shown, not that anything was sent. The default shows
+        nothing and returns False; there is no fallback, since copying paths
+        would replace whatever the user had on the clipboard."""
+        return False
+
     # --- touch devices --------------------------------------------------------
 
     def set_soft_keyboard(self, visible: bool) -> None:

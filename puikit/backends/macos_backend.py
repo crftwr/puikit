@@ -322,6 +322,8 @@ _BG_PARK_RETRIES = 30
 #: NSView autoresizing masks (AppKit constants, spelled out so the import block
 #: does not have to carry two more names): the UI view tracks its container's size.
 _NS_VIEW_WIDTH_SIZABLE = 2
+#: NSRectEdgeMaxY: in a flipped view, the bottom edge of a rect.
+_NS_MAX_Y_EDGE = 3
 _NS_VIEW_HEIGHT_SIZABLE = 16
 
 #: Eases 0..1 with zero slope at both ends (shared: _scene_motion).
@@ -1969,6 +1971,7 @@ class MacOSBackend(Backend):
             # Not implemented yet in the MVP; flip these on as features land.
             "drag_and_drop": True,   # drop-IN: NSDraggingDestination (FILE_DROP)
             "os_drag_drop": True,    # drag-OUT: native NSDraggingSource (below)
+            "os_share": True,        # share_files: NSSharingServicePicker
             "ime": True,
             "clipboard_rich": True,   # NSPasteboard multi-type write (HTML + plain)
             "native_file_dialog": False,
@@ -5878,6 +5881,33 @@ class MacOSBackend(Backend):
         if ns is None or ns.scheme() is None:
             ns = NSURL.fileURLWithPath_(url)
         return bool(NSWorkspace.sharedWorkspace().openURL_(ns))
+
+    # --- share sheet (capability "os_share") ---------------------------------
+
+    def share_files(self, paths: list[str], anchor: Any = None) -> bool:
+        """Show ``NSSharingServicePicker`` for ``paths`` (file URLs), popping
+        out of the ``anchor`` rect (base units) of the window in front, or out
+        of its middle. The picker is asynchronous: it is kept referenced until
+        the next one, and the service the user picks sends the files."""
+        from AppKit import NSSharingServicePicker
+
+        view = self._target_view()
+        if view is None:
+            return False
+        urls = [NSURL.fileURLWithPath_(str(p)) for p in paths]
+        if anchor is not None:
+            x, y, w, h = anchor
+            rect = NSMakeRect(x * self._base_w, y * self._base_h,
+                              max(1.0, w * self._base_w), max(1.0, h * self._base_h))
+        else:
+            bounds = view.bounds()
+            rect = NSMakeRect(bounds.size.width / 2, bounds.size.height / 2, 1.0, 1.0)
+        picker = NSSharingServicePicker.alloc().initWithItems_(urls)
+        self._share_picker = picker
+        # The view is flipped: its max-Y edge is the bottom of the rect, so the
+        # picker hangs below the row as a context menu would.
+        picker.showRelativeToRect_ofView_preferredEdge_(rect, view, _NS_MAX_Y_EDGE)
+        return True
 
     # --- drag source ---------------------------------------------------------
 

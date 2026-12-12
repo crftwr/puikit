@@ -1290,6 +1290,7 @@ class WindowsBackend(Backend):
             **PROFILE_GUI_DESKTOP,
             "drag_and_drop": True,  # drop-IN: IDropTarget + RegisterDragDrop (_win32_dragdrop.py)
             "os_drag_drop": True,  # drag-OUT: IDropSource + DoDragDrop (_win32_dragdrop.py)
+            "os_share": True,      # share_files: DataTransferManager (_win32_share.py)
             "ime": True,  # mode-gated, inline preedit (_win32_ime.py)
             "system_tray": True,  # set_tray: Shell_NotifyIconW tray icon + menu
             "system_notifications": True,  # post_notification: the tray icon's toast
@@ -5262,6 +5263,16 @@ class WindowsBackend(Backend):
 
     def open_url(self, url: str) -> bool:
         return native.shell_open(url)
+
+    # --- share sheet (capability "os_share") ----------------------------------
+
+    def share_files(self, paths: list[str], anchor: Any = None) -> bool:
+        """Show the Windows share sheet for ``paths`` over the window in front
+        (DataTransferManager, _win32_share.py). Windows places the sheet
+        itself, so ``anchor`` is not used."""
+        from . import _win32_share
+
+        return _win32_share.share([str(p) for p in paths], self._target_hwnd())
 
     # --- drag source (capability "os_drag_drop") ------------------------------
 

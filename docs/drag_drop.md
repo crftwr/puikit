@@ -35,6 +35,47 @@ native window the terminal denies you — and is `False` for TUI.
 This is exactly why XeFM can export files by drag only from its native
 backends, never from curses.
 
+## The share sheet (`os_share`)
+
+**@preview** (since 1.58): the call's shape may still change before it is
+promised, once the Windows verb has been used for a while and an iOS backend
+has tried the anchor.
+
+The third way files leave the app is the platform's share sheet: the user
+picks where they go (mail, messages, AirDrop, Nearby Sharing, Quick Share, a
+cloud drive). One Panel call carries it:
+
+```python
+panel.share_files(paths, anchor=(x, y, w, h))   # -> True if a sheet was shown
+```
+
+`anchor` is the base-unit rect of what is being shared (the row under the
+cursor) for a sheet that is a popover to point at; `None` centres it. The
+sheet is asynchronous: True means it was shown, not that anything was sent.
+
+- **macOS** shows `NSSharingServicePicker` for the file URLs, hanging below
+  the anchor in the window in front.
+- **Windows** shows the system share sheet through WinRT's
+  `DataTransferManager` (`IDataTransferManagerInterop.ShowShareUIForWindow`):
+  each path becomes a `StorageFile`, and the window's `DataRequested`
+  handler hands them over (`_win32_share.py`). Windows places the sheet
+  itself. Explorer's own shell verb, `Windows.ModernShare`, fails with
+  "invalid window handle" outside an Explorer view and is not used.
+- **Android** sends the app a `share` message; the app starts an
+  `ACTION_SEND` (one file) or `ACTION_SEND_MULTIPLE` chooser through its
+  FileProvider. The sheet rises from the bottom, so `anchor` is unused.
+- **iOS**, when a backend comes, maps onto `UIActivityViewController`, whose
+  popover on iPad takes `anchor` as its source rect. That is why the call
+  takes a rect, not a point.
+
+Without the capability (every terminal backend, the web backend) the call
+returns False and shows nothing. There is no fallback the way drag-out has
+one: copying the paths would replace the user's clipboard, and a terminal
+has no window to anchor a sheet to. An app offers its Share command only
+where `os_share` is supported. `MemoryBackend` records each call in
+`backend.shared` as `(paths, anchor)`; a test sets `os_share` in the
+backend's profile to pretend.
+
 ## Capability mapping
 
 | Backend       | `drag_and_drop` (drop-in) | `os_drag_drop` (drag-out) |

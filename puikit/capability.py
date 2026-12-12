@@ -50,6 +50,11 @@ PROFILE_TUI = CapabilityProfile(
                              # terminal app can never be one; the Panel falls
                              # back to copying paths to the clipboard.
     os_open=False,           # no OS shell to open a URL; Panel copies it instead
+    os_share=False,          # share_files: hand files to the OS share sheet
+                             # (NSSharingServicePicker, Windows Share, an
+                             # Android ACTION_SEND chooser). Needs a native
+                             # window to anchor the sheet, so no terminal
+                             # backend has it; there is no fallback.
     ime=False,
     clipboard_rich=False,
     clipboard_files=False,   # files on the OS clipboard (Finder / Explorer copy &
