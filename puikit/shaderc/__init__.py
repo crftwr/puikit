@@ -322,8 +322,31 @@ def write_bundle(path: Any, merge: bool = True, targets: "Iterable[str]" = TARGE
         for key, (_r, src) in sorted(stages.items()):
             for t, text in sorted(src.items()):
                 z.writestr(f"{key}/{t}", text)
+    _let_go(path)
     os.replace(tmp, os.fspath(path))
     return len(stages)
+
+
+def _let_go(path: Any) -> None:
+    """Close the zip of a loaded bundle at ``path`` (add_bundle keeps it open
+    to read sources as they are asked for), its stages read into memory
+    first, so the file can be replaced: Windows refuses to replace an open
+    file, where macOS lets the reader keep the old one."""
+    target = os.path.abspath(os.fspath(path))
+    opened = []
+    with _zip_lock:
+        for key, e in _bundled.items():
+            z = e.zip
+            if z is None or not z.filename or os.path.abspath(z.filename) != target:
+                continue
+            for t in e.targets:
+                if t not in e.sources:
+                    e.sources[t] = z.read(f"{key}/{t}").decode("utf-8")
+            e.zip = None
+            if z not in opened:
+                opened.append(z)
+        for z in opened:
+            z.close()
 
 
 def _record_path() -> "str | None":

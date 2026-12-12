@@ -67,7 +67,9 @@ def test_a_target_that_needs_no_python_of_its_own_does_not_ask_py(make):
 
 
 def test_py_is_asked_where_it_is_needed_and_may_not_install(make):
-    done, asked = make("-n", "libghostty", LOCALAPPDATA=r"C:\somewhere")
+    # As in a fresh checkout: with a venv, libghostty runs its Python
+    # (BOOT_PYTHON) and asks py nothing.
+    done, asked = make("-n", "libghostty", "VENV=no-such-venv", LOCALAPPDATA=r"C:\somewhere")
     assert done.returncode == 0, done.stderr
     assert "C:/found/python.exe" in done.stdout
     assert asked == [r"[C:\somewhere] [false]"]
