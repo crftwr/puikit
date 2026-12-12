@@ -294,7 +294,9 @@ one band, and drawn (`_draw_band`):
 
 One blur pass and two draws for the band, however many runs it holds. The
 padding keeps a run's shadow inside its own slot, so the band needs no clip
-per run. A band taller than `scratch` goes in parts, a shelf never split, a
+per run. A slot reaches the bottom of its run's own line
+(`measure_line_height`), not of one row: a heading two rows tall in a
+one-row slot lost everything under its baseline. A band taller than `scratch` goes in parts, a shelf never split, a
 blur a part. A list with nothing new draws nothing here, and neither does a
 background tick or a transition: the list is the same.
 

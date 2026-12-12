@@ -4,6 +4,7 @@ unlike PyObjC/AppKit, this backend's only dependency is ctypes/stdlib, so
 opening one is cheap and safe in CI on a Windows runner."""
 
 import ctypes
+import math
 import struct
 import sys
 import threading
@@ -1403,6 +1404,32 @@ def test_text_shadow_runs_break_at_other_commands_own_backgrounds_and_rows():
     assert _text_shadow_runs(front) == [
         (0, 2, (0, 0, 10, 5)), (2, 1, (0, 0, 10, 5)), (3, 1, (0, 0, 10, 5)), (4, 1, (2, 0, 10, 2)),
         (5, 1, None)]
+
+
+def _plan_backend(line_heights):
+    """A backend with only what _text_shadow_plan reads: 10x20 px units, a
+    shadow of no reach, a 1000x1000 window, and each font's line height."""
+    be = WindowsBackend.__new__(WindowsBackend)
+    be._shadow_plans = {}
+    be._drop_shadow = (0.0, 0.0, 0.5, 0.0)
+    be._dpi_scale = 1.0
+    be._base_w, be._base_h = 10.0, 20.0
+    be._client_size_px = lambda: (1000, 1000)
+    be._text_width = lambda text, style: float(len(text))
+    be.measure_line_height = lambda style: line_heights[style.font]
+    return be
+
+
+def test_a_text_shadow_slot_holds_a_tall_fonts_whole_line():
+    """A heading's run reaches the bottom of its own line, not of one row:
+    a slot one row tall cut its glyphs at the baseline (xefm's README title)."""
+    heading = Font(family="Segoe UI", size=28)
+    be = _plan_backend({heading: 2.4})
+    over = math.ceil(0.25 * 20)
+    front = [("text", 0, 0, "body", Style()), ("text", 0, 3, "Title", Style(font=heading))]
+    (body, body_rect), (title, title_rect) = [step for step in be._text_shadow_plan(front) if step]
+    assert body_rect[3] == 20 + over                    # one row, as before
+    assert title_rect[3] == math.ceil(3 * 20 + 2.4 * 20) + over
 
 
 def _text_and_blits(monkeypatch):
