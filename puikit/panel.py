@@ -181,6 +181,9 @@ _STYLE_MEMO_MAX = 4096
 _FILL_MEMORY = 256
 #: Large fills (a quarter of the context or more) kept apart (_note_fill).
 _BIG_FILL_MEMORY = 16
+#: How far short of a context's edge a fill may stop and still count as
+#: covering it (DrawContext._adopt_surface): float noise, not a margin.
+_COVER_EPS = 1e-6
 #: Blocks a Panel keeps recorded (DrawContext.draw_block), the least recently
 #: drawn dropped first: a few screens of rows.
 _BLOCK_MEMORY = 4096
@@ -261,13 +264,18 @@ class _Block:
     A backend's ``draw_block`` may keep what it makes of one on it
     (``backend_data``), keyed as it likes."""
 
-    __slots__ = ("ops", "size", "fills", "backend_data", "replayable")
+    __slots__ = ("ops", "size", "fills", "backend_data", "replayable", "surfaces")
 
     def __init__(self, ops: tuple, size: "tuple[float, float]", fills: tuple,
-                 replayable: bool = True) -> None:
+                 replayable: bool = True, surfaces: tuple = ()) -> None:
         self.ops = ops
         self.size = size
         self.fills = fills
+        #: The fills its build offered as the context's surface
+        #: (DrawContext._adopt_surface), as (x, y, w, h, bg) from its top-left:
+        #: offered again when it is drawn as recorded, so the context ends up
+        #: with the same background either way.
+        self.surfaces = surfaces
         self.backend_data: dict = {}
         #: False when its build drew more than fills and text: those calls
         #: are kept as made (``raw``), and the block is drawn by its build.
@@ -520,6 +528,27 @@ class DrawContext:
             if len(fills) >= _FILL_MEMORY:
                 del fills[0]
         fills.append((x0, y0, x1, y1, bg))
+
+    def _adopt_surface(self, x: float, y: float, w: float, h: float, bg: Any) -> None:
+        """Take an opaque fill that covers this whole context as its background
+        (puikit#88): a widget that paints its own surface -- a dialog's
+        ``draw_box(0, 0, *ctx.size_units, ..., hints={"fill": True})`` -- has said
+        what colour lies under everything it draws next, so a ``bg=None`` style
+        and a child drawn without a "bg" hint inherit that colour, as they would
+        a layer's "bg" hint. Without it a character grid painted such text on
+        the terminal's default colour -- dark bands across the dialog -- while a
+        compositing backend hid the bug by drawing the glyphs transparently.
+
+        Only a fill of the whole context counts - a row highlight or a gauge
+        never does - and a later whole fill replaces an earlier one, as it does
+        on screen. A translucent fill is not a surface: what shows through it
+        is not its colour."""
+        if bg is None or (len(bg) == 4 and bg[3] < 255):
+            return
+        rect = self._rect
+        if (x <= _COVER_EPS and y <= _COVER_EPS
+                and x + w >= rect.w - _COVER_EPS and y + h >= rect.h - _COVER_EPS):
+            self._background = (bg[0], bg[1], bg[2])
 
     def _painted_under(self, x: float, y: float, bg: Any) -> bool:
         """Whether a fill of ``bg`` this context painted lies under a text run
@@ -940,8 +969,10 @@ class DrawContext:
         surface-role color of the slot, else the parent's). A widget that paints
         its own colored fill reads it to pick a foreground that contrasts with
         whatever surface it landed on — so text stays legible under any theme,
-        light or dark. ``None`` means no pane background was set (the backend
-        default shows through)."""
+        light or dark. An opaque fill the widget drew over its whole rect
+        (``fill_rect``, or ``draw_box`` with the "fill" hint) becomes it from then
+        on. ``None`` means no pane background was set (the backend default shows
+        through)."""
         return self._background
 
     def ink(self, color: Color, *, on: Color | None = None, target: float = LC_BODY) -> Color:
@@ -1165,9 +1196,14 @@ class DrawContext:
         style: Style = DEFAULT_STYLE,
         hints: dict[str, Any] | None = None,
     ) -> None:
+        """A box at (x, y, w, h); filled with ``style.bg`` under the "fill"
+        hint. A filled box over the whole context is its background from then
+        on (see :attr:`background`)."""
         self._backend.draw_box(
             self._rect.x + x, self._rect.y + y, w, h, self._resolve(style), hints
         )
+        if hints and hints.get("fill"):
+            self._adopt_surface(x, y, w, h, style.bg)
 
     def draw_border(
         self, style: Style = DEFAULT_STYLE, hints: dict[str, Any] | None = None
@@ -1306,7 +1342,9 @@ class DrawContext:
     ) -> None:
         """Fill a rect with ``style.bg``. ``opacity`` is the least opacity the fill
         keeps under translucent surfaces (see ``Backend.fill_rect``) — for a mark,
-        such as a selection, that the background must not wash out."""
+        such as a selection, that the background must not wash out. An opaque
+        fill over the whole context is its background from then on (see
+        :attr:`background`)."""
         # Named to the backend only while the surfaces are translucent: an opaque
         # surface paints every fill opaque anyway, and a backend written before
         # the keyword (a test double, another app's) keeps working.
@@ -1322,6 +1360,7 @@ class DrawContext:
                 self._rect.x + x, self._rect.y + y, w, h, self._resolve(style),
                 opacity=opacity,
             )
+        self._adopt_surface(x, y, w, h, resolved_bg)
 
     def draw_block(self, key: Any, x: float, y: float, size: "tuple[float, float]",
                    build: "Callable[[Any], None]") -> None:
@@ -1396,6 +1435,8 @@ class DrawContext:
             return                             # its build noted its fills already
         for x0, y0, x1, y1, bg in block.fills:
             self._note_fill(x + x0, y + y0, x + x1, y + y1, bg)
+        for sx, sy, sw, sh, bg in block.surfaces:
+            self._adopt_surface(x + sx, y + sy, sw, sh, bg)
 
     def _record_block(self, x: float, y: float, w: float, h: float,
                       build: "Callable[[Any], None]") -> "_Block":
@@ -1404,18 +1445,23 @@ class DrawContext:
         real = self._backend
         capture = _BlockCapture(real, self._rect.x + x, self._rect.y + y)
         noted: list = []
+        offered: list = []
         note = self._note_fill
+        adopt = self._adopt_surface
         self._note_fill = lambda *f: (noted.append(f), note(*f))
+        self._adopt_surface = lambda *f: (offered.append(f), adopt(*f))
         self._backend = capture
         try:
             build(_BlockPen(self, x, y))
         finally:
             self._backend = real
             del self._note_fill
+            del self._adopt_surface
         fills = tuple((x0 - x, y0 - y, x1 - x, y1 - y, bg) for x0, y0, x1, y1, bg in noted)
+        surfaces = tuple((sx - x, sy - y, sw, sh, bg) for sx, sy, sw, sh, bg in offered)
         # A clip left pushed (or popping one from outside) would reach past it.
         replayable = capture.replayable and capture.clips == 0
-        return _Block(tuple(capture.ops), (w, h), fills, replayable)
+        return _Block(tuple(capture.ops), (w, h), fills, replayable, surfaces)
 
     def fill_mark(self, x: float, y: float, w: float, h: float, color: Color) -> None:
         """Fill a *mark* -- a selection, a search hit -- behind text about to be

@@ -253,6 +253,22 @@ geometry, so a widget never tracks the mouse, focus, or a blink clock itself:
   inherited) and `ink(color, *, on=, target=)` (lift a color to a legibility
   floor against the surface it will paint on — the explicit form of auto-ink;
   `docs/color_system.md`).
+
+  A widget that paints its **own** surface — an opaque `fill_rect`, or a
+  `draw_box` with the `"fill"` hint, over its whole rect (a dialog's
+  `draw_box(0, 0, *ctx.size_units, style, hints={"fill": True})`) — has said
+  what lies under everything it draws next, so that colour becomes its
+  `background` from then on: a `bg=None` run and a child drawn without a
+  `"bg"` hint inherit it, exactly as if the layer had been pushed with that
+  `"bg"` hint. Without it a character grid painted such text on the
+  terminal's default colour — dark bands across the dialog — while a
+  compositing backend hid the bug by drawing the glyphs transparently. A later
+  whole fill replaces an earlier one; a fill that covers less, or a
+  translucent one, never counts. Text the widget draws on a face it painted
+  *over* that surface (a key cap, a field's box) states the face's colour as
+  its `bg` (with `over_fill=True`), as it must under a `"bg"` hint too: a
+  `bg=None` run there resolves against the surface, and auto-ink judges it
+  against the surface, not the face.
 - **Geometry** — `size_units` (exact, fractional on GUI), `base_size` (pixel
   size of one base unit), `width`/`height` (integer), `screen_rect` (absolute
   rect, for positioning a popup layer or telling the IME where the caret is).
