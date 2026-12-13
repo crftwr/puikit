@@ -551,6 +551,12 @@ def _with_cjk_faux_bold(ns_text: Any, text: str) -> Any:
 # small enough that a flood of unique text stays a bounded blip.
 _ATTR_CACHE_MAX = 8192
 
+# A run carrying any of these attributes is drawn by AppKit (-drawAtPoint:)
+# rather than as a kept CTLine: Core Text draws no underline, strikethrough or
+# NSShadow, so those are AppKit's to draw (see _shaped_line).
+_APPKIT_ONLY_ATTRS = (NSUnderlineStyleAttributeName, NSStrikethroughStyleAttributeName,
+                      NSShadowAttributeName)
+
 # MacOSBackend.input_pending: the events that count as waiting input, and the
 # run-loop mode it looks in - one nothing is scheduled in, so the look runs no
 # timer or callback.
@@ -759,6 +765,52 @@ def _attr_string(text: str, attrs) -> Any:
     immutable NSAttributedString per (text, style) keeps the proxy count bounded
     by distinct content rather than growing with frame count."""
     return NSAttributedString.alloc().initWithString_attributes_(text, attrs)
+
+
+def _shaped_line(ns_text: Any, attrs: dict) -> "tuple[Any, float]":
+    """``(CTLine, baseline)`` to draw ``ns_text`` from, or ``(None, 0.0)`` when
+    it has to stay with -[NSAttributedString drawAtPoint:] (#200).
+
+    -drawAtPoint: resolves font fallback, shapes the run and lays out its line
+    on every call, every frame; a CTLine kept beside the cached attributed
+    string does that once, and CTLineDraw then only paints the glyphs. The two
+    are pixel-identical for what is drawn here, provided the line is placed at
+    the baseline AppKit would choose, which is measured off the run's *primary*
+    face (the NSFont the attributes name, not a fallback the cascade supplied):
+    ``round(line height + descender)`` for a run whose paragraph style pins its
+    line height, ``round(ascender)`` for one without. That is NSStringDrawing's
+    rule as observed at 1x, 2x and 3x and at fractional origins; the pixel
+    check in tests/test_macos_backend.py keeps it honest on each macOS.
+
+    Kept with AppKit, because Core Text would draw them differently:
+
+    - underline, strikethrough and shadow (_APPKIT_ONLY_ATTRS), which Core Text
+      does not draw at all;
+    - a line with a colour-glyph face (Apple Color Emoji), whose bitmaps AppKit
+      snaps to the pixel grid on its own terms - a pixel off at 1x and 3x;
+    - a face with a slanted matrix (an oblique synthesized for a family with no
+      italic), which AppKit shears about a different origin."""
+    if not _HAS_CORETEXT or any(k in attrs for k in _APPKIT_ONLY_ATTRS):
+        return None, 0.0
+    font = attrs.get(NSFontAttributeName)
+    if font is None:
+        return None, 0.0
+    line = CoreText.CTLineCreateWithAttributedString(ns_text)
+    for glyph_run in CoreText.CTLineGetGlyphRuns(line):
+        face = CoreText.CTRunGetAttributes(glyph_run).get(CoreText.kCTFontAttributeName)
+        if face is None:
+            continue
+        if CoreText.CTFontGetSymbolicTraits(face) & CoreText.kCTFontColorGlyphsTrait:
+            return None, 0.0
+        matrix = CoreText.CTFontGetMatrix(face)
+        if matrix.b or matrix.c:
+            return None, 0.0
+    para = attrs.get(NSParagraphStyleAttributeName)
+    if para is not None:
+        baseline = round(para.maximumLineHeight() + font.descender())
+    else:
+        baseline = round(font.ascender())
+    return line, float(baseline)
 
 
 def _fill_rect(rect, color) -> None:
@@ -2196,12 +2248,18 @@ class MacOSBackend(Backend):
         self._fonts: dict[TextAttribute, Any] = {}
         # Per-Style font cache: resolved NSFonts keyed by (Font, bold, italic).
         self._style_fonts: dict[tuple, Any] = {}
-        # Immutable NSAttributedStrings keyed by (text, style-signature), and
+        # Immutable NSAttributedStrings keyed by (text, style-signature), each
+        # kept with the CTLine it is drawn from (see _shaped_line), and
         # measured widths keyed the same way. Both bound the per-render text
         # work AND the OC_PythonUnicode proxy retention described in
         # _attr_string; cleared wholesale when they exceed _ATTR_CACHE_MAX so a
         # stream of unique text (a busy log) can never grow them without bound.
         self._attr_cache: dict[tuple, Any] = {}
+        # The context _draw_run last drew a CTLine into: (NSGraphicsContext,
+        # its CGContext or None when it is not flipped). Fetching the CGContext
+        # costs more than drawing a short line, so it is fetched once per
+        # context and dropped at the end of each frame (_render_into_view).
+        self._ct_target: tuple | None = None
         self._width_cache: dict[tuple, float] = {}
         # How a grid run lays out, by (face, text): see _grid_plan.
         self._grid_plan_cache: dict[tuple, tuple] = {}
@@ -3161,17 +3219,49 @@ class MacOSBackend(Backend):
         _with_cjk_faux_bold). It is folded into the cached object rather than
         applied per draw, so the synthesis costs one mutable copy per distinct
         (text, style) instead of one per frame."""
-        s = self._attr_cache.get(key)
-        if s is None:
+        return self._cached_run(key, text, attrs, cjk_bold)[0]
+
+    def _cached_run(self, key: tuple, text: str, attrs, cjk_bold: bool = False) -> tuple:
+        """``(attributed string, CTLine or None, baseline)`` for (text, style
+        ``key``), built on a miss and kept like the attributed string alone
+        used to be (_cached_attr_string). Draw it with _draw_run."""
+        run = self._attr_cache.get(key)
+        if run is None:
             if callable(attrs):
                 attrs = attrs()
             s = _attr_string(text, attrs)
             if cjk_bold:
                 s = _with_cjk_faux_bold(s, text)
+            run = (s, *_shaped_line(s, attrs))
             if len(self._attr_cache) >= _ATTR_CACHE_MAX:
                 self._attr_cache.clear()
-            self._attr_cache[key] = s
-        return s
+            self._attr_cache[key] = run
+        return run
+
+    def _draw_run(self, run: tuple, origin: Any) -> None:
+        """Draw a run from _cached_run at ``origin``, the top-left of its line
+        box: from its kept CTLine when it has one, else through AppKit. A
+        context that is not flipped (an offscreen bitmap a test draws into)
+        goes through AppKit too, so _shaped_line's baseline rule only has to
+        hold for the view's own orientation.
+
+        The whole text matrix - the flip and the position - is set on every
+        draw, in one call: -drawAtPoint: leaves a matrix of its own behind, so
+        nothing set before can be trusted."""
+        ns_text, line, baseline = run
+        if line is not None:
+            ctx = NSGraphicsContext.currentContext()
+            target = self._ct_target
+            if target is None or target[0] is not ctx:
+                flipped = ctx is not None and ctx.isFlipped()
+                target = self._ct_target = (ctx, ctx.CGContext() if flipped else None)
+            cg = target[1]
+            if cg is not None:
+                CoreText.CGContextSetTextMatrix(
+                    cg, (1.0, 0.0, 0.0, -1.0, origin.x, origin.y + baseline))
+                CoreText.CTLineDraw(line, cg)
+                return
+        ns_text.drawAtPoint_(origin)
 
     def _wants_cjk_faux_bold(self, bold: bool) -> bool:
         """Whether a bold run drawn in ``ns_font`` needs its Japanese emboldened
@@ -3663,6 +3753,7 @@ class MacOSBackend(Backend):
             self._render_frame()
         finally:
             self._image_wait_deadline = None
+            self._ct_target = None
         # PUIKIT_TERM_TRACE (xefm#1034): when this frame reached the screen.
         _terminal_trace.rasterized(start, time.perf_counter())
 
@@ -4190,22 +4281,19 @@ class MacOSBackend(Backend):
                style.underline_color if underline else None)
         for batched, seg, col, width in plan:
             if batched:
-                self._cached_attr_string(
-                    ("gseg", seg, *sig), seg, kerned, cjk_bold
-                ).drawAtPoint_(self._unit_rect(x + col, y, 1, 1).origin)
+                self._draw_run(self._cached_run(("gseg", seg, *sig), seg, kerned, cjk_bold),
+                               self._unit_rect(x + col, y, 1, 1).origin)
             else:
                 # Tagged apart from a batched segment: the two carry different
                 # attributes (no kern here), so one glyph can appear as both.
-                solo = self._cached_attr_string(
-                    ("gsolo", seg, *sig), seg, attrs, cjk_bold
-                )
+                solo = self._cached_run(("gsolo", seg, *sig), seg, attrs, cjk_bold)
                 origin = self._unit_rect(x + col, y, width, 1).origin
                 # A glyph drawn for a wider box than its cell would spill its ink
                 # over the neighbour; _solo_fit returns the horizontal transform
                 # that seats it (None for the common case that it already fits).
                 fit = self._solo_fit(ns_font, seg, width * self._base_w)
                 if fit is None:
-                    solo.drawAtPoint_(origin)
+                    self._draw_run(solo, origin)
                 else:
                     scale, shift = fit
                     gctx = NSGraphicsContext.currentContext()
@@ -4218,7 +4306,7 @@ class MacOSBackend(Backend):
                         seat.setTransformStruct_(
                             (scale, 0.0, 0.0, 1.0, origin.x * (1.0 - scale) + shift, 0.0))
                         seat.concat()
-                        solo.drawAtPoint_(origin)
+                        self._draw_run(solo, origin)
                     finally:
                         gctx.restoreGraphicsState()
 
@@ -4266,12 +4354,12 @@ class MacOSBackend(Backend):
                 attrs[NSShadowAttributeName] = shadow
             return attrs
 
-        ns_text = self._cached_attr_string(key, text, build_attrs, cjk_bold)
+        run = self._cached_run(key, text, build_attrs, cjk_bold)
         origin = self._unit_rect(x, y, 1, 1).origin
         if bg is not None and not is_transparent(bg):
-            width = ns_text.size().width
+            width = run[0].size().width
             self._fill_text_bg(NSMakeRect(origin.x, origin.y, width, self._base_h), bg)
-        ns_text.drawAtPoint_(origin)
+        self._draw_run(run, origin)
 
     def _render_box(
         self, x: int, y: int, w: int, h: int, style: Style, hints: dict[str, Any]

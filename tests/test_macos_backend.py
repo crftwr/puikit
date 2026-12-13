@@ -1791,3 +1791,96 @@ def test_cached_attr_string_builds_attrs_only_on_a_miss():
     again = be._cached_attr_string(("t204", "abc"), "abc", build)
     assert again is first
     assert len(calls) == 1
+
+
+# --- #200: runs drawn from a kept CTLine --------------------------------------
+
+_W = (255, 255, 255)
+_CTLINE_SPECIMENS = [
+    ("Hello.txt", Style(fg=_W)),
+    ("日本語ファイル.txt", Style(fg=_W)),
+    ("太字の名前.md", Style(fg=_W, attr=TextAttribute.BOLD)),
+    ("ok ★♡▶ ｶﾀｶﾅ", Style(fg=_W)),
+    ("Dim, coloured", Style(fg=(200, 80, 30), attr=TextAttribute.DIM)),
+    ("Hello 日本語 mixed.txt", Style(fg=_W, font=Font())),
+    ("Bold 太字の名前", Style(fg=_W, font=Font(), attr=TextAttribute.BOLD)),
+    ("Sized 日本 gy", Style(fg=_W, font=Font(size=20))),
+    ("Small 日本 gy", Style(fg=_W, font=Font(size=11))),
+    ("Courier gyp", Style(fg=_W, font=Font(family="Courier New", size=16))),
+    ("Georgia gyp 日本", Style(fg=_W, font=Font(family="Georgia", size=15))),
+    ("مرحبا hello", Style(fg=_W, font=Font())),
+    # Kept with AppKit by _shaped_line; drawn the same either way.
+    ("party 🎉 ok", Style(fg=_W, font=Font())),
+    ("Italic name", Style(fg=_W, font=Font(), attr=TextAttribute.ITALIC)),
+    ("Underlined", Style(fg=_W, font=Font(), attr=TextAttribute.UNDERLINE)),
+    ("Struck", Style(fg=_W, attr=TextAttribute.STRIKETHROUGH)),
+]
+
+
+def _appkit_only(monkeypatch):
+    """Make every run go through -drawAtPoint:, as before #200."""
+    import puikit.backends.macos_backend as mb
+
+    monkeypatch.setattr(mb, "_shaped_line", lambda ns_text, attrs: (None, 0.0))
+
+
+@pytest.mark.parametrize("scale, offset", [(2.0, 0.0), (1.0, 0.0), (2.0, 0.25),
+                                           (1.0, 0.5), (3.0, 0.0)])
+def test_ctline_runs_match_appkit_pixel_for_pixel(monkeypatch, scale, offset):
+    """A run drawn from its kept CTLine lands on exactly the pixels
+    -drawAtPoint: puts it on: the baseline rule in _shaped_line is AppKit's."""
+    import macos_ink as ink
+
+    def draw(backend):
+        for row, (text, style) in enumerate(_CTLINE_SPECIMENS):
+            backend._render_text(1, row, text, style)
+
+    size = dict(height=len(_CTLINE_SPECIMENS) * 32, scale=scale, offset=offset)
+    kept = ink.font_only_backend()
+    ctline = ink.flipped_pixels(lambda: draw(kept), **size)
+    with monkeypatch.context() as m:
+        _appkit_only(m)
+        plain = ink.font_only_backend()
+        appkit = ink.flipped_pixels(lambda: draw(plain), **size)
+    assert ctline == appkit
+
+
+@pytest.mark.parametrize("mono, ui", [("Menlo", "Helvetica"), ("Courier New", "Georgia")])
+def test_ctline_runs_match_appkit_for_other_default_faces(monkeypatch, mono, ui):
+    import macos_ink as ink
+
+    def draw(backend):
+        for row, size in enumerate(range(9, 31)):
+            backend._render_text(1, row * 2, "Hgjy 日本", Style(fg=_W))
+            backend._render_text(30, row * 2, "Hgjy 日本",
+                                 Style(fg=_W, font=Font(size=size)))
+
+    kept = _paired(mono, ui, size=14.0)
+    ctline = ink.flipped_pixels(lambda: draw(kept), width=900, height=1500)
+    with monkeypatch.context() as m:
+        _appkit_only(m)
+        plain = _paired(mono, ui, size=14.0)
+        appkit = ink.flipped_pixels(lambda: draw(plain), width=900, height=1500)
+    assert ctline == appkit
+
+
+def test_ctline_kept_only_where_core_text_draws_the_same():
+    import macos_ink as ink
+
+    be = ink.font_only_backend()
+
+    def line_of(text, style):
+        be._attr_cache.clear()
+        be._render_text(0, 0, text, style)
+        (run,) = be._attr_cache.values()
+        return run[1]
+
+    assert line_of("plain", Style(font=Font())) is not None
+    assert line_of("太字", Style(font=Font(), attr=TextAttribute.BOLD)) is not None
+    for text, style in [
+        ("party 🎉", Style(font=Font())),
+        ("slanted", Style(font=Font(), attr=TextAttribute.ITALIC)),
+        ("under", Style(font=Font(), attr=TextAttribute.UNDERLINE)),
+        ("struck", Style(font=Font(), attr=TextAttribute.STRIKETHROUGH)),
+    ]:
+        assert line_of(text, style) is None, text

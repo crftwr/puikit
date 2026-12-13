@@ -102,3 +102,37 @@ def _white(style: Style) -> Style:
     from dataclasses import replace
 
     return replace(style, fg=(255, 255, 255))
+
+
+def flipped_pixels(draw, *, width: int = 480, height: int = 40, scale: float = 2.0,
+                   offset: float = 0.0) -> bytes:
+    """The pixels ``draw()`` leaves in a **flipped** context at ``scale`` (the
+    backend's own view orientation, 2.0 for a Retina screen), shifted by
+    ``offset`` points on both axes to catch rounding against the pixel grid.
+    ``width`` and ``height`` are in points. Compare two of these to ask whether
+    two ways of drawing are pixel-identical."""
+    import Quartz
+
+    w, h = int(width * scale), int(height * scale)
+    rep = (
+        NSBitmapImageRep.alloc()
+        .initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+            None, w, h, 8, 4, True, False, NSDeviceRGBColorSpace, 0, 0
+        )
+    )
+    plain = NSGraphicsContext.graphicsContextWithBitmapImageRep_(rep)
+    ctx = NSGraphicsContext.graphicsContextWithCGContext_flipped_(plain.CGContext(), True)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.setCurrentContext_(ctx)
+    try:
+        cg = ctx.CGContext()
+        Quartz.CGContextTranslateCTM(cg, 0, h)
+        Quartz.CGContextScaleCTM(cg, scale, -scale)
+        NSColor.blackColor().setFill()
+        NSRectFill(NSMakeRect(0, 0, width, height))
+        Quartz.CGContextTranslateCTM(cg, offset, offset)
+        draw()
+    finally:
+        NSGraphicsContext.restoreGraphicsState()
+    plain.flushGraphics()
+    return bytes(rep.bitmapData()[: w * h * 4])
