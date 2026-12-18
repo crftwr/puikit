@@ -1024,6 +1024,17 @@ class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
         style = self._pk_style()
         return style is not None and (not style.activates or style.takes_first_click)
 
+    def needsPanelToBecomeKey(self):
+        # A click in a panel made with becomesKeyOnlyIfNeeded asks the view
+        # under it whether the panel has to become key. A view that takes text
+        # input answers yes, so a click on an ``overlay_input="mouse"`` window
+        # took the keys from the application underneath - the one thing that
+        # value promises not to do. Its keys, if any, are the app's to route.
+        style = self._pk_style()
+        if style is not None and not style.activates and style.overlay_input == "mouse":
+            return False
+        return objc.super(_PuiKitView, self).needsPanelToBecomeKey()
+
     def drawRect_(self, rect):
         if self.backend is None:
             return

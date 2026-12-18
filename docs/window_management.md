@@ -58,6 +58,15 @@ backend = create_backend(
   plain `activates=False`; a Windows app that needs to be typed into has to
   activate. An unrecognized value degrades the same way.
 
+  A `"mouse"` window stays out of the keyboard when it is clicked, too: the
+  view says it does not need the panel to become key, which a view that takes
+  text input otherwise does. That holds below the title bar the panel mask
+  forces: while the user may drag the window (`movable=True`, the default),
+  a click in that band, about 24 points along the top edge, still makes the
+  panel key and goes to the drag instead of the view. A `"mouse"` window
+  that has to keep the keyboard where it is everywhere needs
+  `movable=False`.
+
   The mask needs a *titled* panel (a borderless panel cannot become key
   either), so the window carries a title bar — add `frameless=True` to hide it
   (full-size content view + transparent titlebar + hidden title), which also
