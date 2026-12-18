@@ -1199,6 +1199,19 @@ class TestOverlayInputWindow:
         assert (ns.contentView().frame().size.height
                 == ns.frame().size.height)
 
+    def test_a_click_leaves_the_keys_where_they_are(self, backend):
+        # The view takes text input, which is AppKit's reason to make a
+        # becomesKeyOnlyIfNeeded panel key on a click. A "mouse" window has to
+        # say no, or a click on a button takes the keys from the application
+        # underneath (Yorozu's approval card did).
+        b, WindowStyle = backend
+        mouse = b.create_window(20, 4, style=WindowStyle(
+            activates=False, overlay_input="mouse"))
+        keyboard = b.create_window(20, 4, style=WindowStyle(
+            activates=False, overlay_input="keyboard"))
+        assert mouse.view.needsPanelToBecomeKey() is False
+        assert keyboard.view.needsPanelToBecomeKey() is True
+
     def test_a_never_key_window_tracks_always(self, backend):
         from AppKit import NSTrackingActiveAlways
         b, WindowStyle = backend
