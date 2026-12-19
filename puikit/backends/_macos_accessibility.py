@@ -35,7 +35,16 @@ _ROLES = {
     ax.TEXT_FIELD: "AXTextField",
     ax.TEXT_AREA: "AXTextArea",
     ax.GROUP: "AXGroup",
+    ax.LIST: "AXList",
+    ax.TREE: "AXOutline",
+    ax.RADIO_GROUP: "AXRadioGroup",
+    ax.TABS: "AXTabGroup",
+    ax.MENU: "AXMenu",
+    ax.MENU_BAR: "AXGroup",
     ax.ROW: "AXRow",
+    ax.RADIO: "AXRadioButton",
+    ax.TAB: "AXRadioButton",
+    ax.MENU_ITEM: "AXMenuItem",
     ax.TEXT: "AXStaticText",
 }
 
@@ -59,7 +68,8 @@ class _PuiKitElement(NSAccessibilityElement):
         return True
 
     def isAccessibilityEnabled(self):
-        return self._pk_node() is not None
+        node = self._pk_node()
+        return node is not None and node.enabled
 
     def accessibilityRole(self):
         node = self._pk_node()
@@ -67,7 +77,10 @@ class _PuiKitElement(NSAccessibilityElement):
 
     def accessibilitySubrole(self):
         node = self._pk_node()
-        return "AXSecureTextField" if node is not None and node.secure else None
+        if node is None:
+            return None
+        return "AXSecureTextField" if node.secure else \
+            "AXTabButton" if node.role == ax.TAB else None
 
     def accessibilityLabel(self):
         node = self._pk_node()
@@ -101,7 +114,21 @@ class _PuiKitElement(NSAccessibilityElement):
 
     def isAccessibilityFocused(self):
         node = self._pk_node()
-        return node is not None and node.focused
+        # With the keyboard on one of its rows, the row has the focus.
+        return node is not None and (node.current or (
+            node.focused and not any(child.current for child in node.children)))
+
+    def isAccessibilitySelected(self):
+        node = self._pk_node()
+        return node is not None and node.selected
+
+    def accessibilitySelectedChildren(self):
+        node = self._pk_node()
+        return self.tree().elements([c for c in node.children if c.selected]) \
+            if node is not None else []
+
+    def accessibilitySelectedRows(self):
+        return self.accessibilitySelectedChildren()
 
     def isAccessibilitySelectorAllowed_(self, selector):
         name = selector.decode() if isinstance(selector, bytes) else str(selector)
@@ -216,10 +243,13 @@ class Tree:
 
     def focused(self):
         self._refresh()
+        found = None
         for node in self._nodes.values():
-            if node.focused:
+            if node.current:
                 return self._element(node.key)
-        return None
+            if node.focused:
+                found = node
+        return self._element(found.key) if found is not None else None
 
     def at(self, point):
         """The innermost element at a point of the screen, or None."""
@@ -251,7 +281,9 @@ class Tree:
         AppHelper.callAfter(self._click, key)
 
     def _click(self, key: tuple) -> None:
-        # Looked up again: what is at that place now may be something else.
+        # Looked up again, and the widgets asked again: what is at that place
+        # now may be something else, even before a frame shows it.
+        self._frame = None
         node = self.node(key)
         if node is None or node.press is None:
             return

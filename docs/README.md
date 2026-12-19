@@ -21,7 +21,7 @@ Between them they cover the two seams every other system hangs off.
 | [`font_system.md`](font_system.md) | The `Font` descriptor, `Style.font`, the fallback seam, measuring text |
 | [`drag_drop.md`](drag_drop.md) | Drop-in (`drag_and_drop`) vs. drag-out (`os_drag_drop`) and the intent API |
 | [`images.md`](images.md) | `ImageView`'s five fits, the shared fit/aspect geometry, normalized zoom crops, and terminals that really draw images |
-| [`accessibility.md`](accessibility.md) | What a window tells assistive tools and UI automation: made from the display list when the OS asks, what each widget becomes, pressing and writing |
+| [`accessibility.md`](accessibility.md) | What a window tells assistive tools and UI automation: made from the display list when the OS asks, what each widget becomes, pressing and writing, `Widget.accessible` for a widget of your own (@preview) |
 | [`widget_catalog.md`](widget_catalog.md) | The existing widgets, and how we decide whether to add one |
 | [`window_management.md`](window_management.md) | `WindowStyle` (frameless / topmost / no-activate / tool), macOS `activation_policy` for agent apps, `call_later` one-shot timers, driving the loop yourself (`run_event_loop_iteration`, asyncio), quit requests (`set_quit_handler`), going to the background (`set_background_handler`) |
 

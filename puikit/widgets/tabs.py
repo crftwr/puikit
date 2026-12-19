@@ -17,10 +17,11 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from .._accessibility import TAB, TABS, Accessible, AccessiblePart
 from ..backend import DEFAULT_STYLE, Style, TextAttribute
 from ..event import Event, EventType
 from ..focus import FocusContainer
-from ..panel import DrawContext
+from ..panel import DrawContext, Rect
 from ..theme import DEFAULT_THEME
 from .base import control_height, Widget
 
@@ -42,7 +43,6 @@ def _lighten(color: tuple[int, int, int], amount: float = 0.16) -> tuple[int, in
 
 
 class Tabs(FocusContainer, Widget):
-    _accessible_text = "items"  # a tab each
     focusable = True
     # A tab strip is a focus stop even when the active content has no focusable
     # child: left / right still switch tabs, so it must be reachable.
@@ -227,6 +227,15 @@ class Tabs(FocusContainer, Widget):
             self.selected = index
             if self.on_change is not None:
                 self.on_change(index, self.tabs[index][0])
+
+    def accessible(self) -> Accessible:
+        return Accessible(TABS, parts=[
+            AccessiblePart(
+                Rect(x0, 0.0, x1 - x0, self._strip_h), label=title, role=TAB,
+                checked=i == self.selected, selected=i == self.selected,
+                current=i == self.selected, key=(i, title),
+            ) for i, ((title, _content), (x0, x1)) in enumerate(zip(self.tabs, self._tab_x))
+        ])
 
     def handle_event(self, event: Event) -> bool:
         if not self.tabs:

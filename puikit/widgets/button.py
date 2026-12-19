@@ -286,7 +286,7 @@ class Button(Widget):
 
     # --- events --------------------------------------------------------------
 
-    def _accessible(self) -> Accessible:
+    def accessible(self) -> Accessible:
         return Accessible(BUTTON, label=self.label or self.alt)
 
     def handle_event(self, event: Event) -> bool:

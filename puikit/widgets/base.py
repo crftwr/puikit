@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .._accessibility import Accessible
 from ..backend import Style, TextAttribute
 from ..event import Event
 from ..layout import LayoutContext, SizeRequest
@@ -149,15 +150,17 @@ class Widget:
     #: Only ``TerminalView`` sets it (prototype, xefm#900).
     captures_tab = False
 
-    #: What the texts this widget draws are to the OS's accessibility
-    #: (puikit/_accessibility.py). Internal: the form an app's own widget will
-    #: use is not settled.
+    #: "static" for a widget that handles events but whose own texts are only
+    #: read: they are not told as things to press (puikit/_accessibility.py).
     _accessible_text: str | None = None
 
-    def _accessible(self) -> Any:
-        """What this control is, for the OS's accessibility
-        (``_accessibility.Accessible``), or None for a widget described by what
-        it draws."""
+    def accessible(self) -> Accessible | None:
+        """What this widget is and the state it is in, for the OS's
+        accessibility (@preview; docs/accessibility.md). None, the default, has
+        it described by what it draws.
+
+        Asked after a frame was drawn, and only when the OS wants to know, so
+        answer from the state the last ``draw`` left."""
         return None
 
     def draw(self, ctx: DrawContext) -> None:

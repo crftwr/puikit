@@ -727,7 +727,7 @@ class TextArea(Widget):
             self._changed()
         return True
 
-    def _accessible(self) -> Accessible:
+    def accessible(self) -> Accessible:
         return Accessible(TEXT_AREA, value=self.text, placeholder=self.placeholder or None,
                           write=self._write_accessible)
 

@@ -19,11 +19,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from .._accessibility import MENU, MENU_BAR, MENU_ITEM, Accessible, AccessiblePart
 from ..backend import DEFAULT_STYLE, Style
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
 from ..menu import Menu, MenuItem, MenuSeparator
-from ..panel import DrawContext
+from ..panel import DrawContext, Rect
 from ..theme import DEFAULT_THEME
 from .base import CONTROL_HEIGHT, Widget, tap_pitch
 
@@ -544,6 +545,20 @@ class MenuPopup(Widget):
         self._dismiss()
         entry.activate()
 
+    def accessible(self) -> Accessible:
+        parts, top = [], -self.offset
+        for i, entry in enumerate(self.menu.items):
+            h = self._height_of(i)
+            if isinstance(entry, MenuItem):
+                parts.append(AccessiblePart(
+                    Rect(0.0, top, self._content_w(), h), label=entry.label,
+                    value=entry.shortcut, role=MENU_ITEM, enabled=entry.is_enabled(),
+                    checked=True if entry.is_checked() else None,
+                    current=i == self.cursor, key=(i, entry.label),
+                ))
+            top += h
+        return Accessible(MENU, parts=parts)
+
     def handle_event(self, event: Event) -> bool:
         if event.type is EventType.KEY:
             key = event.key
@@ -655,7 +670,6 @@ class MenuBar(Widget):
     Alt+letter walk the bar and plain letters pick items (``MenuPopup``,
     which receives this bar as its ``bar``)."""
 
-    _accessible_text = "items"  # a menu title each
 
     def __init__(self, menu: Menu, style: Style = DEFAULT_STYLE, height: float | None = None):
         # A Menu whose items each carry a submenu (their labels are the bar
@@ -862,6 +876,15 @@ class MenuBar(Widget):
             self._do_open((self._index + direction) % len(entries))
 
     # --- events --------------------------------------------------------------
+
+    def accessible(self) -> Accessible:
+        return Accessible(MENU_BAR, parts=[
+            AccessiblePart(
+                Rect(x0, 0.0, x1 - x0, float("inf")), label=item.label, role=MENU_ITEM,
+                enabled=item.is_enabled(), selected=self._open and i == self._index,
+                key=(i, item.label),
+            ) for i, (x0, x1, item) in enumerate(self._entry_x)
+        ])
 
     def handle_event(self, event: Event) -> bool:
         if event.type is EventType.MOUSE_CLICK and event.x is not None:
