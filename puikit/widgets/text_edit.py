@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from .._accessibility import TEXT_FIELD, Accessible
 from ..backend import DEFAULT_STYLE, Style, TextAttribute
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
@@ -731,6 +732,22 @@ class TextEdit(Widget):
         self._delete_selection()
         self.text = self.text[: self.cursor] + ch + self.text[self.cursor :]
         self.cursor += 1
+        self._changed()
+
+    def _accessible(self) -> Accessible:
+        # A masked field tells what it shows: the mask, never the text.
+        return Accessible(
+            TEXT_FIELD, value=self._display(self.text), placeholder=self.placeholder or None,
+            secure=bool(self._mask), width=self._field_w, write=self._write_accessible,
+        )
+
+    def _write_accessible(self, text: str) -> None:
+        """Replace the text as typing would: one line, and ``on_change`` hears."""
+        self._preedit = ""
+        self._preedit_caret = self._target_start = self._target_end = 0
+        self._anchor = None
+        self.text = " ".join(text.splitlines())
+        self.cursor = len(self.text)
         self._changed()
 
     def _changed(self) -> None:

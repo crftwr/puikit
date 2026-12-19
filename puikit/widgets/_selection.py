@@ -52,6 +52,8 @@ class SelectableText:
     each draw (and paint each row through ``_draw_selected_row``), and route
     events through ``_selection_handle_event``."""
 
+    _accessible_text = "static"  # its own texts are only read
+
     selectable = False
 
     def _init_selection(self) -> None:

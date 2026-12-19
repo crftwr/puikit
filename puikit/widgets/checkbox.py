@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from .._accessibility import CHECKBOX, Accessible
 from ..backend import DEFAULT_STYLE, Style
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
@@ -97,6 +98,10 @@ class Checkbox(Widget):
         return SizeRequest(min=1.0, preferred=h, max=h)
 
     # --- events --------------------------------------------------------------
+
+    def _accessible(self) -> Accessible:
+        return Accessible(CHECKBOX, label=self.label, value=self.checked,
+                          width=self._content_w)
 
     def handle_event(self, event: Event) -> bool:
         if event.type is EventType.MOUSE_CLICK:

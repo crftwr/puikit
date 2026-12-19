@@ -918,6 +918,12 @@ class Backend(ABC):
     def end_group(self, key: Any) -> None:
         """Counterpart of begin_group."""
 
+    def _note_panel(self, panel: Any) -> None:
+        """The Panel whose frame is about to be presented, in the window being
+        drawn. A backend that describes its windows to the OS's accessibility
+        asks it, when the OS does, what has the focus and which layer takes all
+        input. Keep it weakly. The default is a no-op."""
+
     def draw_image(
         self, x: int, y: int, source: Any, hints: dict[str, Any] | None = None
     ) -> None:

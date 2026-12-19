@@ -42,6 +42,7 @@ def _lighten(color: tuple[int, int, int], amount: float = 0.16) -> tuple[int, in
 
 
 class Tabs(FocusContainer, Widget):
+    _accessible_text = "items"  # a tab each
     focusable = True
     # A tab strip is a focus stop even when the active content has no focusable
     # child: left / right still switch tabs, so it must be reachable.

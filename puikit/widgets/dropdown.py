@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
+from .._accessibility import POPUP, Accessible
 from ..backend import DEFAULT_STYLE, Style
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
@@ -139,6 +140,10 @@ class DropDown(Widget):
             self._open_popup()
             return True
         return False
+
+    def _accessible(self) -> Accessible:
+        shown = self.options[self.selected] if 0 <= self.selected < len(self.options) else ""
+        return Accessible(POPUP, value=shown, width=self._field_w)
 
     def _open_popup(self) -> None:
         if self.open or not self.options or self._panel is None or self._screen_rect is None:

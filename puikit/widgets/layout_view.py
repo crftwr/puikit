@@ -21,6 +21,7 @@ from .base import Widget
 
 
 class LayoutView(FocusContainer, Widget):
+    _accessible_text = "static"  # its own texts are only read
     focusable = True
 
     def __init__(
