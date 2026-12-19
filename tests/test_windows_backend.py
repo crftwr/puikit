@@ -2505,6 +2505,22 @@ class TestScreenMarks:
         assert ex & native.WS_EX_TOPMOST
         mark.close()
 
+    def test_a_mark_above_a_window_is_just_above_it(self, marking_backend):
+        target = marking_backend._hwnd
+        mark = marking_backend.mark_screen(300, 300, 200, 100, above=target)
+        ex = native.user32.GetWindowLongW(mark._hwnd, _GWL_EXSTYLE) & 0xFFFFFFFF
+        assert not ex & native.WS_EX_TOPMOST
+        assert native.user32.GetWindow(target, native.GW_HWNDPREV) == mark._hwnd
+        assert native.user32.IsWindowVisible(mark._hwnd)
+        mark.restack()
+        assert native.user32.GetWindow(target, native.GW_HWNDPREV) == mark._hwnd
+        mark.close()
+
+    def test_a_window_that_does_not_exist_gets_no_visible_mark(self, marking_backend):
+        mark = marking_backend.mark_screen(300, 300, 200, 100, above=0x7FFFFFF0)
+        assert not native.user32.IsWindowVisible(mark._hwnd)
+        mark.close()
+
     def test_showing_a_mark_does_not_move_the_foreground(self, marking_backend):
         before = native.user32.GetForegroundWindow()
         mark = marking_backend.mark_screen(300, 300, 200, 100)

@@ -2368,6 +2368,14 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+
+# SetWindowPos places, and the GetWindow relation to the window above.
+HWND_TOP = 0
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+GW_HWNDPREV = 3
+GWL_EXSTYLE = -20
 
 TME_LEAVE = 0x00000002
 HTCLIENT = 1
@@ -2469,6 +2477,10 @@ user32.GetWindowRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 user32.IsIconic.argtypes = [HWND]
 user32.IsIconic.restype = wintypes.BOOL
+user32.GetWindow.argtypes = [HWND, ctypes.c_uint]
+user32.GetWindow.restype = HWND
+user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
 user32.IsWindowVisible.argtypes = [HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 

@@ -1465,6 +1465,80 @@ class TestScreenMarkers:
         mark.close()
         assert mark not in backend._markers
 
+    def test_a_mark_above_a_window_keeps_to_its_window(self):
+        """In a process of its own: the window server hears of a window from
+        the run loop, which would also draw the views that earlier tests left
+        behind."""
+        import subprocess
+        import sys
+        done = subprocess.run([sys.executable, "-c", _MARK_ABOVE],
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+
+
+#: Two ordinary windows, `front` over `back`, and marks made for `back`.
+_MARK_ABOVE = """
+import time
+import Quartz
+from AppKit import NSMakeRect, NSWindow
+from Foundation import NSDate, NSRunLoop
+from puikit.backends.macos_backend import MacOSBackend
+
+backend = MacOSBackend(activation_policy="accessory")
+backend.open()
+backend.main_window.hide()
+
+def window(x):
+    made = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        NSMakeRect(x, 300, 120, 80), 0, 2, False)
+    made.setReleasedWhenClosed_(False)
+    made.orderFrontRegardless()
+    return made
+
+back, front = window(300), window(350)
+
+def order():
+    named = {w.windowNumber(): name for w, name in
+             ((back, "back"), (front, "front"), (mark and mark._window, "mark")) if w}
+    listed = Quartz.CGWindowListCopyWindowInfo(
+        Quartz.kCGWindowListOptionOnScreenOnly, 0)
+    return [named[i["kCGWindowNumber"]] for i in listed if i["kCGWindowNumber"] in named]
+
+def until(wanted):
+    deadline = time.monotonic() + 5
+    while True:
+        NSRunLoop.currentRunLoop().runUntilDate_(
+            NSDate.dateWithTimeIntervalSinceNow_(0.02))
+        if order() == wanted:
+            return
+        assert time.monotonic() < deadline, (order(), wanted)
+
+mark = None
+until(["front", "back"])
+# The window in front covers the mark, as it covers the window.
+mark = backend.mark_screen(300, 300, 120, 80, above=back.windowNumber())
+until(["front", "mark", "back"])
+# A window that comes forward leaves its mark behind, until restack().
+back.orderFrontRegardless()
+until(["back", "front", "mark"])
+mark.restack()
+until(["mark", "back", "front"])
+# Ordering above a window that is gone would put the mark above them all.
+back.orderOut_(None)
+until(["mark", "front"])
+mark.restack()
+until(["front"])
+back.orderFrontRegardless()
+until(["back", "front"])
+mark.restack()
+until(["mark", "back", "front"])
+# A window that does not exist gets no mark on the screen.
+mark.close()
+mark = backend.mark_screen(300, 300, 120, 80, above=999999999)
+assert not mark.closed
+until(["back", "front"])
+"""
+
 
 def test_tray_badge_is_a_dot_over_a_template_image(tmp_path):
     """The badge is a subview over the status item button, not pixels in

@@ -78,7 +78,11 @@ from AppKit import (
     NSBoldFontMask,
     NSFont,
     NSFontAttributeName,
+    NSWindowAbove,
     NSWindowCollectionBehaviorCanJoinAllSpaces,
+    NSWindowCollectionBehaviorFullScreenAuxiliary,
+    NSWindowCollectionBehaviorIgnoresCycle,
+    NSWindowCollectionBehaviorTransient,
     NSFontManager,
     NSFontWeightBold,
     NSFontWeightRegular,
@@ -1893,6 +1897,20 @@ def _mix_ns_color(start, end, t: float):
     return start.blendedColorWithFraction_ofColor_(max(0.0, min(1.0, t)), end)
 
 
+def _layer_on_screen(number: int) -> int | None:
+    """The level of a window of any application, or None while it is not on
+    the screen. Read from the window server, so no permission is needed."""
+    from Quartz import (
+        CGWindowListCopyWindowInfo,
+        kCGWindowListOptionIncludingWindow,
+    )
+    for info in CGWindowListCopyWindowInfo(
+            kCGWindowListOptionIncludingWindow, number) or []:
+        if info.get("kCGWindowNumber") == number and info.get("kCGWindowIsOnscreen"):
+            return int(info.get("kCGWindowLayer", 0))
+    return None
+
+
 class _MarkerView(NSView):
     """Draws one screen mark: a fill, an outline, and its text.
 
@@ -1935,11 +1953,12 @@ class _MarkerView(NSView):
 class MacScreenMarker(ScreenMarker):
     """A screen mark as one transparent, click-through NSWindow."""
 
-    def __init__(self, backend, nswindow, view, spec):
+    def __init__(self, backend, nswindow, view, spec, above=None):
         self._backend = backend
         self._window = nswindow
         self._view = view
         self._spec = spec
+        self._above = above
         self._cancel_timeout = None
         self._closed = False
 
@@ -1958,6 +1977,21 @@ class MacScreenMarker(ScreenMarker):
         self._window.setFrame_display_(
             NSMakeRect(x, flip - y - height, width, height), True)
         self._view.setNeedsDisplay_(True)
+
+    def restack(self) -> None:
+        """lazydocs: ignore"""
+        if self._closed or self._above is None:
+            return
+        # Asked first: ordering above a window that is gone puts the mark
+        # above every other one, which is what `above` is there to prevent.
+        layer = _layer_on_screen(self._above)
+        if layer is None:
+            self._window.orderOut_(None)
+            return
+        # Order holds within a level only, so the mark takes the window's.
+        if self._window.level() != layer:
+            self._window.setLevel_(layer)
+        self._window.orderWindow_relativeTo_(NSWindowAbove, self._above)
 
     def _start_flash(self) -> None:
         """Come up bright and settle, so the eye finds the mark.
@@ -2660,7 +2694,7 @@ class MacOSBackend(Backend):
     def mark_screen(self, x, y, w=None, h=None, *, text="",
                     style=DEFAULT_STYLE, radius=None, fill=False,
                     line_width=1.0, max_width=None, timeout=None,
-                    flash=False):
+                    flash=False, above=None):
         """Draw a rectangle on the screen (Backend API).
 
         One borderless, floating, non-activating window that paints no
@@ -2693,15 +2727,23 @@ class MacOSBackend(Backend):
         window.setHasShadow_(False)
         # Follow the user rather than pinning the mark to the desktop it was
         # created on: what it points at is on the screen in front of them.
-        window.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces)
+        # One made for a window stays on that window's desktop instead, also a
+        # full-screen one, and out of Mission Control and the window cycle.
+        window.setCollectionBehavior_(
+            NSWindowCollectionBehaviorCanJoinAllSpaces if above is None
+            else NSWindowCollectionBehaviorTransient
+            | NSWindowCollectionBehaviorIgnoresCycle
+            | NSWindowCollectionBehaviorFullScreenAuxiliary)
 
         view = _MarkerView.alloc().initWithFrame_(
             NSMakeRect(0, 0, width, height))
         view.spec = spec
         window.setContentView_(view)
-        window.orderFrontRegardless()
-
-        marker = MacScreenMarker(self, window, view, spec)
+        marker = MacScreenMarker(self, window, view, spec, above)
+        if above is None:
+            window.orderFrontRegardless()
+        else:
+            marker.restack()
         self._markers.add(marker)
         if flash:
             marker._start_flash()

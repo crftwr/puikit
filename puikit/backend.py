@@ -272,6 +272,15 @@ class ScreenMarker:
         this shape exists for.
         """
 
+    def restack(self) -> None:
+        """Put a mark made with ``above=`` back just above its window.
+
+        The OS does not tie the two together: when the window comes to the
+        front the mark stays where it was, behind it. Call this when the order
+        of the windows may have changed. While the window is not on the screen
+        (minimized, hidden, on another desktop, closed) the mark is hidden,
+        and a later call shows it again. Does nothing without ``above=``."""
+
     def close(self) -> None:
         """Take it off the screen. Idempotent."""
 
@@ -1621,6 +1630,7 @@ class Backend(ABC):
         max_width: float | None = None,
         timeout: float | None = None,
         flash: bool = False,
+        above: int | None = None,
     ) -> ScreenMarker:
         """Draw a rectangle on the screen and return a handle to it
         (capability ``screen_markers``).
@@ -1651,6 +1661,11 @@ class Backend(ABC):
                 fade would have asked for. Fading is still not offered - that
                 one needs per-pixel alpha and would take the portability this
                 whole shape exists for.
+            above: Put the mark just above this window, of any application,
+                instead of above everything: a window in front of it then
+                covers the mark too. The OS's own number for the window: the
+                ``CGWindowID`` on macOS, the ``HWND`` on Windows. The order
+                is set once; see :meth:`ScreenMarker.restack`.
 
         Returns:
             A :class:`ScreenMarker`. The base returns one that is already

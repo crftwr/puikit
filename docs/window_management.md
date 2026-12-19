@@ -480,6 +480,7 @@ answered without breaking anyone, which a published window flag could not be.
 | `max_width` | **opts into wrapping** when sizing to content |
 | `timeout` | close after N seconds |
 | `flash` | come up bright and settle to `style` |
+| `above` | just above this window of any application, not above everything |
 
 `ScreenMarker.set_rect()` moves and resizes — and re-wraps, because a width is
 a width whenever it arrives: a mark made narrower otherwise keeps lines that no
@@ -498,6 +499,15 @@ lifts the mark's colours toward white and settles over 200 ms, the Panel's own
 default transition length. Use it when the mark appears somewhere the user is
 not already looking, which is most of the time — the screen was not chosen by
 whoever put the mark on it.
+
+`above=` takes the OS's own number for a window (the `CGWindowID` on macOS,
+the `HWND` on Windows) and puts the mark **just above that window**: what
+covers the window covers the mark. Use it for a mark that says something about
+a window the user need not be looking at. The OS does not tie the two
+together - a window that comes to the front leaves its mark behind - so call
+`ScreenMarker.restack()` when the order may have changed. While the window is
+not on the screen the mark is hidden, and the next `restack()` after it is back
+shows it. Unlike other marks, one made this way stays on its window's desktop.
 
 A backend without the capability returns a mark that is **already closed**, so
 a caller needs no branch and an unsupported request costs nothing.
