@@ -896,6 +896,11 @@ class WinWindowHandle(WindowHandle):
             on_close()
 
 
+def _is_topmost(hwnd: int) -> bool:
+    return bool(native.user32.GetWindowLongW(hwnd, native.GWL_EXSTYLE)
+                & native.WS_EX_TOPMOST)
+
+
 class WinScreenMarker(ScreenMarker):
     """A screen mark as one layered, click-through window.
 
@@ -909,9 +914,10 @@ class WinScreenMarker(ScreenMarker):
     """
 
     def __init__(self, backend: "WindowsBackend", hwnd: int, spec: dict,
-                 rect: tuple):
+                 rect: tuple, above: int | None = None):
         self._backend = backend
         self._hwnd = hwnd
+        self._above = above
         self._spec = spec
         self._rect = rect  # (x, y, w, h) in screen pixels
         self._surface: tuple | None = None  # (hdc, hbitmap, previous)
@@ -934,6 +940,33 @@ class WinScreenMarker(ScreenMarker):
         width, height = _screen_mark.size(self._spec, w, h)
         self._rect = (x, y, width, height)
         self._backend._draw_mark(self)
+
+    def restack(self) -> None:
+        """lazydocs: ignore"""
+        if self._closed or self._above is None:
+            return
+        user32, above = native.user32, self._above
+        if not user32.IsWindowVisible(above) or user32.IsIconic(above):
+            user32.ShowWindow(self._hwnd, native.SW_HIDE)
+            return
+        flags = native.SWP_NOMOVE | native.SWP_NOSIZE | native.SWP_NOACTIVATE
+        # A topmost window is above every other, so the mark has to be one
+        # exactly when its window is.
+        topmost = _is_topmost(above)
+        if _is_topmost(self._hwnd) != topmost:
+            user32.SetWindowPos(
+                self._hwnd, native.HWND_TOPMOST if topmost else native.HWND_NOTOPMOST,
+                0, 0, 0, 0, flags)
+        # SetWindowPos puts a window *below* the one named, so name the one
+        # that is above the target now.
+        before = user32.GetWindow(above, native.GW_HWNDPREV)
+        if before == self._hwnd:
+            user32.ShowWindow(self._hwnd, native.SW_SHOWNA)
+            return
+        if not before or _is_topmost(before) != topmost:
+            before = native.HWND_TOPMOST if topmost else native.HWND_TOP
+        user32.SetWindowPos(self._hwnd, before, 0, 0, 0, 0,
+                            flags | native.SWP_SHOWWINDOW)
 
     def close(self) -> None:
         """lazydocs: ignore"""
@@ -5526,7 +5559,7 @@ class WindowsBackend(Backend):
     def mark_screen(self, x, y, w=None, h=None, *, text="",
                     style=DEFAULT_STYLE, radius=None, fill=False,
                     line_width=1.0, max_width=None, timeout=None,
-                    flash=False):
+                    flash=False, above=None):
         """Draw a rectangle on the screen (Backend API).
 
         One layered, click-through popup per mark. WS_EX_LAYERED carries the
@@ -5551,8 +5584,9 @@ class WindowsBackend(Backend):
                                max_width, w)
         width, height = _screen_mark.size(spec, w, h)
         ex_style = (native.WS_EX_LAYERED | native.WS_EX_TRANSPARENT
-                    | native.WS_EX_TOPMOST | native.WS_EX_TOOLWINDOW
-                    | native.WS_EX_NOACTIVATE)
+                    | native.WS_EX_TOOLWINDOW | native.WS_EX_NOACTIVATE)
+        if above is None:
+            ex_style |= native.WS_EX_TOPMOST
         hwnd = native.user32.CreateWindowExW(
             ex_style, _CLASS_NAME, "", native.WS_POPUP,
             int(x), int(y), max(1, int(width)), max(1, int(height)),
@@ -5560,12 +5594,15 @@ class WindowsBackend(Backend):
         )
         if not hwnd:
             raise OSError(f"CreateWindowExW failed: {ctypes.get_last_error()}")
-        marker = WinScreenMarker(self, hwnd, spec, (x, y, width, height))
+        marker = WinScreenMarker(self, hwnd, spec, (x, y, width, height), above)
         self._markers.add(marker)
         self._draw_mark(marker)
         # SW_SHOWNA, never SW_SHOW: a mark points at what the user is working
         # in, so taking the effect's layer would defeat it.
-        native.user32.ShowWindow(hwnd, native.SW_SHOWNA)
+        if above is None:
+            native.user32.ShowWindow(hwnd, native.SW_SHOWNA)
+        else:
+            marker.restack()
         if flash:
             marker._start_flash()
         if timeout is not None:

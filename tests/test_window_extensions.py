@@ -571,6 +571,7 @@ class TestScreenMarkerBase:
         assert mark.closed
         mark.close()
         mark.set_rect(10, 10)
+        mark.restack()
 
     def test_only_a_desktop_backend_claims_it(self):
         from puikit.capability import PROFILE_GUI_DESKTOP, PROFILE_TUI
