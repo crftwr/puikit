@@ -115,6 +115,7 @@ def _col_slice(text: str, lo: int, hi: int) -> str:
 
 
 class TableView(Widget):
+    _accessible_text = "static"  # its own texts are only read
     focusable = True
 
     def __init__(self, header: Sequence[str], rows: Sequence[Sequence[str]], *,

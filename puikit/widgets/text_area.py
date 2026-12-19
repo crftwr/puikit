@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from .._accessibility import TEXT_AREA, Accessible
 from ..backend import DEFAULT_STYLE, Style, TextAttribute
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
@@ -725,6 +726,14 @@ class TextArea(Widget):
             self.cursor = lo
             self._changed()
         return True
+
+    def _accessible(self) -> Accessible:
+        return Accessible(TEXT_AREA, value=self.text, placeholder=self.placeholder or None,
+                          write=self._write_accessible)
+
+    def _write_accessible(self, text: str) -> None:
+        self.set_text(text)
+        self._changed()
 
     def _changed(self) -> None:
         self._follow = True

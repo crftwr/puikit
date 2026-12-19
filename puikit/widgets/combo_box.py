@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
+from .._accessibility import COMBO_BOX, Accessible
 from ..backend import DEFAULT_STYLE, Style
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
@@ -160,6 +161,19 @@ class ComboBox(Widget):
             self._refilter()
             return consumed
         return False
+
+    def _accessible(self) -> Accessible:
+        return Accessible(COMBO_BOX, value=self.text, width=self._content_w,
+                          write=self._write_accessible)
+
+    def _write_accessible(self, text: str) -> None:
+        """Take ``text`` as typed and accepted with Enter."""
+        text = " ".join(text.splitlines())
+        if not self.allow_custom and text not in self.options:
+            return
+        self.text = text
+        self._refilter()
+        self._fire()
 
     # --- popup lifecycle -----------------------------------------------------
 

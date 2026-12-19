@@ -50,6 +50,8 @@ class MessageBox:
     """Modal layer content for an alert/confirm dialog. Construct via
     ``show_message_box`` rather than directly; it sizes and pushes the layer."""
 
+    _accessible_text = "static"  # its own texts are only read
+
     def __init__(
         self,
         message: str,

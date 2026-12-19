@@ -3082,6 +3082,7 @@ class Panel:
         # capability so the intent is a silent no-op everywhere else.
         if self.backend.capabilities.supports("pointer_shape"):
             self.backend.set_pointer_shape(self._pointer_shape)
+        self.backend._note_panel(self)
         self.backend.present()
 
     def _pane_background(self, hints: dict[str, Any]) -> tuple[int, int, int] | None:

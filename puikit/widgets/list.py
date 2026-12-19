@@ -27,6 +27,7 @@ from .base import SELECTION_OPACITY, Widget, draw_list_row, selected_row_style, 
 _NO_IDENTITY = object()  # set_items(key=): nothing was selected
 
 class ListView(Widget):
+    _accessible_text = "rows"  # also where a row is a widget
     focusable = True
 
     def __init__(

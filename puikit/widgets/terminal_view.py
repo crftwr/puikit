@@ -72,6 +72,7 @@ _MODS = {"shift": G.MODS_SHIFT, "ctrl": G.MODS_CTRL, "alt": G.MODS_ALT}
 
 
 class TerminalView(Widget):
+    _accessible_text = "static"  # its own texts are only read
     focusable = True
     wants_text_input = True   # IME composes into the shell's command line
     captures_tab = True       # Tab is completion here, not focus traversal

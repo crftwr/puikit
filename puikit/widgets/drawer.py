@@ -65,6 +65,8 @@ class Drawer(FocusContainer, Widget):
     subtree while it is the top layer, so Tab traversal cycles within it and
     wraps — focus never escapes to the dimmed page underneath."""
 
+    _accessible_text = "static"  # its own texts are only read
+
     focusable = True
     # The drawer always responds to keys on its own (escape closes it), so it
     # is a focus stop even when its content holds nothing focusable.

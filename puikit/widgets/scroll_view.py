@@ -30,6 +30,7 @@ from .base import Widget
 
 
 class ScrollView(FocusContainer, Widget):
+    _accessible_text = "static"  # its own texts are only read
     focusable = True
     # A scrollable view is a focus stop even with no focusable child: arrow /
     # page keys scroll it, so the keyboard must be able to reach it.

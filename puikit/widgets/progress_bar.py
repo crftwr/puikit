@@ -40,6 +40,7 @@ _FILL_GLYPH = "━"   # ━ heavy horizontal
 
 
 class ProgressBar(Widget):
+    _accessible_text = "static"  # its own texts are only read
     def __init__(self, value: float = 0.0, style: Style = DEFAULT_STYLE):
         # The fraction filled, 0..1. The fill color comes from ``style.bg`` when
         # set, else the theme accent; the track from ``track_color`` or the

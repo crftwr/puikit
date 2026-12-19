@@ -149,6 +149,17 @@ class Widget:
     #: Only ``TerminalView`` sets it (prototype, xefm#900).
     captures_tab = False
 
+    #: What the texts this widget draws are to the OS's accessibility
+    #: (puikit/_accessibility.py). Internal: the form an app's own widget will
+    #: use is not settled.
+    _accessible_text: str | None = None
+
+    def _accessible(self) -> Any:
+        """What this control is, for the OS's accessibility
+        (``_accessibility.Accessible``), or None for a widget described by what
+        it draws."""
+        return None
+
     def draw(self, ctx: DrawContext) -> None:
         """Draw the widget into its assigned rectangle."""
 

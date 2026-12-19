@@ -218,6 +218,7 @@ def _window_text(text: str, origin: float, lo: float, hi: float) -> tuple[float,
 
 
 class JsonView(Widget):
+    _accessible_text = "static"  # its own texts are only read
     focusable = True
 
     def __init__(self, value: Any, *, style: Style = DEFAULT_STYLE):

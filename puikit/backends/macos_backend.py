@@ -24,6 +24,7 @@ import sys
 import time
 import uuid
 import warnings
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from collections.abc import Callable
@@ -149,7 +150,7 @@ import objc
 from PyObjCTools import AppHelper
 
 from ..background import Scene, Shader, Wallpaper
-from . import _screen_mark, _shader_graph
+from . import _macos_accessibility, _screen_mark, _shader_graph
 from ._drop_policy import drop_operation_macos
 from ._metal import HAVE_METAL as _HAS_METAL, MetalBackground, PIXEL_FORMAT as _METAL_PIXEL_FORMAT
 from ._metal_scene import MetalSceneRenderer
@@ -1061,6 +1062,31 @@ class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
             return
         self.backend._dispatch(event)
 
+    # --- accessibility ---------------------------------------------------------
+    # What the view shows, for assistive tools and UI automation: made from the
+    # display list when one of them asks (_macos_accessibility.Tree).
+
+    def _pk_accessible(self):
+        tree = getattr(self, "_pk_tree", None)
+        if tree is None:
+            tree = self._pk_tree = _macos_accessibility.Tree(self)
+        return tree
+
+    def isAccessibilityElement(self):
+        return True
+
+    def accessibilityRole(self):
+        return "AXGroup"
+
+    def accessibilityChildren(self):
+        return self._pk_accessible().top()
+
+    def accessibilityHitTest_(self, point):
+        return self._pk_accessible().at(point) or self
+
+    def accessibilityFocusedUIElement(self):
+        return self._pk_accessible().focused() or self
+
     # --- IME state (set by the backend right after the view is created) -------
 
     def _ensure_ime_state(self) -> None:
@@ -1698,6 +1724,9 @@ class MacWindowHandle(WindowHandle):
         # _front/_back properties while this window is active).
         self.front: list[tuple] = []
         self.back: list[tuple] = []
+        self.front_widgets: dict[int, Any] = {}
+        self.back_widgets: dict[int, Any] = {}
+        self.shown_panel: Any = None
         self._closed = False
 
     # -- WindowHandle -------------------------------------------------------
@@ -1727,7 +1756,9 @@ class MacWindowHandle(WindowHandle):
         # and it keeps the window, its layer's backing store and the app's whole
         # Panel alive (Keyhac #325: 3 MB per window, forever).
         self.view.pk_window = None
+        self.view._pk_tree = None
         self._delegate.handle = None
+        self.front_widgets, self.back_widgets, self.shown_panel = {}, {}, None
         # The backend's per-window records are keyed by this handle, which is
         # an ordinary strong reference: left in place, each one keeps the
         # handle - and through its on_event/on_close the app's whole window
@@ -2290,6 +2321,15 @@ class MacOSBackend(Backend):
         # active (see _window_scope).
         self._back_main: list[tuple] = []
         self._front_main: list[tuple] = []
+        # The widgets behind the ids in the group markers of each list, and the
+        # Panel (a weakref) that drew the front one: for accessibility, which
+        # reads them only when the OS asks. They live as long as the list, so
+        # an id never stands for a later widget.
+        self._front_widgets_main: dict[int, Any] = {}
+        self._back_widgets_main: dict[int, Any] = {}
+        self._shown_panel_main: Any = None
+        #: Counts frames, whichever window they are in.
+        self._frames_presented = 0
         self._fonts: dict[TextAttribute, Any] = {}
         # Per-Style font cache: resolved NSFonts keyed by (Font, bold, italic).
         self._style_fonts: dict[tuple, Any] = {}
@@ -2951,11 +2991,14 @@ class MacOSBackend(Backend):
             # (_let_go) does the same.
             if self._view is not None:
                 self._view.backend = None
+                self._view._pk_tree = None
             if self._delegate is not None:
                 self._delegate.backend = None
             self._window = None
             self._view = None
             self._delegate = None
+            self._front_widgets_main, self._back_widgets_main = {}, {}
+            self._shown_panel_main = None
 
     def _base_size_pt(self) -> float:
         """Point size an unsized font inherits — the base font's size, the same
@@ -3442,6 +3485,32 @@ class MacOSBackend(Backend):
         else:
             self._back_main = value
 
+    @property
+    def _front_widgets(self) -> dict[int, Any]:
+        return self._active_win.front_widgets if self._active_win else self._front_widgets_main
+
+    @property
+    def _back_widgets(self) -> dict[int, Any]:
+        return self._active_win.back_widgets if self._active_win else self._back_widgets_main
+
+    @property
+    def _shown_panel(self) -> Any:
+        return self._active_win.shown_panel if self._active_win else self._shown_panel_main
+
+    def _note_panel(self, panel: Any) -> None:
+        if self._active_win:
+            self._active_win.shown_panel = weakref.ref(panel)
+        else:
+            self._shown_panel_main = weakref.ref(panel)
+
+    def _swap_widgets(self) -> None:
+        if self._active_win:
+            win = self._active_win
+            win.front_widgets, win.back_widgets = win.back_widgets, {}
+        else:
+            self._front_widgets_main, self._back_widgets_main = self._back_widgets_main, {}
+        self._frames_presented += 1
+
     def _target_view(self):
         return self._active_win.view if self._active_win else self._view
 
@@ -3568,6 +3637,7 @@ class MacOSBackend(Backend):
 
     def begin_group(self, key: Any, rect: Any = None, opaque: bool = False) -> None:
         self._back.append(("group_begin", id(key), rect, opaque))
+        self._back_widgets[id(key)] = key
 
     def end_group(self, key: Any) -> None:
         self._back.append(("group_end", id(key)))
@@ -3750,6 +3820,7 @@ class MacOSBackend(Backend):
     def present(self) -> None:
         old, self._front = self._front, self._back
         self._back = []
+        self._swap_widgets()
         view = self._target_view()
         if view is not None and self._active_win is None:
             # The background's frame goes to the GPU before the UI is rasterized,

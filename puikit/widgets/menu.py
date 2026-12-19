@@ -655,6 +655,8 @@ class MenuBar(Widget):
     Alt+letter walk the bar and plain letters pick items (``MenuPopup``,
     which receives this bar as its ``bar``)."""
 
+    _accessible_text = "items"  # a menu title each
+
     def __init__(self, menu: Menu, style: Style = DEFAULT_STYLE, height: float | None = None):
         # A Menu whose items each carry a submenu (their labels are the bar
         # entries). Plain items without a submenu still work (they fire on click).

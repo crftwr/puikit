@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from .._accessibility import BUTTON, Accessible
 from ..backend import Style, TextAttribute
 from ..event import Event, EventType
 from ..image import CONTAIN, COVER, FILL
@@ -284,6 +285,9 @@ class Button(Widget):
         return SizeRequest(min=w, preferred=w, max=w)
 
     # --- events --------------------------------------------------------------
+
+    def _accessible(self) -> Accessible:
+        return Accessible(BUTTON, label=self.label or self.alt)
 
     def handle_event(self, event: Event) -> bool:
         if event.type is EventType.MOUSE_CLICK or is_activate(event):
