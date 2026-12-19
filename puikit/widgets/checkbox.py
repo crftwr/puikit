@@ -99,7 +99,7 @@ class Checkbox(Widget):
 
     # --- events --------------------------------------------------------------
 
-    def _accessible(self) -> Accessible:
+    def accessible(self) -> Accessible:
         return Accessible(CHECKBOX, label=self.label, value=self.checked,
                           width=self._content_w)
 

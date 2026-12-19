@@ -15,9 +15,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from .._accessibility import TREE, Accessible, AccessiblePart
 from ..backend import DEFAULT_STYLE, Style
 from ..event import Event, EventType
-from ..panel import DrawContext
+from ..panel import DrawContext, Rect
 from ..text import truncate_to_width
 from ._input import is_activate
 from .base import Widget, draw_list_row, selected_row_style
@@ -186,6 +187,21 @@ class TreeView(Widget):
             self.offset = top + self._row_h - self._view_h
 
     # --- events --------------------------------------------------------------
+
+    def accessible(self) -> Accessible:
+        rows = self._visible()
+        first = int(self.offset / self._row_h)
+        last = min(len(rows), int((self.offset + self._view_h) / self._row_h) + 1)
+        parts = []
+        for i in range(max(0, first), last):
+            node, _depth = rows[i]
+            parts.append(AccessiblePart(
+                Rect(0.0, i * self._row_h - self.offset, float("inf"), self._row_h),
+                label=node.label, selected=i == self.selected, current=i == self.selected,
+                value=None if node.is_leaf else "expanded" if node.expanded else "collapsed",
+                key=(id(node), node.label),
+            ))
+        return Accessible(TREE, parts=parts)
 
     def handle_event(self, event: Event) -> bool:
         if event.type is EventType.KEY:

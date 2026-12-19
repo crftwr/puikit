@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
+from .._accessibility import RADIO, RADIO_GROUP, Accessible, AccessiblePart
 from ..backend import DEFAULT_STYLE, Style
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
-from ..panel import DrawContext, mark_box_units
+from ..panel import DrawContext, Rect, mark_box_units
 from ..theme import DEFAULT_THEME
 from .base import Widget, tap_pitch
 
@@ -155,6 +156,16 @@ class RadioGroup(Widget):
         return SizeRequest(min=w, preferred=w, max=w)
 
     # --- events --------------------------------------------------------------
+
+    def accessible(self) -> Accessible:
+        x0, x1 = self._row_x
+        return Accessible(RADIO_GROUP, parts=[
+            AccessiblePart(
+                Rect(x0, self._pad_y + i * self._pitch, x1 - x0, self._pitch),
+                label=option, role=RADIO, checked=i == self.selected,
+                selected=i == self.selected, current=i == self.selected, key=(i, option),
+            ) for i, option in enumerate(self.options)
+        ])
 
     def handle_event(self, event: Event) -> bool:
         if not self.options:

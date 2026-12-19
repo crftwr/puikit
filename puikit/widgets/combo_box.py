@@ -162,7 +162,7 @@ class ComboBox(Widget):
             return consumed
         return False
 
-    def _accessible(self) -> Accessible:
+    def accessible(self) -> Accessible:
         return Accessible(COMBO_BOX, value=self.text, width=self._content_w,
                           write=self._write_accessible)
 

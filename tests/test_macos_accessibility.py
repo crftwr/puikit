@@ -151,3 +151,32 @@ def test_another_thread_of_the_app_does_not_read_a_frame(panel, monkeypatch):
     thread.start()
     thread.join()
     assert built == []
+
+
+def test_a_list_tells_its_selection_and_where_the_keyboard_is(panel):
+    view = ListView(["a", "b"])
+    panel.add(view, x=0, y=0, w=20, h=4)
+    view.selected = 1
+    panel.render()
+    (listed,) = panel.backend._view.accessibilityChildren()
+    a, b = listed.accessibilityChildren()
+    assert listed.accessibilityRole() == "AXList" and b.accessibilityRole() == "AXRow"
+    assert [bool(r.isAccessibilitySelected()) for r in (a, b)] == [False, True]
+    assert list(listed.accessibilitySelectedChildren()) == [b]
+    assert b.isAccessibilityFocused() and not listed.isAccessibilityFocused()
+    assert panel.backend._view.accessibilityFocusedUIElement() is b
+
+
+def test_a_row_replaced_before_a_frame_shows_it_is_not_pressed(panel, monkeypatch):
+    later = []
+    monkeypatch.setattr(mac.AppHelper, "callAfter", lambda f, *a: later.append((f, a)))
+    view = ListView(["a", "b", "c"])
+    panel.add(view, x=0, y=0, w=20, h=4)
+    panel.render()
+    (listed,) = panel.backend._view.accessibilityChildren()
+    row = listed.accessibilityChildren()[2]
+    assert row.accessibilityPerformPress()
+    view.items[2] = "other"  # no frame yet
+    for f, args in later:
+        f(*args)
+    assert view.selected == 0

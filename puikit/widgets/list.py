@@ -16,9 +16,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
+from .._accessibility import LIST, Accessible, AccessiblePart
 from ..backend import DEFAULT_STYLE, Style
 from ..event import Event, EventType
-from ..panel import DrawContext
+from ..panel import DrawContext, Rect
 from ..text import elide, truncate_to_width
 from ._input import is_activate
 from .base import SELECTION_OPACITY, Widget, draw_list_row, selected_row_style, tap_pitch
@@ -27,7 +28,6 @@ from .base import SELECTION_OPACITY, Widget, draw_list_row, selected_row_style, 
 _NO_IDENTITY = object()  # set_items(key=): nothing was selected
 
 class ListView(Widget):
-    _accessible_text = "rows"  # also where a row is a widget
     focusable = True
 
     def __init__(
@@ -362,6 +362,20 @@ class ListView(Widget):
         self._clamp_offset(self._view_h)
 
     # --- events ----------------------------------------------------------------
+
+    def accessible(self) -> Accessible:
+        first = int(self.offset / self._row_h)
+        last = min(len(self.items), int((self.offset + self._view_h) / self._row_h) + 1)
+        return Accessible(LIST, parts=[
+            # The label is what is drawn: an item may be anything, and its row
+            # a widget. The key has the item in it, so that another item put in
+            # its place is another part.
+            AccessiblePart(
+                Rect(0.0, i * self._row_h - self.offset, float("inf"), self._row_h),
+                selected=i == self._selected, current=i == self._selected,
+                key=(i, item if isinstance(item, str) else id(item)),
+            ) for i, item in enumerate(self.items[max(0, first):last], max(0, first))
+        ])
 
     def handle_event(self, event: Event) -> bool:
         before = self.selected

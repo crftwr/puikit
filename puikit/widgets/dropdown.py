@@ -141,7 +141,7 @@ class DropDown(Widget):
             return True
         return False
 
-    def _accessible(self) -> Accessible:
+    def accessible(self) -> Accessible:
         shown = self.options[self.selected] if 0 <= self.selected < len(self.options) else ""
         return Accessible(POPUP, value=shown, width=self._field_w)
 

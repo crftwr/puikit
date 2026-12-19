@@ -734,7 +734,7 @@ class TextEdit(Widget):
         self.cursor += 1
         self._changed()
 
-    def _accessible(self) -> Accessible:
+    def accessible(self) -> Accessible:
         # A masked field tells what it shows: the mask, never the text.
         return Accessible(
             TEXT_FIELD, value=self._display(self.text), placeholder=self.placeholder or None,

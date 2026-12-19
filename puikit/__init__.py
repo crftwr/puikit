@@ -1,5 +1,6 @@
 """PuiKit — a capability-based Python UI framework for TUI and GUI."""
 
+from ._accessibility import Accessible, AccessiblePart
 from .backend import (
     Backend,
     CapabilityNotSupported,
@@ -38,6 +39,8 @@ from .theme import THEME_GUI, THEME_TUI, Theme, derive_theme, lift, mix, theme_f
 #: with this line left at 1.0.1.)
 __version__ = "1.60.0"
 __all__ = [
+    "Accessible",
+    "AccessiblePart",
     "Backend",
     "ClipboardFiles",
     "DeviceScreen",
