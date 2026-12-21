@@ -1592,6 +1592,10 @@ class WindowsBackend(Backend):
         # window that still holds text input releases the flag (its Panel goes
         # away with it and never gets to call end_text_input).
         self._text_input_hwnd = 0
+        # Set while end_text_input cancels a composition: the IME answers at
+        # once, from inside that call, and the call is made while a frame is
+        # drawn (see _dispatch).
+        self._cancelling = 0
         # WM_CHAR delivers one UTF-16 code unit per message; a non-BMP
         # character (astral emoji, some CJK) arrives as a high surrogate then
         # a low one across two messages — this holds the high half while
@@ -5261,7 +5265,11 @@ class WindowsBackend(Backend):
         self._text_input_active = False
         self._text_input_hwnd = 0
         if hwnd:
-            _win32_ime.cancel_composition(hwnd)
+            self._cancelling += 1
+            try:
+                _win32_ime.cancel_composition(hwnd)
+            finally:
+                self._cancelling -= 1
             _win32_ime.disable_ime(hwnd)
 
     def request_text_input(self, x: int, y: int, hints: dict[str, Any] | None = None) -> None:
@@ -5973,6 +5981,15 @@ class WindowsBackend(Backend):
         return native.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _dispatch(self, event: Event) -> None:
+        # What the IME says while end_text_input cancels its composition comes
+        # from inside Panel.render, which called it: handled now, its render
+        # would be a frame inside the frame, and the process ends (seen closing
+        # Yorozu's palette mid-composition, crftwr/yorozu#3). It waits for the
+        # frame, in the window it was for.
+        if self._cancelling:
+            window = self._active_win
+            self.call_on_main_thread(lambda: self._dispatch_later(window, event))
+            return
         # A scoped secondary window takes its own events (WindowHandle.on_event,
         # which a bound Panel installs); only the main window reaches the app's
         # run_event_loop handler.
@@ -5981,6 +5998,13 @@ class WindowsBackend(Backend):
                 self._active_win.on_event(event)
             return
         return self._dispatch_main(event)
+
+    def _dispatch_later(self, window, event: Event) -> None:
+        if window is None:
+            self._dispatch(event)
+        elif not window._closed:
+            with self._window_scope(window):
+                self._dispatch(event)
 
     def _dispatch_main(self, event: Event) -> None:
         # Stamp activity and re-arm a parked roll ticker: a roll only starts while
