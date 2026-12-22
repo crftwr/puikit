@@ -774,6 +774,21 @@ def test_text_renders_in_fractional_height_pane():
     assert backend.snapshot()[9].startswith("status")
 
 
+def test_a_text_block_draws_its_row_in_a_pane_just_under_one_unit():
+    # A wrapping TextBlock beside a fixed-width label got a pane 0.9999999999999998
+    # units tall on Windows (crftwr/yorozu#3): its whole-unit height read 0, and
+    # the row was dropped rather than drawn and clipped.
+    from puikit import DrawContext, Rect
+    from puikit.widgets import TextBlock
+
+    backend = MemoryBackend(width=20, height=10, capabilities=PROFILE_GUI_DESKTOP)
+    block = TextBlock("heading", wrap=True)
+    block.draw(DrawContext(backend, Rect(0, 4, 20, 1 - 2e-16), PROFILE_GUI_DESKTOP))
+    assert backend.snapshot()[4].startswith("heading")
+    block.draw(DrawContext(backend, Rect(0, 6, 20, 0.0), PROFILE_GUI_DESKTOP))
+    assert not backend.snapshot()[6].strip(), "nothing in a pane with no height"
+
+
 def test_default_font_flows_proportionally_on_gui():
     # With no explicit font, GUI text uses the proportional UI font, not the
     # monospaced grid (docs/font_system.md §5). A proportional run is handed to

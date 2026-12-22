@@ -78,9 +78,13 @@ class TextBlock(SelectableText, Widget):
                 rows, pitch, ctx.panel, lambda t: ctx.measure_text(t, self.style)
             )
         theme = ctx.theme or DEFAULT_THEME
+        # The exact height, not ctx.height: that one is whole units, and a
+        # pane of 0.9999… units (rounding in a layout on a pixel backend) would
+        # read as 0 and drop its only row; the backend clips what overhangs.
+        _, height = ctx.size_units
         for row, line in enumerate(rows):
             y = row * pitch
-            if y >= ctx.height:
+            if y >= height:
                 break  # taller than the pane: clip the overflow at the edge
             if self.selectable:
                 self._draw_selected_row(ctx, row, line, y, self.style, theme)
