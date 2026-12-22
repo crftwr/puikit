@@ -2185,6 +2185,51 @@ def test_text_input_engages_the_scoped_window_not_the_main_one():
         backend.close()
 
 
+def test_what_the_ime_says_while_we_cancel_waits_for_the_frame(monkeypatch):
+    # Cancelling a composition makes the IME send WM_IME_* at once, from inside
+    # end_text_input - which Panel.render calls. Handled there, the window's
+    # render was a frame inside the frame, and the process ended
+    # (crftwr/yorozu#3, the palette closed mid-composition).
+    from puikit.backends import _win32_ime
+    from puikit.event import EventType
+    backend = WindowsBackend(width=40, height=12, title="puikit-mw-ime-cancel")
+    backend.open()
+    try:
+        win, _panel = _secondary(backend, 30, 5)
+        seen = []
+        win.on_event = lambda event: seen.append((event.type, backend._active_win))
+        monkeypatch.setattr(_win32_ime, "cancel_composition", lambda hwnd: (
+            backend._handle_ime_message(hwnd, _win32_ime.WM_IME_ENDCOMPOSITION, 0, 0)))
+        with backend._window_scope(win):
+            backend.begin_text_input()
+            backend.end_text_input()
+            assert seen == [], "not from inside the call"
+        backend._drain_main_thread_callbacks()
+        assert seen == [(EventType.IME_COMPOSITION, win)], "afterwards, in its window"
+    finally:
+        backend.close()
+
+
+def test_what_waits_for_a_window_that_closed_meanwhile_is_dropped(monkeypatch):
+    from puikit.backends import _win32_ime
+    backend = WindowsBackend(width=40, height=12, title="puikit-mw-ime-gone")
+    backend.open()
+    try:
+        win, _panel = _secondary(backend, 30, 5)
+        seen = []
+        win.on_event = seen.append
+        monkeypatch.setattr(_win32_ime, "cancel_composition", lambda hwnd: (
+            backend._handle_ime_message(hwnd, _win32_ime.WM_IME_ENDCOMPOSITION, 0, 0)))
+        with backend._window_scope(win):
+            backend.begin_text_input()
+            backend.end_text_input()
+        win.close()
+        backend._drain_main_thread_callbacks()
+        assert seen == []
+    finally:
+        backend.close()
+
+
 def test_closing_a_window_mid_text_input_releases_the_flag():
     backend = WindowsBackend(width=40, height=12, title="puikit-mw-ime-close")
     backend.open()
