@@ -108,7 +108,7 @@ from ..font import Font
 from ..image import aspect_extent
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
-from ..text import glyph_runs, word_bounds
+from ..text import glyph_runs, may_break_between, word_bounds
 from ..theme import DEFAULT_THEME, Theme, lift
 from ._input import EdgeAutoScroll, MultiClickTracker
 from ._scroll import search_scroll_offset
@@ -1696,23 +1696,6 @@ def _search_bg(surface: Color | None, current: bool, translucent: bool = False) 
     return _mix(surface or (30, 30, 38), _SEARCH_HUE, tint)
 
 
-# Line breaking for East Asian text, which has no spaces between words: a
-# break may fall between any two glyphs when either is wide (an ideograph, kana,
-# fullwidth punctuation), so a Japanese sentence wraps at the column edge
-# instead of moving to the next line as one huge "word". Kinsoku (the minimal
-# set): closing brackets and sentence punctuation never start a line, opening
-# brackets never end one.
-_NO_LINE_START = frozenset(
-    "、。，．・：；？！ー～ァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖ"
-    "）」』】〕〉》｝］〙〗〟’”,.:;?!)]}%"
-)
-_NO_LINE_END = frozenset("（「『【〔〈《｛［〘〖〝‘“([{")
-
-
-def _cjk_glyph(g: str) -> bool:
-    return bool(g) and ord(g[0]) >= 0x1100 and unicodedata.east_asian_width(g[0]) in ("W", "F")
-
-
 def _wrap_tokens(cells: list[Span]):
     """Split a cell list into ``(is_space, cells)`` tokens for the word wrap: a
     whitespace run, or a run of glyphs that must stay on one line. Latin words
@@ -1724,9 +1707,7 @@ def _wrap_tokens(cells: list[Span]):
         j = i + 1
         while j < n and cells[j][0].isspace() == is_space:
             if not is_space:
-                a, b = cells[j - 1][0], cells[j][0]
-                if ((_cjk_glyph(a) or _cjk_glyph(b))
-                        and b not in _NO_LINE_START and a not in _NO_LINE_END):
+                if may_break_between(cells[j - 1][0], cells[j][0]):
                     break
             j += 1
         yield is_space, cells[i:j]
