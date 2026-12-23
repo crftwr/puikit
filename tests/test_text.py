@@ -226,6 +226,30 @@ def test_wrap_text_wide_cjk_counts_two_columns():
     assert wrap_text("あいうえ", 4, _cols) == ["あい", "うえ"]
 
 
+def test_wrap_text_breaks_japanese_next_to_any_wide_glyph():
+    # A sentence after a number does not move to the next line whole: it
+    # breaks at the edge, beside the Latin word in it as well.
+    assert wrap_text("5. Excelで開いているブック", 16, _cols) == [
+        "5. Excelで開いて",
+        "いるブック",
+    ]
+
+
+def test_wrap_text_keeps_kinsoku():
+    # 。 and 」 never start a line, 「 never ends one: the glyph before them
+    # goes along to the next line instead.
+    assert wrap_text("あいう。えお", 6, _cols) == ["あい", "う。え", "お"]
+    assert wrap_text("あい「うえ", 6, _cols) == ["あい", "「うえ"]
+    assert wrap_text("Add to library」を押す", 15, _cols) == [
+        "Add to",
+        "library」を押す",
+    ]
+
+
+def test_wrap_text_keeps_latin_words_among_japanese_whole():
+    assert wrap_text("あいうlibrary", 10, _cols) == ["あいう", "library"]
+
+
 # --- proportional fonts ------------------------------------------------------------
 #
 # A real per-Style font is measured natively and divided by the base unit width
@@ -269,9 +293,9 @@ def test_wrap_text_japanese_breaks_between_glyphs():
 
 
 def test_wrap_text_mixed_japanese_and_latin():
-    # A Latin word and a Japanese run are distinct wrap units; the Latin word
-    # stays whole and the Japanese run breaks between its glyphs to fit.
-    assert wrap_text("Run これをテスト", 6, _cols) == ["Run", "これを", "テスト"]
+    # The Latin word stays whole; the Japanese run may break beside any of its
+    # glyphs, so it fills the line the word is on rather than starting a new one.
+    assert wrap_text("Run これをテスト", 6, _cols) == ["Run こ", "れをテ", "スト"]
 
 
 def test_wrap_text_japanese_keeps_combined_glyph_together():

@@ -384,13 +384,42 @@ def word_bounds(glyphs: list[str], index: int) -> tuple[int, int]:
     return (start, end)
 
 
+# Line breaking for East Asian text, which has no spaces between words: a
+# break may fall between any two glyphs when either is wide (an ideograph, kana,
+# fullwidth punctuation), so a Japanese sentence wraps at the column edge
+# instead of moving to the next line as one huge "word". Kinsoku (the minimal
+# set): closing brackets and sentence punctuation never start a line, opening
+# brackets never end one.
+_NO_LINE_START = frozenset(
+    "、。，．・：；？！ー～ァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖ"
+    "）」』】〕〉》｝］〙〗〟’”,.:;?!)]}%"
+)
+_NO_LINE_END = frozenset("（「『【〔〈《｛［〘〖〝‘“([{")
+
+
+def _cjk_glyph(g: str) -> bool:
+    return bool(g) and ord(g[0]) >= 0x1100 and unicodedata.east_asian_width(g[0]) in ("W", "F")
+
+
+def may_break_between(a: str, b: str) -> bool:
+    """Whether a word wrap may break between the non-space glyphs ``a`` and
+    ``b``: when either is wide (CJK), unless kinsoku forbids it — ``b`` may not
+    start a line or ``a`` may not end one. Latin letters next to each other stay
+    together, as one word."""
+    return ((_cjk_glyph(a) or _cjk_glyph(b))
+            and b[:1] not in _NO_LINE_START and a[-1:] not in _NO_LINE_END)
+
+
 def _tokenize(glyphs: list[str]) -> list[tuple[bool, list[str]]]:
-    """Group glyph runs into maximal whitespace and non-whitespace tokens, the
-    units a word wrap may break between. Each token is ``(is_space, glyphs)``."""
+    """Group glyph runs into the units a word wrap may break between: maximal
+    whitespace runs, and runs of other glyphs that must stay on one line (a
+    Latin word; a CJK glyph with what kinsoku keeps next to it). Each token is
+    ``(is_space, glyphs)``."""
     tokens: list[tuple[bool, list[str]]] = []
     for g in glyphs:
         space = g.isspace()
-        if tokens and tokens[-1][0] == space:
+        if tokens and tokens[-1][0] == space and (
+                space or not may_break_between(tokens[-1][1][-1], g)):
             tokens[-1][1].append(g)
         else:
             tokens.append((space, [g]))
@@ -459,7 +488,9 @@ def wrap_text(text: str, width: float, measure, *, word: bool = True) -> list[st
     it from its DrawContext/LayoutContext and the wrap never reads a font.
 
     ``word`` (default) keeps whole whitespace-separated words together, breaking
-    a word between glyphs only when it alone exceeds ``width``; ``word=False``
+    a word between glyphs only when it alone exceeds ``width``. East Asian text,
+    which has no spaces, may break next to any wide glyph, except where kinsoku
+    forbids it (see :func:`may_break_between`); ``word=False``
     breaks between glyphs regardless. Whitespace pushed to the start of a
     wrapped continuation line is dropped; leading indentation on the first line
     is kept. A blank line stays one (empty) segment."""

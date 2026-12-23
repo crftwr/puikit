@@ -46,6 +46,7 @@ from ..text import (
     char_width,
     display_width,
     glyph_runs,
+    may_break_between,
     truncate_to_width,
     word_bounds,
     wrap_text,
@@ -213,8 +214,9 @@ def wrap_columns(text: str, width: int, *, word: bool = True) -> list[str]:
     i, n = 0, len(glyphs)
     while i < n:
         space = glyphs[i].isspace()
-        j, tok_w = i, 0
-        while j < n and glyphs[j].isspace() == space:
+        j, tok_w = i + 1, widths[i]
+        while j < n and glyphs[j].isspace() == space and (
+                space or not may_break_between(glyphs[j - 1], glyphs[j])):
             tok_w += widths[j]
             j += 1
         if cur_w + tok_w <= width:
