@@ -69,6 +69,8 @@ from AppKit import (
     NSEventModifierFlagOption,
     NSEventModifierFlagShift,
     NSEventTypeApplicationDefined,
+    NSEventTypeRightMouseDown,
+    NSEventTypeRightMouseUp,
     NSEventTypeKeyDown,
     NSPasteboard,
     NSPasteboardTypeFileURL,
@@ -1682,6 +1684,18 @@ class _PuiKitWindowDelegate(NSObject):
             self.backend._on_live_resize(False)
 
 
+class _PuiKitTrayTarget(NSObject):
+    """The status item button's target while the app opens its own window
+    from it (set_tray's ``on_click``): AppKit then sends the click here
+    instead of opening a menu."""
+
+    backend = None
+
+    def clicked_(self, sender):
+        if self.backend is not None:
+            self.backend._tray_clicked()
+
+
 class _PuiKitAppDelegate(NSObject):
     """NSApp's delegate, installed while the app takes its own quit requests:
     ``terminate:`` — the Dock's Quit, logout, a ⌘Q bound by something other
@@ -2191,6 +2205,11 @@ class MacOSBackend(Backend):
         self._tray_responder = None   # retained menu responder
         self._tray_badge = None       # the badge dot's NSView, if shown
         self._tray_images = {}        # path -> NSImage, for set_tray_image frames
+        self._tray_on_click = None    # set_tray's on_click: the menu waits for a secondary click
+        self._tray_ns_menu = None     # that menu, kept off the item while on_click is set
+        self._tray_target = None      # the button's retained target then
+        self._tray_highlighted = False
+        self._tray_pill = None        # the NSView set_tray_highlighted draws behind it
         # When set, AppKit persists this window's frame (position + size) to the
         # user defaults under this name and restores it on the next launch — the
         # standard NSWindow frame-autosave feature. None keeps the default of
@@ -2498,7 +2517,8 @@ class MacOSBackend(Backend):
 
     def set_tray(self, title: str | None = None, menu: Any = None,
                  tooltip: str | None = None, image: str | None = None,
-                 badge: tuple[int, int, int] | None = None) -> None:
+                 badge: tuple[int, int, int] | None = None,
+                 on_click=None) -> None:
         from AppKit import (NSImageLeading, NSImageOnly, NSNoImage,
                             NSStatusBar, NSVariableStatusItemLength)
         if title is None and image is None:
@@ -2507,6 +2527,9 @@ class MacOSBackend(Backend):
                 self._status_item = None
                 self._tray_responder = None
                 self._tray_badge = None
+                self._tray_on_click = self._tray_ns_menu = None
+                self._tray_highlighted = False
+                self._tray_pill = None
             return
         if self._status_item is None:
             self._status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(
@@ -2528,7 +2551,93 @@ class MacOSBackend(Backend):
             from ._macos_menu import build_popup_menu
             ns_menu, responder = build_popup_menu(menu)
             self._tray_responder = responder  # NSMenuItem does not retain targets
-            self._status_item.setMenu_(ns_menu)
+            self._tray_ns_menu = ns_menu
+        self._tray_on_click = on_click
+        if on_click is None:
+            button.setTarget_(None)
+            button.setAction_(None)
+            self._status_item.setMenu_(self._tray_ns_menu)
+        else:
+            # A status item with a menu opens it on any click, before any
+            # action is sent; so the menu stays off the item and is put on it
+            # only for the secondary click that opens it (_tray_clicked).
+            self._status_item.setMenu_(None)
+            if self._tray_target is None:
+                self._tray_target = _PuiKitTrayTarget.alloc().init()
+                self._tray_target.backend = self
+            button.setTarget_(self._tray_target)
+            button.setAction_("clicked:")
+            # On the release, not the press: the button tracks the mouse
+            # from the press until it is let go, in a tracking loop where no
+            # ordinary timer fires; a menu opened from the press takes that
+            # release itself, and the button's loop then waits for the next
+            # click anywhere, with every timer of the app held up.
+            button.sendActionOn_(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)
+
+    def _tray_clicked(self) -> None:
+        """The status item was pressed while ``on_click`` is set: the menu on
+        a secondary click, otherwise the app's own window."""
+        event = NSApp.currentEvent()
+        secondary = event is not None and (
+            int(event.type()) in (int(NSEventTypeRightMouseDown), int(NSEventTypeRightMouseUp))
+            or bool(int(event.modifierFlags()) & int(NSEventModifierFlagControl)))
+        if secondary and self._tray_ns_menu is not None and self._status_item is not None:
+            # Tracked while performClick runs; taken off again afterwards so
+            # that the next primary click reaches the action.
+            self._status_item.setMenu_(self._tray_ns_menu)
+            self._status_item.button().performClick_(None)
+            self._status_item.setMenu_(None)
+            return
+        on_click = self._tray_on_click
+        if on_click is not None and not secondary:
+            try:
+                on_click()
+            except Exception:
+                logging.getLogger(__name__).exception("tray on_click failed")
+
+    def tray_frame_px(self):
+        if self._status_item is None:
+            return None
+        window = self._status_item.button().window()
+        flip_h = _flip_height()
+        if window is None or flip_h is None or not window.isVisible():
+            return None
+        f = window.frame()
+        return (float(f.origin.x), flip_h - float(f.origin.y) - float(f.size.height),
+                float(f.size.width), float(f.size.height))
+
+    def set_tray_highlighted(self, highlighted: bool) -> None:
+        """A pill behind the item, as the system draws one while an item's
+        menu is open. ``highlight:`` shows nothing on a status bar button
+        since macOS 26 (measured), and drew a look of its own before that,
+        so the pill is drawn here on every version alike."""
+        from AppKit import NSColor, NSMakeRect, NSView, NSWindowBelow
+        self._tray_highlighted = bool(highlighted)
+        if self._status_item is None:
+            return
+        button = self._status_item.button()
+        if not highlighted:
+            if self._tray_pill is not None:
+                self._tray_pill.removeFromSuperview()
+                self._tray_pill = None
+            return
+        if self._tray_pill is None:
+            bounds = button.bounds()
+            pill = NSView.alloc().initWithFrame_(NSMakeRect(
+                0, 0, bounds.size.width, bounds.size.height))
+            pill.setWantsLayer_(True)
+            pill.layer().setCornerRadius_(min(bounds.size.height, bounds.size.width) / 2)
+            pill.setAutoresizingMask_(2 | 16)  # as wide and high as the button
+            button.addSubview_positioned_relativeTo_(pill, NSWindowBelow, None)
+            self._tray_pill = pill
+        # The menu bar's ink, faint: light on a dark bar and dark on a light
+        # one. A CGColor is fixed when it is made, so it is made in the
+        # button's appearance, each time the pill is shown.
+        made = []
+        button.effectiveAppearance().performAsCurrentDrawingAppearance_(
+            lambda: made.append(NSColor.labelColor().colorWithAlphaComponent_(0.2).CGColor()))
+        if made:
+            self._tray_pill.layer().setBackgroundColor_(made[0])
 
     def post_notification(self, title: str, text: str = "", on_click=None) -> bool:
         center = self._notification_center()

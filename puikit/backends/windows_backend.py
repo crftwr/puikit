@@ -1395,6 +1395,7 @@ class WindowsBackend(Backend):
         self._tray_menu = None
         self._tray_hicon = 0  # HICON loaded from set_tray(image=…); ours to destroy
         self._tray_badge = None  # the badge color, re-drawn on each image swap
+        self._tray_on_click = None  # set_tray's on_click: a left click calls it
         # Windows has no built-in analogue of AppKit's NSWindow frame-autosave,
         # so this is emulated with a registry value under this name: the frame
         # is restored from it on open() and written back to it in close().
@@ -5374,13 +5375,16 @@ class WindowsBackend(Backend):
 
     def set_tray(self, title: str | None = None, menu: Any = None,
                  tooltip: str | None = None, image: str | None = None,
-                 badge: tuple[int, int, int] | None = None) -> None:
+                 badge: tuple[int, int, int] | None = None,
+                 on_click=None) -> None:
         """System tray icon (Shell_NotifyIconW). ``image`` is a path to a
         ``.ico``, loaded at the small-icon metric; without it (or when loading
         fails) the icon is the host exe's embedded icon (same as the window
         class). ``title`` is used as the tooltip fallback since a text glyph
-        cannot be a tray icon on Windows. Left or right click opens ``menu``.
-        Passing neither ``title`` nor ``image`` removes."""
+        cannot be a tray icon on Windows. Left or right click opens ``menu``;
+        with ``on_click``, a left click calls it and the right click opens
+        ``menu``. Passing neither ``title`` nor ``image`` removes."""
+        self._tray_on_click = on_click
         data = native.NOTIFYICONDATAW()
         data.cbSize = ctypes.sizeof(native.NOTIFYICONDATAW)
         data.hWnd = self._hwnd
@@ -5390,6 +5394,7 @@ class WindowsBackend(Backend):
                 native.shell32.Shell_NotifyIconW(native.NIM_DELETE, ctypes.byref(data))
                 self._tray_installed = False
                 self._tray_menu = None
+            self._tray_on_click = None
             self._destroy_tray_icon()
             return
         h_file_icon = _load_icon_file(image) if image is not None else 0
@@ -5439,6 +5444,29 @@ class WindowsBackend(Backend):
         data.dwInfoFlags = native.NIIF_INFO
         return bool(native.shell32.Shell_NotifyIconW(
             native.NIM_MODIFY, ctypes.byref(data)))
+
+    def tray_frame_px(self):
+        """Shell_NotifyIconGetRect, in virtual-screen pixels. An icon in the
+        overflow area, while that is closed, has no place on any screen and
+        gives None, as does a failure."""
+        if not self._tray_installed:
+            return None
+        ident = native.NOTIFYICONIDENTIFIER()
+        ident.cbSize = ctypes.sizeof(native.NOTIFYICONIDENTIFIER)
+        ident.hWnd = self._hwnd
+        ident.uID = _TRAY_ICON_ID
+        rect = wintypes.RECT()
+        if native.shell32.Shell_NotifyIconGetRect(ctypes.byref(ident), ctypes.byref(rect)) != 0:
+            return None
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        if width <= 0 or height <= 0:
+            return None
+        frame = (float(rect.left), float(rect.top), float(width), float(height))
+        cx, cy = frame[0] + width / 2, frame[1] + height / 2
+        if not any(x <= cx < x + w and y <= cy < y + h
+                   for (x, y, w, h), _ in self.screen_frames()):
+            return None
+        return frame
 
     def set_tray_image(self, image: str | None) -> None:
         """Swap the icon alone (NIM_MODIFY with NIF_ICON): the menu and the
@@ -6375,7 +6403,14 @@ class WindowsBackend(Backend):
                 if on_click is not None:
                     on_click()
                 return 0
-            # Left or right click on the tray icon opens the tray menu.
+            # A left click calls on_click when there is one; otherwise left
+            # or right click on the tray icon opens the tray menu.
+            if lparam == native.WM_LBUTTONUP and self._tray_on_click is not None:
+                try:
+                    self._tray_on_click()
+                except Exception:
+                    logging.getLogger(__name__).exception("tray on_click failed")
+                return 0
             if lparam in (native.WM_LBUTTONUP, native.WM_RBUTTONUP) \
                     and self._tray_menu is not None:
                 pt = wintypes.POINT()

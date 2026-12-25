@@ -16,9 +16,9 @@ def test_base_signature_is_additive():
     # extend the end with a None default, per the additive API policy.
     sig = inspect.signature(Backend.set_tray)
     assert list(sig.parameters) == ["self", "title", "menu", "tooltip", "image",
-                                    "badge"]
+                                    "badge", "on_click"]
     assert all(sig.parameters[name].default is None
-               for name in ("title", "menu", "tooltip", "image", "badge"))
+               for name in ("title", "menu", "tooltip", "image", "badge", "on_click"))
 
 
 def test_base_raises_capability_not_supported():
@@ -88,3 +88,32 @@ def test_post_notification_is_a_base_no_op_reporting_nothing_was_posted():
     assert list(sig.parameters) == ["self", "title", "text", "on_click"]
     assert sig.parameters["text"].default == ""
     assert sig.parameters["on_click"].default is None
+
+
+def test_tray_frame_and_highlight_are_base_no_ops():
+    """Additive: a backend without a tray answers None and ignores the look."""
+    assert Backend.tray_frame_px(None) is None
+    assert Backend.set_tray_highlighted(None, True) is None
+
+
+def test_memory_backend_click_calls_on_click():
+    backend = MemoryBackend(width=20, height=5)
+    clicks = []
+    assert not backend.click_tray()  # no item
+    backend.set_tray(image="/x/a.png", on_click=lambda: clicks.append(1))
+    assert backend.click_tray()
+    backend.set_tray(image="/x/a.png")  # each call states it afresh
+    assert not backend.click_tray()
+    assert clicks == [1]
+
+
+def test_memory_backend_tray_frame_only_with_an_item():
+    backend = MemoryBackend(width=20, height=5)
+    backend.tray_frame = (100.0, 0.0, 24.0, 24.0)
+    assert backend.tray_frame_px() is None
+    backend.set_tray(image="/x/a.png")
+    assert backend.tray_frame_px() == (100.0, 0.0, 24.0, 24.0)
+    backend.set_tray_highlighted(True)
+    assert backend.tray_highlighted
+    backend.set_tray()  # removed
+    assert backend.tray_frame_px() is None and not backend.tray_highlighted
