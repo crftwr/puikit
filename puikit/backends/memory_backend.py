@@ -239,6 +239,7 @@ class MemoryBackend(Backend):
         self.tray_badges = []   # set_tray(badge=...) per call, in order
         self.tray_images = []   # set_tray_image(...) per call, in order
         self.tray_on_click = None  # the last set_tray's on_click; click_tray() calls it
+        self.tray_on_menu = None   # its on_menu; open_tray_menu() calls it
         self.tray_frame = None     # what tray_frame_px() answers while there is an item
         self.tray_highlighted = False
         self.shared: list[tuple[list[str], Any]] = []  # (paths, anchor) per share_files
@@ -357,12 +358,13 @@ class MemoryBackend(Backend):
         self.tray_images.append(image)
 
     def set_tray(self, title=None, menu=None, tooltip=None, image=None,
-                 badge=None, on_click=None) -> None:
+                 badge=None, on_click=None, on_menu=None) -> None:
         # Kept apart from tray_calls, whose 4-tuples callers already unpack.
         self.tray_calls.append((title, menu, tooltip, image))
         self.tray_badges.append(badge)
         removed = title is None and image is None
         self.tray_on_click = None if removed else on_click
+        self.tray_on_menu = None if removed or on_click is None else on_menu
         if removed:
             self.tray_highlighted = False
 
@@ -373,6 +375,13 @@ class MemoryBackend(Backend):
             return False
         self.tray_on_click()
         return True
+
+    def open_tray_menu(self):
+        """A secondary click on the tray item, as a test sends it: on_menu
+        runs, and the menu it opens is returned."""
+        if self.tray_on_menu is not None:
+            self.tray_on_menu()
+        return self.tray_calls[-1][1] if self.tray_calls else None
 
     def tray_frame_px(self):
         has_item = bool(self.tray_calls) and any(

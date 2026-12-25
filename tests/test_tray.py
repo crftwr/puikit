@@ -16,9 +16,10 @@ def test_base_signature_is_additive():
     # extend the end with a None default, per the additive API policy.
     sig = inspect.signature(Backend.set_tray)
     assert list(sig.parameters) == ["self", "title", "menu", "tooltip", "image",
-                                    "badge", "on_click"]
+                                    "badge", "on_click", "on_menu"]
     assert all(sig.parameters[name].default is None
-               for name in ("title", "menu", "tooltip", "image", "badge", "on_click"))
+               for name in ("title", "menu", "tooltip", "image", "badge", "on_click",
+                            "on_menu"))
 
 
 def test_base_raises_capability_not_supported():
@@ -117,3 +118,14 @@ def test_memory_backend_tray_frame_only_with_an_item():
     assert backend.tray_highlighted
     backend.set_tray()  # removed
     assert backend.tray_frame_px() is None and not backend.tray_highlighted
+
+
+def test_memory_backend_calls_on_menu_before_the_menu_only_with_on_click():
+    backend = MemoryBackend(width=20, height=5)
+    called = []
+    backend.set_tray(image="/x/a.png", menu="M", on_click=lambda: None,
+                     on_menu=lambda: called.append(1))
+    assert backend.open_tray_menu() == "M" and called == [1]
+    backend.set_tray(image="/x/a.png", menu="M", on_menu=lambda: called.append(2))
+    backend.open_tray_menu()
+    assert called == [1], "without on_click any click opens the menu, as before"

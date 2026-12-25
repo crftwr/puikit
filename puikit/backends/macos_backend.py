@@ -2206,6 +2206,7 @@ class MacOSBackend(Backend):
         self._tray_badge = None       # the badge dot's NSView, if shown
         self._tray_images = {}        # path -> NSImage, for set_tray_image frames
         self._tray_on_click = None    # set_tray's on_click: the menu waits for a secondary click
+        self._tray_on_menu = None     # set_tray's on_menu: called before that menu opens
         self._tray_ns_menu = None     # that menu, kept off the item while on_click is set
         self._tray_target = None      # the button's retained target then
         self._tray_highlighted = False
@@ -2518,7 +2519,7 @@ class MacOSBackend(Backend):
     def set_tray(self, title: str | None = None, menu: Any = None,
                  tooltip: str | None = None, image: str | None = None,
                  badge: tuple[int, int, int] | None = None,
-                 on_click=None) -> None:
+                 on_click=None, on_menu=None) -> None:
         from AppKit import (NSImageLeading, NSImageOnly, NSNoImage,
                             NSStatusBar, NSVariableStatusItemLength)
         if title is None and image is None:
@@ -2553,6 +2554,7 @@ class MacOSBackend(Backend):
             self._tray_responder = responder  # NSMenuItem does not retain targets
             self._tray_ns_menu = ns_menu
         self._tray_on_click = on_click
+        self._tray_on_menu = on_menu if on_click is not None else None
         if on_click is None:
             button.setTarget_(None)
             button.setAction_(None)
@@ -2582,6 +2584,11 @@ class MacOSBackend(Backend):
             int(event.type()) in (int(NSEventTypeRightMouseDown), int(NSEventTypeRightMouseUp))
             or bool(int(event.modifierFlags()) & int(NSEventModifierFlagControl)))
         if secondary and self._tray_ns_menu is not None and self._status_item is not None:
+            if self._tray_on_menu is not None:
+                try:
+                    self._tray_on_menu()
+                except Exception:
+                    logging.getLogger(__name__).exception("tray on_menu failed")
             # Tracked while performClick runs; taken off again afterwards so
             # that the next primary click reaches the action.
             self._status_item.setMenu_(self._tray_ns_menu)

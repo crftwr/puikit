@@ -1484,7 +1484,8 @@ class Backend(ABC):
     def set_tray(self, title: str | None = None, menu: Any = None,
                  tooltip: str | None = None, image: str | None = None,
                  badge: tuple[int, int, int] | None = None,
-                 on_click: Callable[[], None] | None = None) -> None:
+                 on_click: Callable[[], None] | None = None,
+                 on_menu: Callable[[], None] | None = None) -> None:
         """System tray icon / macOS menu bar extra (capability "system_tray").
         ``title`` is short text/emoji shown in the bar. ``image`` is a path to
         an icon file shown instead of the text; formats are per-OS (the caller
@@ -1510,7 +1511,11 @@ class Backend(ABC):
         primary click calls it on the main thread, and ``menu`` opens on a
         secondary click (right click, or Control-click on macOS). Without it
         any click opens ``menu``, as before. Each call states it afresh;
-        ``tray_frame_px`` says where to put such a window."""
+        ``tray_frame_px`` says where to put such a window. ``on_menu``, with
+        ``on_click``, is called just before that menu opens, for the app to
+        put its window away first, as a popover goes when its item's menu is
+        opened. It has to do that at once: while the menu is open, macOS runs
+        no ordinary timer, so an animation would wait for the menu."""
         raise CapabilityNotSupported("system_tray")
 
     def tray_frame_px(self) -> tuple[float, float, float, float] | None:
