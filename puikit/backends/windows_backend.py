@@ -1148,9 +1148,31 @@ class _ICONINFO(ctypes.Structure):
                 ("hbmColor", ctypes.c_void_p)]
 
 
+def _blend_disc(pixels, size: int, cx: float, cy: float, radius: float,
+                color: tuple[int, int, int]) -> None:
+    """A filled disc over straight-alpha BGRA ``pixels``, its edge a one-pixel
+    ramp of coverage from each pixel centre's distance: the anti-aliasing."""
+    red, green, blue = color
+    for y in range(size):
+        for x in range(size):
+            distance = ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2) ** 0.5
+            cover = min(1.0, max(0.0, radius + 0.5 - distance))
+            if cover <= 0:
+                continue
+            i = (y * size + x) * 4
+            under_a = pixels[i + 3] / 255
+            out_a = cover + under_a * (1 - cover)
+            for c, value in ((0, blue), (1, green), (2, red)):
+                pixels[i + c] = int(round(
+                    (value * cover + pixels[i + c] * under_a * (1 - cover))
+                    / out_a)) if out_a else 0
+            pixels[i + 3] = int(round(out_a * 255))
+
+
 def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
     """A copy of ``h_icon`` at the small-icon metric with a filled dot in
-    ``color`` at its top-right corner; 0 on failure. The caller owns the
+    ``color``, ringed in a darker shade of it, at the middle of its right
+    edge; 0 on failure. The caller owns the
     returned handle (DestroyIcon).
 
     Drawn into a 32-bit DIB with straight alpha, which is the form
@@ -1196,25 +1218,14 @@ def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
         g.SelectObject(hdc, previous)
 
         pixels = (ctypes.c_ubyte * (size * size * 4)).from_address(bits.value)
-        radius = max(2.5, size * 0.2)
-        cx, cy = size - radius - 0.5, radius + 0.5
-        red, green, blue = color
-        for y in range(size):
-            for x in range(size):
-                # Coverage of this pixel by the dot, from the distance of its
-                # centre to the edge: a one-pixel ramp is the anti-aliasing.
-                distance = ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2) ** 0.5
-                cover = min(1.0, max(0.0, radius + 0.5 - distance))
-                if cover <= 0:
-                    continue
-                i = (y * size + x) * 4
-                under_a = pixels[i + 3] / 255
-                out_a = cover + under_a * (1 - cover)
-                for c, value in ((0, blue), (1, green), (2, red)):
-                    pixels[i + c] = int(round(
-                        (value * cover + pixels[i + c] * under_a * (1 - cover))
-                        / out_a)) if out_a else 0
-                pixels[i + 3] = int(round(out_a * 255))
+        # Ringed in a darker shade of itself, as on macOS: a coloured dot
+        # alone was lost on a background of about its colour. At the right,
+        # halfway down: a tray icon is square, so that is its right edge.
+        radius = max(4.0, size * 0.28)
+        ring = max(1.0, size * 0.08)
+        cx, cy = size - radius, size / 2
+        _blend_disc(pixels, size, cx, cy, radius, tuple(round(c * 0.55) for c in color))
+        _blend_disc(pixels, size, cx, cy, radius - ring, color)
 
         mask = g.CreateBitmap(size, size, 1, 1, None)
         icon_info = _ICONINFO(1, 0, 0, mask, color_bitmap)

@@ -1897,9 +1897,24 @@ def _tray_image_is_template(path: str) -> bool:
     return stem.endswith("Template")
 
 
-#: The tray badge dot's diameter, in points: visible on a 22 pt menu bar
-#: without covering the icon it marks.
-_TRAY_BADGE_SIZE = 6.0
+#: The tray badge dot's diameter, in points, its ring included. A coloured
+#: dot alone was lost on a wallpaper of about its colour, so it is ringed in a
+#: darker shade of itself: that reads on light, dark and coloured bars alike,
+#: and as one thing with the dot (a ring in the icon's ink read as the icon
+#: changing its shape).
+_TRAY_BADGE_SIZE = 9.0
+_TRAY_BADGE_RING = 1.5
+_TRAY_BADGE_SHADE = 0.55
+
+
+def _tray_ink(button, alpha: float):
+    """The menu bar's ink as a CGColor, for the button's appearance now. A
+    CGColor is fixed when it is made, so it is made in that appearance."""
+    from AppKit import NSColor
+    made = []
+    button.effectiveAppearance().performAsCurrentDrawingAppearance_(
+        lambda: made.append(NSColor.labelColor().colorWithAlphaComponent_(alpha).CGColor()))
+    return made[0] if made else None
 
 
 def _load_tray_image(path: str):
@@ -2643,11 +2658,9 @@ class MacOSBackend(Backend):
         # The menu bar's ink, faint: light on a dark bar and dark on a light
         # one. A CGColor is fixed when it is made, so it is made in the
         # button's appearance, each time the pill is shown.
-        made = []
-        button.effectiveAppearance().performAsCurrentDrawingAppearance_(
-            lambda: made.append(NSColor.labelColor().colorWithAlphaComponent_(0.2).CGColor()))
-        if made:
-            self._tray_pill.layer().setBackgroundColor_(made[0])
+        ink = _tray_ink(button, 0.2)
+        if ink is not None:
+            self._tray_pill.layer().setBackgroundColor_(ink)
 
     def post_notification(self, title: str, text: str = "", on_click=None) -> bool:
         center = self._notification_center()
@@ -2743,25 +2756,30 @@ class MacOSBackend(Backend):
         if self._tray_badge is None:
             bounds = button.bounds()
             size = _TRAY_BADGE_SIZE
-            # The status bar button is flipped (y grows down) - measured: a
-            # dot placed by unflipped arithmetic landed bottom-right - so the
-            # top margin is the small y there, and the large one otherwise.
-            flipped = bool(button.isFlipped())
-            top = 2 if flipped else bounds.size.height - size - 2
-            view = NSView.alloc().initWithFrame_(NSMakeRect(
-                bounds.size.width - size - 1, top, size, size))
+            # At the right of the image, halfway down: an app leaves room
+            # for it there in a wide image, so that the dot covers nothing of
+            # what the image draws and the item keeps its width.
+            image = button.image()
+            iw = image.size().width if image is not None else 0
+            right = (bounds.size.width + iw) / 2 if iw else bounds.size.width
+            left = min(right - size, bounds.size.width - size)
+            top = (bounds.size.height - size) / 2
+            view = NSView.alloc().initWithFrame_(NSMakeRect(left, top, size, size))
             view.setWantsLayer_(True)
             view.layer().setCornerRadius_(size / 2)
-            # Pinned to the top-right as the button grows or shrinks:
-            # NSViewMinXMargin, plus the margin below the dot - MaxY when the
-            # view is flipped, MinY when it is not.
-            view.setAutoresizingMask_(1 | (32 if flipped else 8))
+            view.layer().setBorderWidth_(_TRAY_BADGE_RING)
+            # Kept at the right edge and halfway down as the button resizes:
+            # NSViewMinXMargin, NSViewMinYMargin and NSViewMaxYMargin.
+            view.setAutoresizingMask_(1 | 8 | 32)
             button.addSubview_(view)
             self._tray_badge = view
         r, g, b = color
-        self._tray_badge.layer().setBackgroundColor_(
-            NSColor.colorWithSRGBRed_green_blue_alpha_(
-                r / 255, g / 255, b / 255, 1.0).CGColor())
+        layer = self._tray_badge.layer()
+        layer.setBackgroundColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(
+            r / 255, g / 255, b / 255, 1.0).CGColor())
+        k = _TRAY_BADGE_SHADE
+        layer.setBorderColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(
+            r * k / 255, g * k / 255, b * k / 255, 1.0).CGColor())
 
     def _show_main_window(self) -> None:
         if self._window is not None:
