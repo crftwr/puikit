@@ -86,6 +86,7 @@ class _MemoryWindowHandle(WindowHandle):
         self.width = width
         self.height = height
         self.title = title
+        self.opacity = 1.0       # set_opacity
         self.window_style = style if style is not None else WindowStyle()
         self.visible = True
         self.active = True  # tests model "shown but not taking keys" with this
@@ -119,6 +120,9 @@ class _MemoryWindowHandle(WindowHandle):
 
     def set_title(self, title: str) -> None:
         self.title = title
+
+    def set_opacity(self, opacity: float) -> None:
+        self.opacity = min(1.0, max(0.0, float(opacity)))
 
     def frame_px(self) -> tuple[float, float, float, float] | None:
         return (self.x, self.y, float(self.width), float(self.height))

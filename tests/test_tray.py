@@ -129,3 +129,15 @@ def test_memory_backend_calls_on_menu_before_the_menu_only_with_on_click():
     backend.set_tray(image="/x/a.png", menu="M", on_menu=lambda: called.append(2))
     backend.open_tray_menu()
     assert called == [1], "without on_click any click opens the menu, as before"
+
+
+def test_window_opacity_is_a_base_no_op_and_recorded_in_memory():
+    from puikit.backend import WindowHandle
+    assert WindowHandle.set_opacity(None, 0.5) is None
+    backend = MemoryBackend(width=20, height=5)
+    window = backend.create_window(10, 4)
+    assert window.opacity == 1.0
+    window.set_opacity(1.7)
+    assert window.opacity == 1.0
+    window.set_opacity(0.25)
+    assert window.opacity == 0.25

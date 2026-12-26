@@ -379,6 +379,11 @@ class WindowHandle:
         somewhere else. The eye catches it as the opposite edge twitching
         with every step of the drag."""
 
+    def set_opacity(self, opacity: float) -> None:
+        """How opaque the whole window is, 0.0 to 1.0, for fading it in and
+        out as a macOS popover or menu does. A no-op where the backend cannot
+        (the base, Windows): there the window simply shows and hides."""
+
     @property
     def corner_radius_px(self) -> float:
         """The radius the platform clips this window's corners to, in the

@@ -1785,6 +1785,9 @@ class MacWindowHandle(WindowHandle):
     def set_title(self, title: str) -> None:
         self.nswindow.setTitle_(title)
 
+    def set_opacity(self, opacity: float) -> None:
+        self.nswindow.setAlphaValue_(min(1.0, max(0.0, float(opacity))))
+
     def frame_px(self) -> tuple[float, float, float, float] | None:
         flip_h = _flip_height()
         if flip_h is None:
