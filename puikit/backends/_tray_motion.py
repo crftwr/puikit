@@ -17,9 +17,11 @@ import math
 BLINK = 1.6
 BLINK_UP = 0.15
 BLINK_FAINT = 0.3
-#: One sweep of the busy bar's stroke from end to end, and its share of the bar.
+#: One sweep of the busy bar's stroke from end to end, its share of the bar,
+#: and the bar's share of the icon's width (14 of macOS's 18 pt).
 SWEEP = 0.9
 STROKE = 0.35
+BAR = 0.75
 #: How often the icon is drawn again while it moves.
 FPS = 15
 
@@ -57,12 +59,12 @@ def mix(color, ink, k: float = 0.5) -> tuple[int, int, int]:
 
 def layout(size: int, badge: bool, busy: bool) -> tuple[int, int, int, int]:
     """Where the icon itself goes, ``(x, y, side, bar_height)``: smaller on a
-    badge's backing, and higher with room under it for the busy bar."""
+    badge's backing when it is no template (an app's own icon fills its
+    square), and never for the busy bar, which goes over its foot on the
+    last rows, as on a macOS menu bar too low for room under the image."""
     inset = max(1, round(size * 0.125)) if badge else 0
     bar = max(2, round(size * 0.125)) if busy else 0
-    room = size - 2 * inset
-    side = room - (bar + 1 if busy else 0)
-    return (size - side) // 2, inset, side, bar
+    return inset, inset, size - 2 * inset, bar
 
 
 def _over(pixels, i: int, color, cover: float) -> None:
@@ -107,6 +109,13 @@ def back_with(pixels, size: int, color, opacity: float = 1.0) -> None:
                    rounded_cover(x + 0.5, y + 0.5, size, radius) * opacity)
 
 
+def ink_in(pixels, size: int, ink) -> None:
+    """Every pixel in ``ink``, its alpha kept: a template icon is a shape."""
+    for i in range(0, size * size * 4, 4):
+        if pixels[i + 3]:
+            pixels[i], pixels[i + 1], pixels[i + 2] = ink[2], ink[1], ink[0]
+
+
 def _span(pixels, size: int, x0: float, x1: float, y0: int, h: int, color, alpha: float) -> None:
     """A bar from x0 to x1 (fractions of a pixel blended at its ends), rows
     y0 to y0 + h, over the pixels."""
@@ -117,8 +126,10 @@ def _span(pixels, size: int, x0: float, x1: float, y0: int, h: int, color, alpha
 
 
 def busy_bar(pixels, size: int, x: int, y: int, width: int, h: int, ink, at: float) -> None:
-    """The busy bar under the icon: a faint track in ``ink`` the icon's
-    width, a stroke of it ``at`` (0 to 1) along."""
+    """The busy bar on the icon's last rows: a faint track in ``ink``, BAR of
+    the icon's ``width`` in its middle, a stroke of it ``at`` (0 to 1) along."""
+    track = round(width * BAR)
+    x, width = x + (width - track) / 2, track
     _span(pixels, size, x, x + width, y, h, ink, 0.35)
     stroke = width * STROKE
     left = x + (width - stroke) * at

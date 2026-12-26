@@ -30,13 +30,12 @@ def test_the_stroke_goes_to_the_end_and_back():
     assert m.sweep_at(m.SWEEP / 2) == pytest.approx(0.5)
 
 
-def test_the_icon_makes_room_for_the_backing_and_the_bar():
+def test_the_icon_keeps_its_size_for_the_bar():
     assert motion.layout(16, False, False) == (0, 0, 16, 0)
+    assert motion.layout(16, False, True) == (0, 0, 16, 2), "over its foot, not smaller"
     x, y, side, bar = motion.layout(16, True, False)
-    assert (x, y) == (2, 2) and side == 12 and bar == 0
-    x, y, side, bar = motion.layout(16, True, True)
-    assert y + side + 1 + bar <= 16 - 2, "the bar inside the backing"
-    assert x == (16 - side) // 2, "the icon stays in the middle"
+    assert (x, y) == (2, 2) and side == 12 and bar == 0, "an app icon on a backing"
+    assert motion.layout(16, True, True)[2] == side
 
 
 def _pixels(size):
@@ -59,8 +58,18 @@ def test_the_backing_is_as_strong_as_the_pulse_says():
 def test_the_bar_has_its_stroke_where_it_says():
     size = 16
     left, right = _pixels(size), _pixels(size)
-    motion.busy_bar(left, size, 2, 13, 12, 2, (255, 255, 255), 0.0)
-    motion.busy_bar(right, size, 2, 13, 12, 2, (255, 255, 255), 1.0)
-    assert _alpha(left, size, 2, 13) == 255 and _alpha(left, size, 13, 13) < 128
-    assert _alpha(right, size, 13, 13) == 255 and _alpha(right, size, 2, 13) < 128
+    motion.busy_bar(left, size, 0, 14, 16, 2, (255, 255, 255), 0.0)
+    motion.busy_bar(right, size, 0, 14, 16, 2, (255, 255, 255), 1.0)
+    assert _alpha(left, size, 2, 14) == 255 and _alpha(left, size, 13, 14) < 128
+    assert _alpha(right, size, 13, 14) == 255 and _alpha(right, size, 2, 14) < 128
+    assert _alpha(left, size, 0, 14) == 0 and _alpha(left, size, 15, 14) == 0, "in the middle"
     assert _alpha(left, size, 8, 10) == 0, "nothing above the bar"
+
+
+def test_a_template_is_drawn_in_the_ink_its_shape_kept():
+    size = 4
+    pixels = _pixels(size)
+    pixels[3], pixels[7] = 255, 100       # two pixels of shape, black
+    motion.ink_in(pixels, size, (255, 255, 255))
+    assert list(pixels[0:8]) == [255, 255, 255, 255, 255, 255, 255, 100]
+    assert list(pixels[8:12]) == [0, 0, 0, 0], "nothing where there is no shape"

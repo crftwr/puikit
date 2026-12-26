@@ -1166,13 +1166,15 @@ def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
 
 
 def _tray_icon(h_icon: int, badge: tuple[int, int, int] | None = None,
-               opacity: float = 1.0, busy_at: float | None = None) -> int:
+               opacity: float = 1.0, busy_at: float | None = None,
+               template: bool = False) -> int:
     """A copy of ``h_icon`` at the small-icon metric, with what macOS puts
     round its status item drawn in: a rounded square in ``badge`` halfway to
-    the taskbar's ink under it at ``opacity`` (the icon a little smaller, the
-    colour round it), and with ``busy_at`` (0 to 1) the busy bar under it, its
-    stroke that far along. 0 on failure. The caller owns the returned handle
-    (DestroyIcon).
+    the taskbar's ink under it at ``opacity``, and with ``busy_at`` (0 to 1)
+    the busy bar under it, its stroke that far along. A ``template`` icon is
+    a shape only, as on macOS: it is drawn in the taskbar's ink, whole on the
+    backing; any other is drawn a little smaller, the colour round it. 0 on
+    failure. The caller owns the returned handle (DestroyIcon).
 
     Drawn into a 32-bit DIB with straight alpha, which is the form
     CreateIconIndirect takes for an alpha icon: the icon first (DrawIconEx
@@ -1214,7 +1216,8 @@ def _tray_icon(h_icon: int, badge: tuple[int, int, int] | None = None,
         if not color_bitmap:
             return 0
         previous = g.SelectObject(hdc, color_bitmap)
-        x, y, side, bar = _tray_motion.layout(size, badge is not None, busy_at is not None)
+        x, y, side, bar = _tray_motion.layout(
+            size, badge is not None and not template, busy_at is not None)
         u.DrawIconEx(hdc, x, y, h_icon, side, side, 0, None, DI_NORMAL)
         g.SelectObject(hdc, previous)
 
@@ -1222,8 +1225,10 @@ def _tray_icon(h_icon: int, badge: tuple[int, int, int] | None = None,
         # Halfway to the taskbar's ink, as on macOS: it stands apart from the
         # taskbar the way its text does.
         ink = _taskbar_ink()
+        if template:
+            _tray_motion.ink_in(pixels, size, ink)
         if busy_at is not None:
-            _tray_motion.busy_bar(pixels, size, x, y + side + 1, side, bar, ink, busy_at)
+            _tray_motion.busy_bar(pixels, size, x, y + side - bar, side, bar, ink, busy_at)
         if badge is not None:
             _tray_motion.back_with(pixels, size, _tray_motion.mix(badge, ink), opacity)
 
@@ -5396,7 +5401,8 @@ class WindowsBackend(Backend):
         """System tray icon (Shell_NotifyIconW). ``image`` is a path to a
         ``.ico``, loaded at the small-icon metric; without it (or when loading
         fails) the icon is the host exe's embedded icon (same as the window
-        class). ``title`` is used as the tooltip fallback since a text glyph
+        class). One named ``…Template.ico`` is a shape drawn in the taskbar's
+        text colour, as a template image is on macOS. ``title`` is used as the tooltip fallback since a text glyph
         cannot be a tray icon on Windows. Left or right click opens ``menu``;
         with ``on_click``, a left click calls it and the right click opens
         ``menu``, after ``on_menu``. Passing neither ``title`` nor ``image``
@@ -5444,13 +5450,17 @@ class WindowsBackend(Backend):
         h_icon, h_icon_sm = _load_app_icons()
         base = h_file_icon or h_icon_sm or h_icon
         badge = self._tray_badge
-        if badge is None and not self._tray_busy:
+        # "…Template" names a shape to draw in the taskbar's ink, as macOS
+        # does for a status item's template image.
+        template = bool(h_file_icon) and os.path.splitext(
+            os.path.basename(image))[0].endswith("Template")
+        if badge is None and not self._tray_busy and not template:
             return base, h_file_icon
         now = time.monotonic()
         opacity = _tray_motion.pulse_at(now) if self._tray_blinking else 1.0
         busy_at = _tray_motion.sweep_at(now) if self._tray_busy else None
         # A new icon with it drawn in, owned like a loaded file icon.
-        drawn = _tray_icon(base, badge, opacity, busy_at)
+        drawn = _tray_icon(base, badge, opacity, busy_at, template)
         if not drawn:
             return base, h_file_icon
         if h_file_icon:
