@@ -42,7 +42,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from . import _screen_mark, _shader_graph, _win32_dragdrop, _win32_ime
+from . import _screen_mark, _shader_graph, _tray_motion, _win32_dragdrop, _win32_ime
 from . import _win32_native as native
 from ._win32_keys import chord_glyph, chord_vk
 from ._d3d_scene import D3DSceneRenderer
@@ -1160,39 +1160,19 @@ def _taskbar_ink() -> tuple[int, int, int]:
     return (0, 0, 0) if light else (255, 255, 255)
 
 
-def _rounded_cover(x: float, y: float, size: int, radius: float) -> float:
-    """How much of the pixel centred at (x, y) a rounded square filling
-    ``size`` covers: a one-pixel ramp at its edge, the anti-aliasing."""
-    nx = min(max(x, radius), size - radius)
-    ny = min(max(y, radius), size - radius)
-    distance = ((x - nx) ** 2 + (y - ny) ** 2) ** 0.5
-    return min(1.0, max(0.0, radius + 0.5 - distance))
-
-
-def _back_with(pixels, size: int, color: tuple[int, int, int], radius: float) -> None:
-    """A rounded square in ``color`` under straight-alpha BGRA ``pixels``:
-    each pixel is what was there, over the colour."""
-    red, green, blue = color
-    for y in range(size):
-        for x in range(size):
-            under = _rounded_cover(x + 0.5, y + 0.5, size, radius)
-            if under <= 0:
-                continue
-            i = (y * size + x) * 4
-            top = pixels[i + 3] / 255
-            out_a = top + under * (1 - top)
-            for c, value in ((0, blue), (1, green), (2, red)):
-                pixels[i + c] = int(round(
-                    (pixels[i + c] * top + value * under * (1 - top)) / out_a)) if out_a else 0
-            pixels[i + 3] = int(round(out_a * 255))
-
-
 def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
-    """A copy of ``h_icon`` at the small-icon metric on a rounded square in
-    ``color`` halfway to the taskbar's ink: the icon a little smaller, the
-    colour round it, as macOS puts
-    a coloured backing under its status item's image. 0 on failure. The
-    caller owns the returned handle (DestroyIcon).
+    """``h_icon`` on a steady badge: see ``_tray_icon``."""
+    return _tray_icon(h_icon, color)
+
+
+def _tray_icon(h_icon: int, badge: tuple[int, int, int] | None = None,
+               opacity: float = 1.0, busy_at: float | None = None) -> int:
+    """A copy of ``h_icon`` at the small-icon metric, with what macOS puts
+    round its status item drawn in: a rounded square in ``badge`` halfway to
+    the taskbar's ink under it at ``opacity`` (the icon a little smaller, the
+    colour round it), and with ``busy_at`` (0 to 1) the busy bar under it, its
+    stroke that far along. 0 on failure. The caller owns the returned handle
+    (DestroyIcon).
 
     Drawn into a 32-bit DIB with straight alpha, which is the form
     CreateIconIndirect takes for an alpha icon: the icon first (DrawIconEx
@@ -1234,17 +1214,18 @@ def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
         if not color_bitmap:
             return 0
         previous = g.SelectObject(hdc, color_bitmap)
-        inset = max(1, round(size * 0.125))
-        u.DrawIconEx(hdc, inset, inset, h_icon, size - 2 * inset, size - 2 * inset,
-                     0, None, DI_NORMAL)
+        x, y, side, bar = _tray_motion.layout(size, badge is not None, busy_at is not None)
+        u.DrawIconEx(hdc, x, y, h_icon, side, side, 0, None, DI_NORMAL)
         g.SelectObject(hdc, previous)
 
         pixels = (ctypes.c_ubyte * (size * size * 4)).from_address(bits.value)
         # Halfway to the taskbar's ink, as on macOS: it stands apart from the
         # taskbar the way its text does.
         ink = _taskbar_ink()
-        _back_with(pixels, size, tuple(round(c + (i - c) * 0.5) for c, i in zip(color, ink)),
-                   size * 0.25)
+        if busy_at is not None:
+            _tray_motion.busy_bar(pixels, size, x, y + side + 1, side, bar, ink, busy_at)
+        if badge is not None:
+            _tray_motion.back_with(pixels, size, _tray_motion.mix(badge, ink), opacity)
 
         mask = g.CreateBitmap(size, size, 1, 1, None)
         icon_info = _ICONINFO(1, 0, 0, mask, color_bitmap)
@@ -1425,6 +1406,10 @@ class WindowsBackend(Backend):
         self._tray_menu = None
         self._tray_hicon = 0  # HICON loaded from set_tray(image=…); ours to destroy
         self._tray_badge = None  # the badge color, re-drawn on each image swap
+        self._tray_image = None  # the .ico set_tray or set_tray_image gave
+        self._tray_blinking = False
+        self._tray_busy = False
+        self._tray_moving = False  # whether a redraw is due for the badge's pulse or the bar
         self._tray_on_click = None  # set_tray's on_click: a left click calls it
         self._tray_on_menu = None   # set_tray's on_menu: called before the menu opens
         # Windows has no built-in analogue of AppKit's NSWindow frame-autosave,
@@ -5428,22 +5413,15 @@ class WindowsBackend(Backend):
                 self._tray_installed = False
                 self._tray_menu = None
             self._tray_on_click = None
+            self._tray_busy = self._tray_blinking = False
             self._destroy_tray_icon()
             return
-        h_file_icon = _load_icon_file(image) if image is not None else 0
-        h_icon, h_icon_sm = _load_app_icons()
         self._tray_badge = badge
-        if badge is not None:
-            # A new icon with the badge drawn in, owned like a loaded file icon.
-            badged = _badged_icon(h_file_icon or h_icon_sm or h_icon, badge)
-            if badged:
-                if h_file_icon:
-                    native.user32.DestroyIcon.argtypes = (ctypes.c_void_p,)
-                    native.user32.DestroyIcon(ctypes.c_void_p(h_file_icon))
-                h_file_icon = badged
+        self._tray_image = image
+        shown, h_file_icon = self._tray_icon_now()
         data.uFlags = native.NIF_MESSAGE | native.NIF_ICON | native.NIF_TIP
         data.uCallbackMessage = _WM_TRAY_CALLBACK
-        data.hIcon = h_file_icon or h_icon_sm or h_icon
+        data.hIcon = shown
         data.szTip = (tooltip or title or "")[:127]
         native.shell32.Shell_NotifyIconW(
             native.NIM_MODIFY if self._tray_installed else native.NIM_ADD,
@@ -5455,6 +5433,79 @@ class WindowsBackend(Backend):
         self._tray_hicon = h_file_icon
         self._tray_installed = True
         self._tray_menu = menu
+        self._keep_tray_moving()
+
+    def _tray_icon_now(self) -> tuple[int, int]:
+        """The icon to show now and the handle of it that is ours to destroy
+        (0 for the app's own): the image, with the badge's backing as strong
+        and the busy bar's stroke as far along as this moment says."""
+        image = self._tray_image
+        h_file_icon = _load_icon_file(image) if image is not None else 0
+        h_icon, h_icon_sm = _load_app_icons()
+        base = h_file_icon or h_icon_sm or h_icon
+        badge = self._tray_badge
+        if badge is None and not self._tray_busy:
+            return base, h_file_icon
+        now = time.monotonic()
+        opacity = _tray_motion.pulse_at(now) if self._tray_blinking else 1.0
+        busy_at = _tray_motion.sweep_at(now) if self._tray_busy else None
+        # A new icon with it drawn in, owned like a loaded file icon.
+        drawn = _tray_icon(base, badge, opacity, busy_at)
+        if not drawn:
+            return base, h_file_icon
+        if h_file_icon:
+            native.user32.DestroyIcon.argtypes = (ctypes.c_void_p,)
+            native.user32.DestroyIcon(ctypes.c_void_p(h_file_icon))
+        return drawn, drawn
+
+    def _redraw_tray_icon(self) -> None:
+        """The icon alone again (NIM_MODIFY with NIF_ICON), as it is now."""
+        if not self._tray_installed:
+            return
+        shown, owned = self._tray_icon_now()
+        data = native.NOTIFYICONDATAW()
+        data.cbSize = ctypes.sizeof(native.NOTIFYICONDATAW)
+        data.hWnd = self._hwnd
+        data.uID = _TRAY_ICON_ID
+        data.uFlags = native.NIF_ICON
+        data.hIcon = shown
+        native.shell32.Shell_NotifyIconW(native.NIM_MODIFY, ctypes.byref(data))
+        # Released only now that the shell holds its copy of the new one.
+        self._destroy_tray_icon()
+        self._tray_hicon = owned
+
+    def _keep_tray_moving(self) -> None:
+        """Draw the icon again FPS times a second while the badge pulses or
+        the bar is busy: the notification area has no animation of its own."""
+        moving = self._tray_installed and (
+            self._tray_busy or (self._tray_blinking and self._tray_badge is not None))
+        if not moving or self._tray_moving or not self._hwnd:
+            return
+        self._tray_moving = True
+
+        def tick():
+            self._tray_moving = False
+            if not self._tray_installed or not (
+                    self._tray_busy or (self._tray_blinking and self._tray_badge is not None)):
+                return
+            self._redraw_tray_icon()
+            self._keep_tray_moving()
+
+        self.call_later(1 / _tray_motion.FPS, tick)
+
+    def set_tray_blinking(self, blinking: bool) -> None:
+        if bool(blinking) == self._tray_blinking:
+            return
+        self._tray_blinking = bool(blinking)
+        self._redraw_tray_icon()
+        self._keep_tray_moving()
+
+    def set_tray_busy(self, busy: bool) -> None:
+        if bool(busy) == self._tray_busy:
+            return
+        self._tray_busy = bool(busy)
+        self._redraw_tray_icon()
+        self._keep_tray_moving()
 
     def post_notification(self, title: str, text: str = "", on_click=None) -> bool:
         """The tray icon's info balloon (NIF_INFO), which Windows 10 and later
@@ -5503,29 +5554,13 @@ class WindowsBackend(Backend):
 
     def set_tray_image(self, image: str | None) -> None:
         """Swap the icon alone (NIM_MODIFY with NIF_ICON): the menu and the
-        tooltip stay as set_tray left them. The badge is part of the icon's
-        pixels here, so it is drawn onto the new image too."""
+        tooltip stay as set_tray left them. The badge and the busy bar are
+        part of the icon's pixels here, so they are drawn onto the new image
+        too."""
         if not self._tray_installed:
             return
-        h_file_icon = _load_icon_file(image) if image is not None else 0
-        h_icon, h_icon_sm = _load_app_icons()
-        if self._tray_badge is not None:
-            badged = _badged_icon(h_file_icon or h_icon_sm or h_icon,
-                                  self._tray_badge)
-            if badged:
-                if h_file_icon:
-                    native.user32.DestroyIcon.argtypes = (ctypes.c_void_p,)
-                    native.user32.DestroyIcon(ctypes.c_void_p(h_file_icon))
-                h_file_icon = badged
-        data = native.NOTIFYICONDATAW()
-        data.cbSize = ctypes.sizeof(native.NOTIFYICONDATAW)
-        data.hWnd = self._hwnd
-        data.uID = _TRAY_ICON_ID
-        data.uFlags = native.NIF_ICON
-        data.hIcon = h_file_icon or h_icon_sm or h_icon
-        native.shell32.Shell_NotifyIconW(native.NIM_MODIFY, ctypes.byref(data))
-        self._destroy_tray_icon()
-        self._tray_hicon = h_file_icon
+        self._tray_image = image
+        self._redraw_tray_icon()
 
     def _destroy_tray_icon(self) -> None:
         if self._tray_hicon:
