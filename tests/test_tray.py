@@ -141,3 +141,13 @@ def test_window_opacity_is_a_base_no_op_and_recorded_in_memory():
     assert window.opacity == 1.0
     window.set_opacity(0.25)
     assert window.opacity == 0.25
+
+
+def test_memory_backend_records_busy_and_blinking():
+    backend = MemoryBackend()
+    backend.set_tray(image="/x/keyhac.ico", badge=(255, 149, 0))
+    backend.set_tray_busy(True)
+    backend.set_tray_blinking(True)
+    assert backend.tray_busy and backend.tray_blinking
+    backend.set_tray()
+    assert not backend.tray_busy and not backend.tray_blinking, "gone with the item"

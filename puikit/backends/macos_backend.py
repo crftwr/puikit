@@ -1905,6 +1905,17 @@ _TRAY_BADGE_TOP = -0.5
 _TRAY_BADGE_RADIUS = 4.5
 #: How far the backing's colour goes toward the icon's ink.
 _TRAY_BADGE_BLEND = 0.5
+#: A blinking backing's pulse: seconds for one, the share of it spent going
+#: to the full colour (quick) before fading back (slow), and how faint it
+#: gets.
+_TRAY_BLINK = 1.6
+_TRAY_BLINK_UP = 0.15
+_TRAY_BLINK_FAINT = 0.3
+#: The busy bar under the image, in points, and one sweep of its stroke.
+_TRAY_BAR_WIDTH = 14.0
+_TRAY_BAR_HEIGHT = 2.0
+_TRAY_BAR_STROKE = 0.35
+_TRAY_BAR_SWEEP = 0.9
 
 
 def _tray_ink(button, alpha: float):
@@ -2223,6 +2234,10 @@ class MacOSBackend(Backend):
         self._tray_responder = None   # retained menu responder
         self._tray_badge = None       # the badge's coloured backing NSView, if shown
         self._tray_badge_color = None
+        self._tray_badge_painted = None   # the colours its backing was last given
+        self._tray_blinking = False
+        self._tray_busy = False
+        self._tray_bar = None             # the busy bar's NSView, if shown
         self._tray_images = {}        # path -> NSImage, for set_tray_image frames
         self._tray_on_click = None    # set_tray's on_click: the menu waits for a secondary click
         self._tray_on_menu = None     # set_tray's on_menu: called before that menu opens
@@ -2547,6 +2562,7 @@ class MacOSBackend(Backend):
                 self._status_item = None
                 self._tray_responder = None
                 self._tray_badge = None
+                self._tray_bar = None
                 self._tray_on_click = self._tray_ns_menu = None
                 self._tray_highlighted = False
                 self._tray_pill = None
@@ -2567,6 +2583,7 @@ class MacOSBackend(Backend):
         if tooltip is not None:
             button.setToolTip_(tooltip)
         self._set_tray_badge(button, badge)
+        self._show_tray_bar(button)
         if menu is not None:
             from ._macos_menu import build_popup_menu
             ns_menu, responder = build_popup_menu(menu)
@@ -2761,6 +2778,7 @@ class MacOSBackend(Backend):
             if self._tray_badge is not None:
                 self._tray_badge.removeFromSuperview()
                 self._tray_badge = None
+                self._tray_badge_painted = None
             return
         if self._tray_badge is None:
             bounds = button.bounds()
@@ -2804,8 +2822,89 @@ class MacOSBackend(Backend):
         else:
             ir = ig = ib = 1.0
         r, g, b = (c / 255 for c in self._tray_badge_color)
-        self._tray_badge.layer().setBackgroundColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(
-            r + (ir - r) * k, g + (ig - g) * k, b + (ib - b) * k, 1.0).CGColor())
+        rgb = (r + (ir - r) * k, g + (ig - g) * k, b + (ib - b) * k)
+        layer = self._tray_badge.layer()
+        painted = (rgb, self._tray_blinking)
+        if painted == self._tray_badge_painted and (
+                not self._tray_blinking or layer.animationForKey_("blink") is not None):
+            return  # as it is: a pulse going on is not started over
+        self._tray_badge_painted = painted
+        full = NSColor.colorWithSRGBRed_green_blue_alpha_(*rgb, 1.0).CGColor()
+        layer.setBackgroundColor_(full)
+        layer.removeAnimationForKey_("blink")
+        if self._tray_blinking:
+            from Quartz import (CAKeyframeAnimation, CAMediaTimingFunction,
+                                kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut)
+            faint = NSColor.colorWithSRGBRed_green_blue_alpha_(*rgb, _TRAY_BLINK_FAINT).CGColor()
+            pulse = CAKeyframeAnimation.animationWithKeyPath_("backgroundColor")
+            pulse.setValues_([faint, full, faint])
+            pulse.setKeyTimes_([0.0, _TRAY_BLINK_UP, 1.0])
+            pulse.setTimingFunctions_([
+                CAMediaTimingFunction.functionWithName_(kCAMediaTimingFunctionEaseOut),
+                CAMediaTimingFunction.functionWithName_(kCAMediaTimingFunctionEaseInEaseOut)])
+            pulse.setDuration_(_TRAY_BLINK)
+            pulse.setRepeatCount_(float("inf"))
+            layer.addAnimation_forKey_(pulse, "blink")
+
+    def set_tray_blinking(self, blinking: bool) -> None:
+        self._tray_blinking = bool(blinking)
+        if self._status_item is not None:
+            self._paint_tray_badge(self._status_item.button())
+
+    def set_tray_busy(self, busy: bool) -> None:
+        self._tray_busy = bool(busy)
+        if self._status_item is not None:
+            self._show_tray_bar(self._status_item.button())
+
+    def _show_tray_bar(self, button) -> None:
+        """The busy bar: a faint track under the image in the menu bar's ink,
+        a short stroke of it going from end to end and back. Core Animation
+        moves it, so nothing of the app runs for it."""
+        if not self._tray_busy:
+            if self._tray_bar is not None:
+                self._tray_bar.removeFromSuperview()
+                self._tray_bar = None
+            return
+        if self._tray_bar is not None:
+            return
+        from AppKit import NSMakeRect, NSView
+        from Quartz import (CABasicAnimation, CALayer, CAMediaTimingFunction,
+                            kCAMediaTimingFunctionEaseInEaseOut)
+        bounds = button.bounds()
+        bw, bh = bounds.size.width, bounds.size.height
+        image = button.image()
+        ih = image.size().height if image is not None else bh
+        w, h = min(_TRAY_BAR_WIDTH, bw), _TRAY_BAR_HEIGHT
+        # Just under the image, where the bar is tall enough for it (the bar
+        # by a notch is); on a lower bar over the image's foot, the most
+        # there is room for.
+        top = min((bh + ih) / 2 + 1.0, bh - h - 0.5)
+        if not button.isFlipped():
+            top = bh - top - h
+        bar = NSView.alloc().initWithFrame_(NSMakeRect((bw - w) / 2, top, w, h))
+        bar.setWantsLayer_(True)
+        track = bar.layer()
+        track.setCornerRadius_(h / 2)
+        track.setBackgroundColor_(_tray_ink(button, 0.25))
+        stroke = CALayer.layer()
+        sw = w * _TRAY_BAR_STROKE
+        stroke.setBounds_(((0, 0), (sw, h)))
+        stroke.setPosition_((sw / 2, h / 2))
+        stroke.setCornerRadius_(h / 2)
+        stroke.setBackgroundColor_(_tray_ink(button, 1.0))
+        sweep = CABasicAnimation.animationWithKeyPath_("position.x")
+        sweep.setFromValue_(sw / 2)
+        sweep.setToValue_(w - sw / 2)
+        sweep.setDuration_(_TRAY_BAR_SWEEP)
+        sweep.setAutoreverses_(True)
+        sweep.setRepeatCount_(float("inf"))
+        sweep.setTimingFunction_(
+            CAMediaTimingFunction.functionWithName_(kCAMediaTimingFunctionEaseInEaseOut))
+        stroke.addAnimation_forKey_(sweep, "sweep")
+        track.addSublayer_(stroke)
+        bar.setAutoresizingMask_(1 | 4 | 8 | 32)  # kept in the middle as the button resizes
+        button.addSubview_(bar)
+        self._tray_bar = bar
 
     def _show_main_window(self) -> None:
         if self._window is not None:

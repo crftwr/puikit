@@ -1537,6 +1537,17 @@ class Backend(ABC):
         macOS does for a menu bar extra's popover. A no-op where the OS has
         no such look (Windows) or there is no item."""
 
+    def set_tray_busy(self, busy: bool) -> None:
+        """Show that the app works on, by a thin bar under the tray item's
+        image, a short stroke moving along it: for work whose end is not
+        known. It stays through ``set_tray`` calls until turned off. A no-op
+        where the backend has no way to draw it, or there is no item."""
+
+    def set_tray_blinking(self, blinking: bool) -> None:
+        """Make the badge ``set_tray`` gave pulse: quickly to its full colour,
+        and slowly fainter again, over and over, until turned off or the
+        badge goes. A no-op without a badge, or where the backend cannot."""
+
     def post_notification(self, title: str, text: str = "",
                           on_click: Callable[[], None] | None = None) -> bool:
         """Post a native OS notification (capability "system_notifications").

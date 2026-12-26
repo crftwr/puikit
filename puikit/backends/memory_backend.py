@@ -246,6 +246,8 @@ class MemoryBackend(Backend):
         self.tray_on_menu = None   # its on_menu; open_tray_menu() calls it
         self.tray_frame = None     # what tray_frame_px() answers while there is an item
         self.tray_highlighted = False
+        self.tray_busy = False
+        self.tray_blinking = False
         self.shared: list[tuple[list[str], Any]] = []  # (paths, anchor) per share_files
         self.clear()
 
@@ -371,6 +373,7 @@ class MemoryBackend(Backend):
         self.tray_on_menu = None if removed or on_click is None else on_menu
         if removed:
             self.tray_highlighted = False
+            self.tray_busy = self.tray_blinking = False
 
     def click_tray(self) -> bool:
         """A primary click on the tray item, as a test sends it: on_click
@@ -394,6 +397,12 @@ class MemoryBackend(Backend):
 
     def set_tray_highlighted(self, highlighted: bool) -> None:
         self.tray_highlighted = bool(highlighted)
+
+    def set_tray_busy(self, busy: bool) -> None:
+        self.tray_busy = bool(busy)
+
+    def set_tray_blinking(self, blinking: bool) -> None:
+        self.tray_blinking = bool(blinking)
 
     PLATFORM_NAME = "memory"
 

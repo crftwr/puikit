@@ -1565,6 +1565,34 @@ def test_tray_badge_is_a_coloured_backing_under_a_template_image(tmp_path):
         backend.set_tray()          # remove the status item
 
 
+def test_tray_badge_blinks_and_the_item_shows_it_is_busy(tmp_path):
+    """The badge pulses by Core Animation until told not to; the busy bar is
+    a subview with a stroke going along it, kept through set_tray calls."""
+    image = tmp_path / "MarkTemplate.png"
+    _write_png(image, 18)
+    backend = MacOSBackend()
+    try:
+        backend.set_tray(image=str(image), badge=(255, 149, 0))
+        backend.set_tray_blinking(True)
+        layer = backend._tray_badge.layer()
+        assert layer.animationForKey_("blink") is not None
+        backend.set_tray(image=str(image), badge=(255, 149, 0))
+        assert backend._tray_badge.layer().animationForKey_("blink") is not None, "kept"
+        backend.set_tray_blinking(False)
+        assert backend._tray_badge.layer().animationForKey_("blink") is None
+        backend.set_tray_busy(True)
+        bar = backend._tray_bar
+        assert bar is not None and bar.superview() == backend._status_item.button()
+        stroke = bar.layer().sublayers()[0]
+        assert stroke.animationForKey_("sweep") is not None
+        backend.set_tray(image=str(image))
+        assert backend._tray_bar is bar, "busy until told otherwise"
+        backend.set_tray_busy(False)
+        assert backend._tray_bar is None and bar.superview() is None
+    finally:
+        backend.set_tray()
+
+
 def test_set_tray_image_swaps_the_image_and_keeps_the_rest(tmp_path):
     """For animation: the menu, tooltip and badge set_tray stated stay; only
     the image changes, and each frame is loaded once."""
