@@ -1148,6 +1148,18 @@ class _ICONINFO(ctypes.Structure):
                 ("hbmColor", ctypes.c_void_p)]
 
 
+def _taskbar_ink() -> tuple[int, int, int]:
+    """The taskbar's text colour: black on a light taskbar, else white."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows"
+                            r"\CurrentVersion\Themes\Personalize") as key:
+            light = winreg.QueryValueEx(key, "SystemUsesLightTheme")[0]
+    except OSError:
+        light = 0
+    return (0, 0, 0) if light else (255, 255, 255)
+
+
 def _rounded_cover(x: float, y: float, size: int, radius: float) -> float:
     """How much of the pixel centred at (x, y) a rounded square filling
     ``size`` covers: a one-pixel ramp at its edge, the anti-aliasing."""
@@ -1177,7 +1189,8 @@ def _back_with(pixels, size: int, color: tuple[int, int, int], radius: float) ->
 
 def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
     """A copy of ``h_icon`` at the small-icon metric on a rounded square in
-    ``color``: the icon a little smaller, the colour round it, as macOS puts
+    ``color`` halfway to the taskbar's ink: the icon a little smaller, the
+    colour round it, as macOS puts
     a coloured backing under its status item's image. 0 on failure. The
     caller owns the returned handle (DestroyIcon).
 
@@ -1227,7 +1240,11 @@ def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
         g.SelectObject(hdc, previous)
 
         pixels = (ctypes.c_ubyte * (size * size * 4)).from_address(bits.value)
-        _back_with(pixels, size, color, size * 0.25)
+        # Halfway to the taskbar's ink, as on macOS: it stands apart from the
+        # taskbar the way its text does.
+        ink = _taskbar_ink()
+        _back_with(pixels, size, tuple(round(c + (i - c) * 0.5) for c, i in zip(color, ink)),
+                   size * 0.25)
 
         mask = g.CreateBitmap(size, size, 1, 1, None)
         icon_info = _ICONINFO(1, 0, 0, mask, color_bitmap)

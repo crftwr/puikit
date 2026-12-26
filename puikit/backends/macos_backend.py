@@ -1903,6 +1903,8 @@ def _tray_image_is_template(path: str) -> bool:
 _TRAY_BADGE_SIDE = 2.0
 _TRAY_BADGE_TOP = -0.5
 _TRAY_BADGE_RADIUS = 4.5
+#: How far the backing's colour goes toward the icon's ink.
+_TRAY_BADGE_BLEND = 0.5
 
 
 def _tray_ink(button, alpha: float):
@@ -2220,6 +2222,7 @@ class MacOSBackend(Backend):
         self._notification_clicks = {}  # identifier -> on_click, oldest first
         self._tray_responder = None   # retained menu responder
         self._tray_badge = None       # the badge's coloured backing NSView, if shown
+        self._tray_badge_color = None
         self._tray_images = {}        # path -> NSImage, for set_tray_image frames
         self._tray_on_click = None    # set_tray's on_click: the menu waits for a secondary click
         self._tray_on_menu = None     # set_tray's on_menu: called before that menu opens
@@ -2738,11 +2741,13 @@ class MacOSBackend(Backend):
                 self._tray_images[image] = ns_image
         self._status_item.button().setImage_(ns_image)
         if self._tray_badge is not None:
-            self._tray_badge.setImage_(ns_image)  # the same frame, white on the colour
+            self._tray_badge.setImage_(ns_image)  # the same frame on the colour
+            self._paint_tray_badge(self._status_item.button())  # the bar may have changed
 
     def _set_tray_badge(self, button, color) -> None:
-        """Show, recolor or remove the badge: a rounded backing in ``color``
-        where the status item's image is, the image drawn white on it.
+        """Show, recolor or remove the badge: a rounded backing in ``color``,
+        blended with the icon's ink, where the status item's image is, the
+        image drawn on it in its own colour.
 
         A subview over the button draws over what the button draws, so the
         backing is an image view of its own, the same image in it: the
@@ -2768,8 +2773,9 @@ class MacOSBackend(Backend):
                 (bounds.size.width - w) / 2, (bounds.size.height - h) / 2, w, h))
             view.setImageScaling_(NSImageScaleNone)
             view.setImageAlignment_(NSImageAlignCenter)
-            # White on the colour, on a light menu bar as on a dark one.
-            view.setContentTintColor_(NSColor.whiteColor())
+            # The icon's own colour, as the system draws the template: the
+            # backing is what changes, not the icon.
+            view.setContentTintColor_(NSColor.labelColor())
             view.setWantsLayer_(True)
             view.layer().setCornerRadius_(_TRAY_BADGE_RADIUS)
             # Kept in the middle as the button resizes: every margin flexible.
@@ -2778,9 +2784,28 @@ class MacOSBackend(Backend):
             button.addSubview_positioned_relativeTo_(view, NSWindowAbove, self._tray_pill)
             self._tray_badge = view
         self._tray_badge.setImage_(button.image())
-        r, g, b = color
-        self._tray_badge.layer().setBackgroundColor_(
-            NSColor.colorWithSRGBRed_green_blue_alpha_(r / 255, g / 255, b / 255, 1.0).CGColor())
+        self._tray_badge_color = color
+        self._paint_tray_badge(button)
+
+    def _paint_tray_badge(self, button) -> None:
+        """The backing's colour, halfway to the icon's ink as the bar is now:
+        a light tint on a dark bar, a dark one on a light bar. The pure colour
+        was close to a wallpaper of about its colour; blended with the ink it
+        stands apart from the bar the way the icon itself does."""
+        if self._tray_badge is None or self._tray_badge_color is None:
+            return
+        from AppKit import NSColor, NSColorSpace
+        ink = []
+        button.effectiveAppearance().performAsCurrentDrawingAppearance_(
+            lambda: ink.append(NSColor.labelColor().colorUsingColorSpace_(NSColorSpace.sRGBColorSpace())))
+        k = _TRAY_BADGE_BLEND
+        if ink and ink[0] is not None:
+            ir, ig, ib = ink[0].redComponent(), ink[0].greenComponent(), ink[0].blueComponent()
+        else:
+            ir = ig = ib = 1.0
+        r, g, b = (c / 255 for c in self._tray_badge_color)
+        self._tray_badge.layer().setBackgroundColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(
+            r + (ir - r) * k, g + (ig - g) * k, b + (ib - b) * k, 1.0).CGColor())
 
     def _show_main_window(self) -> None:
         if self._window is not None:
