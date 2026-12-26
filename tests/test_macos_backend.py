@@ -1540,10 +1540,10 @@ until(["back", "front"])
 """
 
 
-def test_tray_badge_is_a_dot_over_a_template_image(tmp_path):
-    """The badge is a subview over the status item button, not pixels in
-    the image: the image stays a template, recolored by the system, and only
-    the dot carries a color. Shown, recolored, and removed per call."""
+def test_tray_badge_is_a_coloured_backing_under_a_template_image(tmp_path):
+    """The badge is a subview under the status item's image, not pixels in
+    it: the image stays a template, drawn white over the colour, and keeps
+    its place. Shown, recolored, and removed per call."""
     image = tmp_path / "MarkTemplate.png"
     _write_png(image, 18)
     backend = MacOSBackend()
@@ -1553,12 +1553,44 @@ def test_tray_badge_is_a_dot_over_a_template_image(tmp_path):
         assert button.image().isTemplate()
         badge = backend._tray_badge
         assert badge is not None and badge.superview() == button
+        assert badge.image() is button.image(), "the same image, white on the colour"
+        assert badge.contentTintColor() is not None
+        backend.set_tray_highlighted(True)
+        assert list(button.subviews()[:2]) == [backend._tray_pill, badge], "the pill under it"
         backend.set_tray(image=str(image), badge=(40, 120, 230))
         assert backend._tray_badge is badge, "recolored in place"
         backend.set_tray(image=str(image))
         assert backend._tray_badge is None and badge.superview() is None
     finally:
         backend.set_tray()          # remove the status item
+
+
+def test_tray_badge_blinks_and_the_item_shows_it_is_busy(tmp_path):
+    """The badge pulses by Core Animation until told not to; the busy bar is
+    a subview with a stroke going along it, kept through set_tray calls."""
+    image = tmp_path / "MarkTemplate.png"
+    _write_png(image, 18)
+    backend = MacOSBackend()
+    try:
+        backend.set_tray(image=str(image), badge=(255, 149, 0))
+        backend.set_tray_blinking(True)
+        layer = backend._tray_badge.layer()
+        assert layer.animationForKey_("blink") is not None
+        backend.set_tray(image=str(image), badge=(255, 149, 0))
+        assert backend._tray_badge.layer().animationForKey_("blink") is not None, "kept"
+        backend.set_tray_blinking(False)
+        assert backend._tray_badge.layer().animationForKey_("blink") is None
+        backend.set_tray_busy(True)
+        bar = backend._tray_bar
+        assert bar is not None and bar.superview() == backend._status_item.button()
+        stroke = bar.layer().sublayers()[0]
+        assert stroke.animationForKey_("sweep") is not None
+        backend.set_tray(image=str(image))
+        assert backend._tray_bar is bar, "busy until told otherwise"
+        backend.set_tray_busy(False)
+        assert backend._tray_bar is None and bar.superview() is None
+    finally:
+        backend.set_tray()
 
 
 def test_set_tray_image_swaps_the_image_and_keeps_the_rest(tmp_path):
@@ -1585,6 +1617,7 @@ def test_set_tray_image_swaps_the_image_and_keeps_the_rest(tmp_path):
         assert backend._status_item.menu() is menu
         assert button.toolTip() == "probe"
         assert backend._tray_badge is not None
+        assert backend._tray_badge.image() is swapped, "the badge shows the frame too"
     finally:
         backend.set_tray()
 

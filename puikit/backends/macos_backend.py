@@ -69,6 +69,8 @@ from AppKit import (
     NSEventModifierFlagOption,
     NSEventModifierFlagShift,
     NSEventTypeApplicationDefined,
+    NSEventTypeRightMouseDown,
+    NSEventTypeRightMouseUp,
     NSEventTypeKeyDown,
     NSPasteboard,
     NSPasteboardTypeFileURL,
@@ -1682,6 +1684,18 @@ class _PuiKitWindowDelegate(NSObject):
             self.backend._on_live_resize(False)
 
 
+class _PuiKitTrayTarget(NSObject):
+    """The status item button's target while the app opens its own window
+    from it (set_tray's ``on_click``): AppKit then sends the click here
+    instead of opening a menu."""
+
+    backend = None
+
+    def clicked_(self, sender):
+        if self.backend is not None:
+            self.backend._tray_clicked()
+
+
 class _PuiKitAppDelegate(NSObject):
     """NSApp's delegate, installed while the app takes its own quit requests:
     ``terminate:`` — the Dock's Quit, logout, a ⌘Q bound by something other
@@ -1770,6 +1784,9 @@ class MacWindowHandle(WindowHandle):
 
     def set_title(self, title: str) -> None:
         self.nswindow.setTitle_(title)
+
+    def set_opacity(self, opacity: float) -> None:
+        self.nswindow.setAlphaValue_(min(1.0, max(0.0, float(opacity))))
 
     def frame_px(self) -> tuple[float, float, float, float] | None:
         flip_h = _flip_height()
@@ -1880,9 +1897,35 @@ def _tray_image_is_template(path: str) -> bool:
     return stem.endswith("Template")
 
 
-#: The tray badge dot's diameter, in points: visible on a 22 pt menu bar
-#: without covering the icon it marks.
-_TRAY_BADGE_SIZE = 6.0
+#: The tray badge's rounded backing, in points: as far beyond the image's
+#: sides and top and bottom (a negative margin is inside it), and its corners'
+#: radius. About the size of the input source's [あ] in the menu bar.
+_TRAY_BADGE_SIDE = 2.0
+_TRAY_BADGE_TOP = -0.5
+_TRAY_BADGE_RADIUS = 4.5
+#: How far the backing's colour goes toward the icon's ink.
+_TRAY_BADGE_BLEND = 0.5
+#: A blinking backing's pulse: seconds for one, the share of it spent going
+#: to the full colour (quick) before fading back (slow), and how faint it
+#: gets.
+_TRAY_BLINK = 1.6
+_TRAY_BLINK_UP = 0.15
+_TRAY_BLINK_FAINT = 0.3
+#: The busy bar under the image, in points, and one sweep of its stroke.
+_TRAY_BAR_WIDTH = 14.0
+_TRAY_BAR_HEIGHT = 2.0
+_TRAY_BAR_STROKE = 0.35
+_TRAY_BAR_SWEEP = 0.9
+
+
+def _tray_ink(button, alpha: float):
+    """The menu bar's ink as a CGColor, for the button's appearance now. A
+    CGColor is fixed when it is made, so it is made in that appearance."""
+    from AppKit import NSColor
+    made = []
+    button.effectiveAppearance().performAsCurrentDrawingAppearance_(
+        lambda: made.append(NSColor.labelColor().colorWithAlphaComponent_(alpha).CGColor()))
+    return made[0] if made else None
 
 
 def _load_tray_image(path: str):
@@ -2189,8 +2232,19 @@ class MacOSBackend(Backend):
         self._notifications_refused = False
         self._notification_clicks = {}  # identifier -> on_click, oldest first
         self._tray_responder = None   # retained menu responder
-        self._tray_badge = None       # the badge dot's NSView, if shown
+        self._tray_badge = None       # the badge's coloured backing NSView, if shown
+        self._tray_badge_color = None
+        self._tray_badge_painted = None   # the colours its backing was last given
+        self._tray_blinking = False
+        self._tray_busy = False
+        self._tray_bar = None             # the busy bar's NSView, if shown
         self._tray_images = {}        # path -> NSImage, for set_tray_image frames
+        self._tray_on_click = None    # set_tray's on_click: the menu waits for a secondary click
+        self._tray_on_menu = None     # set_tray's on_menu: called before that menu opens
+        self._tray_ns_menu = None     # that menu, kept off the item while on_click is set
+        self._tray_target = None      # the button's retained target then
+        self._tray_highlighted = False
+        self._tray_pill = None        # the NSView set_tray_highlighted draws behind it
         # When set, AppKit persists this window's frame (position + size) to the
         # user defaults under this name and restores it on the next launch — the
         # standard NSWindow frame-autosave feature. None keeps the default of
@@ -2498,7 +2552,8 @@ class MacOSBackend(Backend):
 
     def set_tray(self, title: str | None = None, menu: Any = None,
                  tooltip: str | None = None, image: str | None = None,
-                 badge: tuple[int, int, int] | None = None) -> None:
+                 badge: tuple[int, int, int] | None = None,
+                 on_click=None, on_menu=None) -> None:
         from AppKit import (NSImageLeading, NSImageOnly, NSNoImage,
                             NSStatusBar, NSVariableStatusItemLength)
         if title is None and image is None:
@@ -2507,6 +2562,10 @@ class MacOSBackend(Backend):
                 self._status_item = None
                 self._tray_responder = None
                 self._tray_badge = None
+                self._tray_bar = None
+                self._tray_on_click = self._tray_ns_menu = None
+                self._tray_highlighted = False
+                self._tray_pill = None
             return
         if self._status_item is None:
             self._status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(
@@ -2524,11 +2583,102 @@ class MacOSBackend(Backend):
         if tooltip is not None:
             button.setToolTip_(tooltip)
         self._set_tray_badge(button, badge)
+        self._show_tray_bar(button)
         if menu is not None:
             from ._macos_menu import build_popup_menu
             ns_menu, responder = build_popup_menu(menu)
             self._tray_responder = responder  # NSMenuItem does not retain targets
-            self._status_item.setMenu_(ns_menu)
+            self._tray_ns_menu = ns_menu
+        self._tray_on_click = on_click
+        self._tray_on_menu = on_menu if on_click is not None else None
+        if on_click is None:
+            button.setTarget_(None)
+            button.setAction_(None)
+            self._status_item.setMenu_(self._tray_ns_menu)
+        else:
+            # A status item with a menu opens it on any click, before any
+            # action is sent; so the menu stays off the item and is put on it
+            # only for the secondary click that opens it (_tray_clicked).
+            self._status_item.setMenu_(None)
+            if self._tray_target is None:
+                self._tray_target = _PuiKitTrayTarget.alloc().init()
+                self._tray_target.backend = self
+            button.setTarget_(self._tray_target)
+            button.setAction_("clicked:")
+            # On the release, not the press: the button tracks the mouse
+            # from the press until it is let go, in a tracking loop where no
+            # ordinary timer fires; a menu opened from the press takes that
+            # release itself, and the button's loop then waits for the next
+            # click anywhere, with every timer of the app held up.
+            button.sendActionOn_(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)
+
+    def _tray_clicked(self) -> None:
+        """The status item was pressed while ``on_click`` is set: the menu on
+        a secondary click, otherwise the app's own window."""
+        event = NSApp.currentEvent()
+        secondary = event is not None and (
+            int(event.type()) in (int(NSEventTypeRightMouseDown), int(NSEventTypeRightMouseUp))
+            or bool(int(event.modifierFlags()) & int(NSEventModifierFlagControl)))
+        if secondary and self._tray_ns_menu is not None and self._status_item is not None:
+            if self._tray_on_menu is not None:
+                try:
+                    self._tray_on_menu()
+                except Exception:
+                    logging.getLogger(__name__).exception("tray on_menu failed")
+            # Tracked while performClick runs; taken off again afterwards so
+            # that the next primary click reaches the action.
+            self._status_item.setMenu_(self._tray_ns_menu)
+            self._status_item.button().performClick_(None)
+            self._status_item.setMenu_(None)
+            return
+        on_click = self._tray_on_click
+        if on_click is not None and not secondary:
+            try:
+                on_click()
+            except Exception:
+                logging.getLogger(__name__).exception("tray on_click failed")
+
+    def tray_frame_px(self):
+        if self._status_item is None:
+            return None
+        window = self._status_item.button().window()
+        flip_h = _flip_height()
+        if window is None or flip_h is None or not window.isVisible():
+            return None
+        f = window.frame()
+        return (float(f.origin.x), flip_h - float(f.origin.y) - float(f.size.height),
+                float(f.size.width), float(f.size.height))
+
+    def set_tray_highlighted(self, highlighted: bool) -> None:
+        """A pill behind the item, as the system draws one while an item's
+        menu is open. ``highlight:`` shows nothing on a status bar button
+        since macOS 26 (measured), and drew a look of its own before that,
+        so the pill is drawn here on every version alike."""
+        from AppKit import NSColor, NSMakeRect, NSView, NSWindowBelow
+        self._tray_highlighted = bool(highlighted)
+        if self._status_item is None:
+            return
+        button = self._status_item.button()
+        if not highlighted:
+            if self._tray_pill is not None:
+                self._tray_pill.removeFromSuperview()
+                self._tray_pill = None
+            return
+        if self._tray_pill is None:
+            bounds = button.bounds()
+            pill = NSView.alloc().initWithFrame_(NSMakeRect(
+                0, 0, bounds.size.width, bounds.size.height))
+            pill.setWantsLayer_(True)
+            pill.layer().setCornerRadius_(min(bounds.size.height, bounds.size.width) / 2)
+            pill.setAutoresizingMask_(2 | 16)  # as wide and high as the button
+            button.addSubview_positioned_relativeTo_(pill, NSWindowBelow, None)
+            self._tray_pill = pill
+        # The menu bar's ink, faint: light on a dark bar and dark on a light
+        # one. A CGColor is fixed when it is made, so it is made in the
+        # button's appearance, each time the pill is shown.
+        ink = _tray_ink(button, 0.2)
+        if ink is not None:
+            self._tray_pill.layer().setBackgroundColor_(ink)
 
     def post_notification(self, title: str, text: str = "", on_click=None) -> bool:
         center = self._notification_center()
@@ -2607,42 +2757,154 @@ class MacOSBackend(Backend):
                     return
                 self._tray_images[image] = ns_image
         self._status_item.button().setImage_(ns_image)
+        if self._tray_badge is not None:
+            self._tray_badge.setImage_(ns_image)  # the same frame on the colour
+            self._paint_tray_badge(self._status_item.button())  # the bar may have changed
 
     def _set_tray_badge(self, button, color) -> None:
-        """Show, recolor or remove the badge dot on the status item.
+        """Show, recolor or remove the badge: a rounded backing in ``color``,
+        blended with the icon's ink, where the status item's image is, the
+        image drawn on it in its own colour.
 
-        A layer-backed subview over the button rather than pixels in the
-        image: the image stays a template, so the system keeps recoloring the
-        keycap for light and dark menu bars and for the open-menu highlight,
-        and only the dot carries a fixed color - which a template cannot."""
-        from AppKit import NSColor, NSMakeRect, NSView
+        A subview over the button draws over what the button draws, so the
+        backing is an image view of its own, the same image in it: the
+        button's image stays a template, recolored by the system, and the
+        icon keeps its place and its shape. A dot beside or over it was lost
+        on a wallpaper of about its colour, read as the icon changing its
+        shape, or moved the icon to make room."""
+        from AppKit import (NSColor, NSImageAlignCenter, NSImageScaleNone, NSImageView,
+                            NSMakeRect)
         if color is None:
             if self._tray_badge is not None:
                 self._tray_badge.removeFromSuperview()
                 self._tray_badge = None
+                self._tray_badge_painted = None
             return
         if self._tray_badge is None:
             bounds = button.bounds()
-            size = _TRAY_BADGE_SIZE
-            # The status bar button is flipped (y grows down) - measured: a
-            # dot placed by unflipped arithmetic landed bottom-right - so the
-            # top margin is the small y there, and the large one otherwise.
-            flipped = bool(button.isFlipped())
-            top = 2 if flipped else bounds.size.height - size - 2
-            view = NSView.alloc().initWithFrame_(NSMakeRect(
-                bounds.size.width - size - 1, top, size, size))
+            image = button.image()
+            iw, ih = ((image.size().width, image.size().height)
+                      if image is not None else (bounds.size.width, bounds.size.height))
+            w = min(bounds.size.width, iw + 2 * _TRAY_BADGE_SIDE)
+            h = min(bounds.size.height, ih + 2 * _TRAY_BADGE_TOP)
+            view = NSImageView.alloc().initWithFrame_(NSMakeRect(
+                (bounds.size.width - w) / 2, (bounds.size.height - h) / 2, w, h))
+            view.setImageScaling_(NSImageScaleNone)
+            view.setImageAlignment_(NSImageAlignCenter)
+            # The icon's own colour, as the system draws the template: the
+            # backing is what changes, not the icon.
+            view.setContentTintColor_(NSColor.labelColor())
             view.setWantsLayer_(True)
-            view.layer().setCornerRadius_(size / 2)
-            # Pinned to the top-right as the button grows or shrinks:
-            # NSViewMinXMargin, plus the margin below the dot - MaxY when the
-            # view is flipped, MinY when it is not.
-            view.setAutoresizingMask_(1 | (32 if flipped else 8))
-            button.addSubview_(view)
+            view.layer().setCornerRadius_(_TRAY_BADGE_RADIUS)
+            # Kept in the middle as the button resizes: every margin flexible.
+            view.setAutoresizingMask_(1 | 4 | 8 | 32)
+            # Over the highlight's pill, when there is one, which shows round it.
+            button.addSubview_positioned_relativeTo_(view, NSWindowAbove, self._tray_pill)
             self._tray_badge = view
-        r, g, b = color
-        self._tray_badge.layer().setBackgroundColor_(
-            NSColor.colorWithSRGBRed_green_blue_alpha_(
-                r / 255, g / 255, b / 255, 1.0).CGColor())
+        self._tray_badge.setImage_(button.image())
+        self._tray_badge_color = color
+        self._paint_tray_badge(button)
+
+    def _paint_tray_badge(self, button) -> None:
+        """The backing's colour, halfway to the icon's ink as the bar is now:
+        a light tint on a dark bar, a dark one on a light bar. The pure colour
+        was close to a wallpaper of about its colour; blended with the ink it
+        stands apart from the bar the way the icon itself does."""
+        if self._tray_badge is None or self._tray_badge_color is None:
+            return
+        from AppKit import NSColor, NSColorSpace
+        ink = []
+        button.effectiveAppearance().performAsCurrentDrawingAppearance_(
+            lambda: ink.append(NSColor.labelColor().colorUsingColorSpace_(NSColorSpace.sRGBColorSpace())))
+        k = _TRAY_BADGE_BLEND
+        if ink and ink[0] is not None:
+            ir, ig, ib = ink[0].redComponent(), ink[0].greenComponent(), ink[0].blueComponent()
+        else:
+            ir = ig = ib = 1.0
+        r, g, b = (c / 255 for c in self._tray_badge_color)
+        rgb = (r + (ir - r) * k, g + (ig - g) * k, b + (ib - b) * k)
+        layer = self._tray_badge.layer()
+        painted = (rgb, self._tray_blinking)
+        if painted == self._tray_badge_painted and (
+                not self._tray_blinking or layer.animationForKey_("blink") is not None):
+            return  # as it is: a pulse going on is not started over
+        self._tray_badge_painted = painted
+        full = NSColor.colorWithSRGBRed_green_blue_alpha_(*rgb, 1.0).CGColor()
+        layer.setBackgroundColor_(full)
+        layer.removeAnimationForKey_("blink")
+        if self._tray_blinking:
+            from Quartz import (CAKeyframeAnimation, CAMediaTimingFunction,
+                                kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut)
+            faint = NSColor.colorWithSRGBRed_green_blue_alpha_(*rgb, _TRAY_BLINK_FAINT).CGColor()
+            pulse = CAKeyframeAnimation.animationWithKeyPath_("backgroundColor")
+            pulse.setValues_([faint, full, faint])
+            pulse.setKeyTimes_([0.0, _TRAY_BLINK_UP, 1.0])
+            pulse.setTimingFunctions_([
+                CAMediaTimingFunction.functionWithName_(kCAMediaTimingFunctionEaseOut),
+                CAMediaTimingFunction.functionWithName_(kCAMediaTimingFunctionEaseInEaseOut)])
+            pulse.setDuration_(_TRAY_BLINK)
+            pulse.setRepeatCount_(float("inf"))
+            layer.addAnimation_forKey_(pulse, "blink")
+
+    def set_tray_blinking(self, blinking: bool) -> None:
+        self._tray_blinking = bool(blinking)
+        if self._status_item is not None:
+            self._paint_tray_badge(self._status_item.button())
+
+    def set_tray_busy(self, busy: bool) -> None:
+        self._tray_busy = bool(busy)
+        if self._status_item is not None:
+            self._show_tray_bar(self._status_item.button())
+
+    def _show_tray_bar(self, button) -> None:
+        """The busy bar: a faint track under the image in the menu bar's ink,
+        a short stroke of it going from end to end and back. Core Animation
+        moves it, so nothing of the app runs for it."""
+        if not self._tray_busy:
+            if self._tray_bar is not None:
+                self._tray_bar.removeFromSuperview()
+                self._tray_bar = None
+            return
+        if self._tray_bar is not None:
+            return
+        from AppKit import NSMakeRect, NSView
+        from Quartz import (CABasicAnimation, CALayer, CAMediaTimingFunction,
+                            kCAMediaTimingFunctionEaseInEaseOut)
+        bounds = button.bounds()
+        bw, bh = bounds.size.width, bounds.size.height
+        image = button.image()
+        ih = image.size().height if image is not None else bh
+        w, h = min(_TRAY_BAR_WIDTH, bw), _TRAY_BAR_HEIGHT
+        # Just under the image, where the bar is tall enough for it (the bar
+        # by a notch is); on a lower bar over the image's foot, the most
+        # there is room for.
+        top = min((bh + ih) / 2 + 1.0, bh - h - 0.5)
+        if not button.isFlipped():
+            top = bh - top - h
+        bar = NSView.alloc().initWithFrame_(NSMakeRect((bw - w) / 2, top, w, h))
+        bar.setWantsLayer_(True)
+        track = bar.layer()
+        track.setCornerRadius_(h / 2)
+        track.setBackgroundColor_(_tray_ink(button, 0.25))
+        stroke = CALayer.layer()
+        sw = w * _TRAY_BAR_STROKE
+        stroke.setBounds_(((0, 0), (sw, h)))
+        stroke.setPosition_((sw / 2, h / 2))
+        stroke.setCornerRadius_(h / 2)
+        stroke.setBackgroundColor_(_tray_ink(button, 1.0))
+        sweep = CABasicAnimation.animationWithKeyPath_("position.x")
+        sweep.setFromValue_(sw / 2)
+        sweep.setToValue_(w - sw / 2)
+        sweep.setDuration_(_TRAY_BAR_SWEEP)
+        sweep.setAutoreverses_(True)
+        sweep.setRepeatCount_(float("inf"))
+        sweep.setTimingFunction_(
+            CAMediaTimingFunction.functionWithName_(kCAMediaTimingFunctionEaseInEaseOut))
+        stroke.addAnimation_forKey_(sweep, "sweep")
+        track.addSublayer_(stroke)
+        bar.setAutoresizingMask_(1 | 4 | 8 | 32)  # kept in the middle as the button resizes
+        button.addSubview_(bar)
+        self._tray_bar = bar
 
     def _show_main_window(self) -> None:
         if self._window is not None:

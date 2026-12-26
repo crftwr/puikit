@@ -1148,15 +1148,57 @@ class _ICONINFO(ctypes.Structure):
                 ("hbmColor", ctypes.c_void_p)]
 
 
+def _taskbar_ink() -> tuple[int, int, int]:
+    """The taskbar's text colour: black on a light taskbar, else white."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows"
+                            r"\CurrentVersion\Themes\Personalize") as key:
+            light = winreg.QueryValueEx(key, "SystemUsesLightTheme")[0]
+    except OSError:
+        light = 0
+    return (0, 0, 0) if light else (255, 255, 255)
+
+
+def _rounded_cover(x: float, y: float, size: int, radius: float) -> float:
+    """How much of the pixel centred at (x, y) a rounded square filling
+    ``size`` covers: a one-pixel ramp at its edge, the anti-aliasing."""
+    nx = min(max(x, radius), size - radius)
+    ny = min(max(y, radius), size - radius)
+    distance = ((x - nx) ** 2 + (y - ny) ** 2) ** 0.5
+    return min(1.0, max(0.0, radius + 0.5 - distance))
+
+
+def _back_with(pixels, size: int, color: tuple[int, int, int], radius: float) -> None:
+    """A rounded square in ``color`` under straight-alpha BGRA ``pixels``:
+    each pixel is what was there, over the colour."""
+    red, green, blue = color
+    for y in range(size):
+        for x in range(size):
+            under = _rounded_cover(x + 0.5, y + 0.5, size, radius)
+            if under <= 0:
+                continue
+            i = (y * size + x) * 4
+            top = pixels[i + 3] / 255
+            out_a = top + under * (1 - top)
+            for c, value in ((0, blue), (1, green), (2, red)):
+                pixels[i + c] = int(round(
+                    (pixels[i + c] * top + value * under * (1 - top)) / out_a)) if out_a else 0
+            pixels[i + 3] = int(round(out_a * 255))
+
+
 def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
-    """A copy of ``h_icon`` at the small-icon metric with a filled dot in
-    ``color`` at its top-right corner; 0 on failure. The caller owns the
-    returned handle (DestroyIcon).
+    """A copy of ``h_icon`` at the small-icon metric on a rounded square in
+    ``color`` halfway to the taskbar's ink: the icon a little smaller, the
+    colour round it, as macOS puts
+    a coloured backing under its status item's image. 0 on failure. The
+    caller owns the returned handle (DestroyIcon).
 
     Drawn into a 32-bit DIB with straight alpha, which is the form
     CreateIconIndirect takes for an alpha icon: the icon first (DrawIconEx
-    keeps its alpha), then the dot blended over it with an anti-aliased edge,
-    so it reads as a dot rather than a staircase at 16 px."""
+    keeps its alpha), then the colour blended in under it with an
+    anti-aliased edge, so its corners are round rather than a staircase at
+    16 px."""
     if not h_icon:
         return 0
     u, g = native.user32, native.gdi32
@@ -1192,29 +1234,17 @@ def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
         if not color_bitmap:
             return 0
         previous = g.SelectObject(hdc, color_bitmap)
-        u.DrawIconEx(hdc, 0, 0, h_icon, size, size, 0, None, DI_NORMAL)
+        inset = max(1, round(size * 0.125))
+        u.DrawIconEx(hdc, inset, inset, h_icon, size - 2 * inset, size - 2 * inset,
+                     0, None, DI_NORMAL)
         g.SelectObject(hdc, previous)
 
         pixels = (ctypes.c_ubyte * (size * size * 4)).from_address(bits.value)
-        radius = max(2.5, size * 0.2)
-        cx, cy = size - radius - 0.5, radius + 0.5
-        red, green, blue = color
-        for y in range(size):
-            for x in range(size):
-                # Coverage of this pixel by the dot, from the distance of its
-                # centre to the edge: a one-pixel ramp is the anti-aliasing.
-                distance = ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2) ** 0.5
-                cover = min(1.0, max(0.0, radius + 0.5 - distance))
-                if cover <= 0:
-                    continue
-                i = (y * size + x) * 4
-                under_a = pixels[i + 3] / 255
-                out_a = cover + under_a * (1 - cover)
-                for c, value in ((0, blue), (1, green), (2, red)):
-                    pixels[i + c] = int(round(
-                        (value * cover + pixels[i + c] * under_a * (1 - cover))
-                        / out_a)) if out_a else 0
-                pixels[i + 3] = int(round(out_a * 255))
+        # Halfway to the taskbar's ink, as on macOS: it stands apart from the
+        # taskbar the way its text does.
+        ink = _taskbar_ink()
+        _back_with(pixels, size, tuple(round(c + (i - c) * 0.5) for c, i in zip(color, ink)),
+                   size * 0.25)
 
         mask = g.CreateBitmap(size, size, 1, 1, None)
         icon_info = _ICONINFO(1, 0, 0, mask, color_bitmap)
@@ -1395,6 +1425,8 @@ class WindowsBackend(Backend):
         self._tray_menu = None
         self._tray_hicon = 0  # HICON loaded from set_tray(image=…); ours to destroy
         self._tray_badge = None  # the badge color, re-drawn on each image swap
+        self._tray_on_click = None  # set_tray's on_click: a left click calls it
+        self._tray_on_menu = None   # set_tray's on_menu: called before the menu opens
         # Windows has no built-in analogue of AppKit's NSWindow frame-autosave,
         # so this is emulated with a registry value under this name: the frame
         # is restored from it on open() and written back to it in close().
@@ -5374,13 +5406,18 @@ class WindowsBackend(Backend):
 
     def set_tray(self, title: str | None = None, menu: Any = None,
                  tooltip: str | None = None, image: str | None = None,
-                 badge: tuple[int, int, int] | None = None) -> None:
+                 badge: tuple[int, int, int] | None = None,
+                 on_click=None, on_menu=None) -> None:
         """System tray icon (Shell_NotifyIconW). ``image`` is a path to a
         ``.ico``, loaded at the small-icon metric; without it (or when loading
         fails) the icon is the host exe's embedded icon (same as the window
         class). ``title`` is used as the tooltip fallback since a text glyph
-        cannot be a tray icon on Windows. Left or right click opens ``menu``.
-        Passing neither ``title`` nor ``image`` removes."""
+        cannot be a tray icon on Windows. Left or right click opens ``menu``;
+        with ``on_click``, a left click calls it and the right click opens
+        ``menu``, after ``on_menu``. Passing neither ``title`` nor ``image``
+        removes."""
+        self._tray_on_click = on_click
+        self._tray_on_menu = on_menu if on_click is not None else None
         data = native.NOTIFYICONDATAW()
         data.cbSize = ctypes.sizeof(native.NOTIFYICONDATAW)
         data.hWnd = self._hwnd
@@ -5390,13 +5427,14 @@ class WindowsBackend(Backend):
                 native.shell32.Shell_NotifyIconW(native.NIM_DELETE, ctypes.byref(data))
                 self._tray_installed = False
                 self._tray_menu = None
+            self._tray_on_click = None
             self._destroy_tray_icon()
             return
         h_file_icon = _load_icon_file(image) if image is not None else 0
         h_icon, h_icon_sm = _load_app_icons()
         self._tray_badge = badge
         if badge is not None:
-            # A new icon with the dot drawn in, owned like a loaded file icon.
+            # A new icon with the badge drawn in, owned like a loaded file icon.
             badged = _badged_icon(h_file_icon or h_icon_sm or h_icon, badge)
             if badged:
                 if h_file_icon:
@@ -5439,6 +5477,29 @@ class WindowsBackend(Backend):
         data.dwInfoFlags = native.NIIF_INFO
         return bool(native.shell32.Shell_NotifyIconW(
             native.NIM_MODIFY, ctypes.byref(data)))
+
+    def tray_frame_px(self):
+        """Shell_NotifyIconGetRect, in virtual-screen pixels. An icon in the
+        overflow area, while that is closed, has no place on any screen and
+        gives None, as does a failure."""
+        if not self._tray_installed:
+            return None
+        ident = native.NOTIFYICONIDENTIFIER()
+        ident.cbSize = ctypes.sizeof(native.NOTIFYICONIDENTIFIER)
+        ident.hWnd = self._hwnd
+        ident.uID = _TRAY_ICON_ID
+        rect = wintypes.RECT()
+        if native.shell32.Shell_NotifyIconGetRect(ctypes.byref(ident), ctypes.byref(rect)) != 0:
+            return None
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        if width <= 0 or height <= 0:
+            return None
+        frame = (float(rect.left), float(rect.top), float(width), float(height))
+        cx, cy = frame[0] + width / 2, frame[1] + height / 2
+        if not any(x <= cx < x + w and y <= cy < y + h
+                   for (x, y, w, h), _ in self.screen_frames()):
+            return None
+        return frame
 
     def set_tray_image(self, image: str | None) -> None:
         """Swap the icon alone (NIM_MODIFY with NIF_ICON): the menu and the
@@ -6375,9 +6436,21 @@ class WindowsBackend(Backend):
                 if on_click is not None:
                     on_click()
                 return 0
-            # Left or right click on the tray icon opens the tray menu.
+            # A left click calls on_click when there is one; otherwise left
+            # or right click on the tray icon opens the tray menu.
+            if lparam == native.WM_LBUTTONUP and self._tray_on_click is not None:
+                try:
+                    self._tray_on_click()
+                except Exception:
+                    logging.getLogger(__name__).exception("tray on_click failed")
+                return 0
             if lparam in (native.WM_LBUTTONUP, native.WM_RBUTTONUP) \
                     and self._tray_menu is not None:
+                if self._tray_on_menu is not None:
+                    try:
+                        self._tray_on_menu()
+                    except Exception:
+                        logging.getLogger(__name__).exception("tray on_menu failed")
                 pt = wintypes.POINT()
                 native.user32.GetCursorPos(ctypes.byref(pt))
                 from . import _win32_menu

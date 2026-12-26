@@ -379,6 +379,11 @@ class WindowHandle:
         somewhere else. The eye catches it as the opposite edge twitching
         with every step of the drag."""
 
+    def set_opacity(self, opacity: float) -> None:
+        """How opaque the whole window is, 0.0 to 1.0, for fading it in and
+        out as a macOS popover or menu does. A no-op where the backend cannot
+        (the base, Windows): there the window simply shows and hides."""
+
     @property
     def corner_radius_px(self) -> float:
         """The radius the platform clips this window's corners to, in the
@@ -1483,7 +1488,9 @@ class Backend(ABC):
 
     def set_tray(self, title: str | None = None, menu: Any = None,
                  tooltip: str | None = None, image: str | None = None,
-                 badge: tuple[int, int, int] | None = None) -> None:
+                 badge: tuple[int, int, int] | None = None,
+                 on_click: Callable[[], None] | None = None,
+                 on_menu: Callable[[], None] | None = None) -> None:
         """System tray icon / macOS menu bar extra (capability "system_tray").
         ``title`` is short text/emoji shown in the bar. ``image`` is a path to
         an icon file shown instead of the text; formats are per-OS (the caller
@@ -1502,8 +1509,44 @@ class Backend(ABC):
         shows none, and each call states the badge afresh. It is drawn *over*
         the image rather than baked into it, which is what lets it carry a
         color on macOS: a ``…Template`` image is ink only, recolored by the
-        system, and stays so with a red dot beside it."""
+        system, and stays so with a red dot beside it.
+
+        ``on_click`` makes the item open the app's own window instead, the
+        way a menu bar extra opens a popover and a tray icon a flyout: a
+        primary click calls it on the main thread, and ``menu`` opens on a
+        secondary click (right click, or Control-click on macOS). Without it
+        any click opens ``menu``, as before. Each call states it afresh;
+        ``tray_frame_px`` says where to put such a window. ``on_menu``, with
+        ``on_click``, is called just before that menu opens, for the app to
+        put its window away first, as a popover goes when its item's menu is
+        opened. It has to do that at once: while the menu is open, macOS runs
+        no ordinary timer, so an animation would wait for the menu."""
         raise CapabilityNotSupported("system_tray")
+
+    def tray_frame_px(self) -> tuple[float, float, float, float] | None:
+        """Where the tray item is: its ``(x, y, w, h)`` in the portable
+        screen coordinates ``screen_frames()`` / ``WindowHandle.frame_px()``
+        use, or None - no item, a backend without one, or an icon the OS
+        keeps out of sight (Windows' overflow area while it is closed). A
+        window opened from ``set_tray``'s ``on_click`` goes just below it
+        (macOS's menu bar) or just above it (a taskbar at the bottom)."""
+        return None
+
+    def set_tray_highlighted(self, highlighted: bool) -> None:
+        """Show the tray item pressed while the window it opened is open, as
+        macOS does for a menu bar extra's popover. A no-op where the OS has
+        no such look (Windows) or there is no item."""
+
+    def set_tray_busy(self, busy: bool) -> None:
+        """Show that the app works on, by a thin bar under the tray item's
+        image, a short stroke moving along it: for work whose end is not
+        known. It stays through ``set_tray`` calls until turned off. A no-op
+        where the backend has no way to draw it, or there is no item."""
+
+    def set_tray_blinking(self, blinking: bool) -> None:
+        """Make the badge ``set_tray`` gave pulse: quickly to its full colour,
+        and slowly fainter again, over and over, until turned off or the
+        badge goes. A no-op without a badge, or where the backend cannot."""
 
     def post_notification(self, title: str, text: str = "",
                           on_click: Callable[[], None] | None = None) -> bool:

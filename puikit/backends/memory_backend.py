@@ -86,6 +86,7 @@ class _MemoryWindowHandle(WindowHandle):
         self.width = width
         self.height = height
         self.title = title
+        self.opacity = 1.0       # set_opacity
         self.window_style = style if style is not None else WindowStyle()
         self.visible = True
         self.active = True  # tests model "shown but not taking keys" with this
@@ -119,6 +120,9 @@ class _MemoryWindowHandle(WindowHandle):
 
     def set_title(self, title: str) -> None:
         self.title = title
+
+    def set_opacity(self, opacity: float) -> None:
+        self.opacity = min(1.0, max(0.0, float(opacity)))
 
     def frame_px(self) -> tuple[float, float, float, float] | None:
         return (self.x, self.y, float(self.width), float(self.height))
@@ -238,6 +242,12 @@ class MemoryBackend(Backend):
         self.tray_calls: list[tuple] = []  # (title, menu, tooltip, image) per set_tray
         self.tray_badges = []   # set_tray(badge=...) per call, in order
         self.tray_images = []   # set_tray_image(...) per call, in order
+        self.tray_on_click = None  # the last set_tray's on_click; click_tray() calls it
+        self.tray_on_menu = None   # its on_menu; open_tray_menu() calls it
+        self.tray_frame = None     # what tray_frame_px() answers while there is an item
+        self.tray_highlighted = False
+        self.tray_busy = False
+        self.tray_blinking = False
         self.shared: list[tuple[list[str], Any]] = []  # (paths, anchor) per share_files
         self.clear()
 
@@ -354,10 +364,45 @@ class MemoryBackend(Backend):
         self.tray_images.append(image)
 
     def set_tray(self, title=None, menu=None, tooltip=None, image=None,
-                 badge=None) -> None:
+                 badge=None, on_click=None, on_menu=None) -> None:
         # Kept apart from tray_calls, whose 4-tuples callers already unpack.
         self.tray_calls.append((title, menu, tooltip, image))
         self.tray_badges.append(badge)
+        removed = title is None and image is None
+        self.tray_on_click = None if removed else on_click
+        self.tray_on_menu = None if removed or on_click is None else on_menu
+        if removed:
+            self.tray_highlighted = False
+            self.tray_busy = self.tray_blinking = False
+
+    def click_tray(self) -> bool:
+        """A primary click on the tray item, as a test sends it: on_click
+        runs. Whether there was one to run."""
+        if self.tray_on_click is None:
+            return False
+        self.tray_on_click()
+        return True
+
+    def open_tray_menu(self):
+        """A secondary click on the tray item, as a test sends it: on_menu
+        runs, and the menu it opens is returned."""
+        if self.tray_on_menu is not None:
+            self.tray_on_menu()
+        return self.tray_calls[-1][1] if self.tray_calls else None
+
+    def tray_frame_px(self):
+        has_item = bool(self.tray_calls) and any(
+            v is not None for v in (self.tray_calls[-1][0], self.tray_calls[-1][3]))
+        return self.tray_frame if has_item else None
+
+    def set_tray_highlighted(self, highlighted: bool) -> None:
+        self.tray_highlighted = bool(highlighted)
+
+    def set_tray_busy(self, busy: bool) -> None:
+        self.tray_busy = bool(busy)
+
+    def set_tray_blinking(self, blinking: bool) -> None:
+        self.tray_blinking = bool(blinking)
 
     PLATFORM_NAME = "memory"
 
