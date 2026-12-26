@@ -2716,7 +2716,7 @@ def test_a_press_in_a_secondary_window_captures_that_window(monkeypatch):
 
 
 def test_badged_icon_draws_the_dot_into_a_new_icon():
-    """set_tray(badge=...) on Windows composites the dot into a copy of the
+    """set_tray(badge=...) on Windows composites the badge into a copy of the
     tray icon: a new handle the caller owns, the original left untouched."""
     import ctypes
 
@@ -2729,6 +2729,40 @@ def test_badged_icon_draws_the_dot_into_a_new_icon():
     assert badged and badged != h_small
     wb.native.user32.DestroyIcon.argtypes = (ctypes.c_void_p,)
     assert wb.native.user32.DestroyIcon(ctypes.c_void_p(badged))
+
+
+def test_tray_icon_draws_the_busy_bar_and_a_faint_badge():
+    import ctypes
+
+    from puikit.backends import windows_backend as wb
+
+    _h_icon, h_small = wb._load_app_icons()
+    if not h_small:
+        pytest.skip("no app icon to draw on in this process")
+    for args in (((255, 149, 0), 0.3, None), (None, 1.0, 0.5), ((0, 122, 204), 1.0, 1.0)):
+        drawn = wb._tray_icon(h_small, *args)
+        assert drawn and drawn != h_small
+        wb.native.user32.DestroyIcon.argtypes = (ctypes.c_void_p,)
+        assert wb.native.user32.DestroyIcon(ctypes.c_void_p(drawn))
+
+
+def test_the_tray_icon_is_drawn_again_while_it_blinks_or_is_busy():
+    """Windows has no animation for a tray icon: a timer draws it again while
+    the badge pulses or the bar is busy, and stops when neither is."""
+    backend = WindowsBackend()
+    backend.open()
+    try:
+        backend.set_tray(title="probe", badge=(255, 149, 0))
+        assert not backend._tray_moving, "a steady badge needs no redraw"
+        backend.set_tray_blinking(True)
+        assert backend._tray_moving
+        backend.set_tray_blinking(False)
+        backend.set_tray_busy(True)
+        assert backend._tray_moving
+        backend.set_tray()
+        assert not backend._tray_busy and not backend._tray_blinking
+    finally:
+        backend.close()
 
 
 def test_app_icons_are_loaded_once():
