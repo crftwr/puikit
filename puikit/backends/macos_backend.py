@@ -1897,14 +1897,12 @@ def _tray_image_is_template(path: str) -> bool:
     return stem.endswith("Template")
 
 
-#: The tray badge dot's diameter, in points, its ring included. A coloured
-#: dot alone was lost on a wallpaper of about its colour, so it is ringed in a
-#: darker shade of itself: that reads on light, dark and coloured bars alike,
-#: and as one thing with the dot (a ring in the icon's ink read as the icon
-#: changing its shape).
-_TRAY_BADGE_SIZE = 9.0
-_TRAY_BADGE_RING = 1.5
-_TRAY_BADGE_SHADE = 0.55
+#: The tray badge's rounded backing, in points: as far beyond the image's
+#: sides and top and bottom (a negative margin is inside it), and its corners'
+#: radius. About the size of the input source's [あ] in the menu bar.
+_TRAY_BADGE_SIDE = 2.0
+_TRAY_BADGE_TOP = -0.5
+_TRAY_BADGE_RADIUS = 4.5
 
 
 def _tray_ink(button, alpha: float):
@@ -2221,7 +2219,7 @@ class MacOSBackend(Backend):
         self._notifications_refused = False
         self._notification_clicks = {}  # identifier -> on_click, oldest first
         self._tray_responder = None   # retained menu responder
-        self._tray_badge = None       # the badge dot's NSView, if shown
+        self._tray_badge = None       # the badge's coloured backing NSView, if shown
         self._tray_images = {}        # path -> NSImage, for set_tray_image frames
         self._tray_on_click = None    # set_tray's on_click: the menu waits for a secondary click
         self._tray_on_menu = None     # set_tray's on_menu: called before that menu opens
@@ -2739,15 +2737,21 @@ class MacOSBackend(Backend):
                     return
                 self._tray_images[image] = ns_image
         self._status_item.button().setImage_(ns_image)
+        if self._tray_badge is not None:
+            self._tray_badge.setImage_(ns_image)  # the same frame, white on the colour
 
     def _set_tray_badge(self, button, color) -> None:
-        """Show, recolor or remove the badge dot on the status item.
+        """Show, recolor or remove the badge: a rounded backing in ``color``
+        where the status item's image is, the image drawn white on it.
 
-        A layer-backed subview over the button rather than pixels in the
-        image: the image stays a template, so the system keeps recoloring the
-        keycap for light and dark menu bars and for the open-menu highlight,
-        and only the dot carries a fixed color - which a template cannot."""
-        from AppKit import NSColor, NSMakeRect, NSView
+        A subview over the button draws over what the button draws, so the
+        backing is an image view of its own, the same image in it: the
+        button's image stays a template, recolored by the system, and the
+        icon keeps its place and its shape. A dot beside or over it was lost
+        on a wallpaper of about its colour, read as the icon changing its
+        shape, or moved the icon to make room."""
+        from AppKit import (NSColor, NSImageAlignCenter, NSImageScaleNone, NSImageView,
+                            NSMakeRect)
         if color is None:
             if self._tray_badge is not None:
                 self._tray_badge.removeFromSuperview()
@@ -2755,31 +2759,28 @@ class MacOSBackend(Backend):
             return
         if self._tray_badge is None:
             bounds = button.bounds()
-            size = _TRAY_BADGE_SIZE
-            # At the right of the image, halfway down: an app leaves room
-            # for it there in a wide image, so that the dot covers nothing of
-            # what the image draws and the item keeps its width.
             image = button.image()
-            iw = image.size().width if image is not None else 0
-            right = (bounds.size.width + iw) / 2 if iw else bounds.size.width
-            left = min(right - size, bounds.size.width - size)
-            top = (bounds.size.height - size) / 2
-            view = NSView.alloc().initWithFrame_(NSMakeRect(left, top, size, size))
+            iw, ih = ((image.size().width, image.size().height)
+                      if image is not None else (bounds.size.width, bounds.size.height))
+            w = min(bounds.size.width, iw + 2 * _TRAY_BADGE_SIDE)
+            h = min(bounds.size.height, ih + 2 * _TRAY_BADGE_TOP)
+            view = NSImageView.alloc().initWithFrame_(NSMakeRect(
+                (bounds.size.width - w) / 2, (bounds.size.height - h) / 2, w, h))
+            view.setImageScaling_(NSImageScaleNone)
+            view.setImageAlignment_(NSImageAlignCenter)
+            # White on the colour, on a light menu bar as on a dark one.
+            view.setContentTintColor_(NSColor.whiteColor())
             view.setWantsLayer_(True)
-            view.layer().setCornerRadius_(size / 2)
-            view.layer().setBorderWidth_(_TRAY_BADGE_RING)
-            # Kept at the right edge and halfway down as the button resizes:
-            # NSViewMinXMargin, NSViewMinYMargin and NSViewMaxYMargin.
-            view.setAutoresizingMask_(1 | 8 | 32)
-            button.addSubview_(view)
+            view.layer().setCornerRadius_(_TRAY_BADGE_RADIUS)
+            # Kept in the middle as the button resizes: every margin flexible.
+            view.setAutoresizingMask_(1 | 4 | 8 | 32)
+            # Over the highlight's pill, when there is one, which shows round it.
+            button.addSubview_positioned_relativeTo_(view, NSWindowAbove, self._tray_pill)
             self._tray_badge = view
+        self._tray_badge.setImage_(button.image())
         r, g, b = color
-        layer = self._tray_badge.layer()
-        layer.setBackgroundColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(
-            r / 255, g / 255, b / 255, 1.0).CGColor())
-        k = _TRAY_BADGE_SHADE
-        layer.setBorderColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(
-            r * k / 255, g * k / 255, b * k / 255, 1.0).CGColor())
+        self._tray_badge.layer().setBackgroundColor_(
+            NSColor.colorWithSRGBRed_green_blue_alpha_(r / 255, g / 255, b / 255, 1.0).CGColor())
 
     def _show_main_window(self) -> None:
         if self._window is not None:

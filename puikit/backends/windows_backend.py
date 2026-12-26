@@ -1148,37 +1148,44 @@ class _ICONINFO(ctypes.Structure):
                 ("hbmColor", ctypes.c_void_p)]
 
 
-def _blend_disc(pixels, size: int, cx: float, cy: float, radius: float,
-                color: tuple[int, int, int]) -> None:
-    """A filled disc over straight-alpha BGRA ``pixels``, its edge a one-pixel
-    ramp of coverage from each pixel centre's distance: the anti-aliasing."""
+def _rounded_cover(x: float, y: float, size: int, radius: float) -> float:
+    """How much of the pixel centred at (x, y) a rounded square filling
+    ``size`` covers: a one-pixel ramp at its edge, the anti-aliasing."""
+    nx = min(max(x, radius), size - radius)
+    ny = min(max(y, radius), size - radius)
+    distance = ((x - nx) ** 2 + (y - ny) ** 2) ** 0.5
+    return min(1.0, max(0.0, radius + 0.5 - distance))
+
+
+def _back_with(pixels, size: int, color: tuple[int, int, int], radius: float) -> None:
+    """A rounded square in ``color`` under straight-alpha BGRA ``pixels``:
+    each pixel is what was there, over the colour."""
     red, green, blue = color
     for y in range(size):
         for x in range(size):
-            distance = ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2) ** 0.5
-            cover = min(1.0, max(0.0, radius + 0.5 - distance))
-            if cover <= 0:
+            under = _rounded_cover(x + 0.5, y + 0.5, size, radius)
+            if under <= 0:
                 continue
             i = (y * size + x) * 4
-            under_a = pixels[i + 3] / 255
-            out_a = cover + under_a * (1 - cover)
+            top = pixels[i + 3] / 255
+            out_a = top + under * (1 - top)
             for c, value in ((0, blue), (1, green), (2, red)):
                 pixels[i + c] = int(round(
-                    (value * cover + pixels[i + c] * under_a * (1 - cover))
-                    / out_a)) if out_a else 0
+                    (pixels[i + c] * top + value * under * (1 - top)) / out_a)) if out_a else 0
             pixels[i + 3] = int(round(out_a * 255))
 
 
 def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
-    """A copy of ``h_icon`` at the small-icon metric with a filled dot in
-    ``color``, ringed in a darker shade of it, at the middle of its right
-    edge; 0 on failure. The caller owns the
-    returned handle (DestroyIcon).
+    """A copy of ``h_icon`` at the small-icon metric on a rounded square in
+    ``color``: the icon a little smaller, the colour round it, as macOS puts
+    a coloured backing under its status item's image. 0 on failure. The
+    caller owns the returned handle (DestroyIcon).
 
     Drawn into a 32-bit DIB with straight alpha, which is the form
     CreateIconIndirect takes for an alpha icon: the icon first (DrawIconEx
-    keeps its alpha), then the dot blended over it with an anti-aliased edge,
-    so it reads as a dot rather than a staircase at 16 px."""
+    keeps its alpha), then the colour blended in under it with an
+    anti-aliased edge, so its corners are round rather than a staircase at
+    16 px."""
     if not h_icon:
         return 0
     u, g = native.user32, native.gdi32
@@ -1214,18 +1221,13 @@ def _badged_icon(h_icon: int, color: tuple[int, int, int]) -> int:
         if not color_bitmap:
             return 0
         previous = g.SelectObject(hdc, color_bitmap)
-        u.DrawIconEx(hdc, 0, 0, h_icon, size, size, 0, None, DI_NORMAL)
+        inset = max(1, round(size * 0.125))
+        u.DrawIconEx(hdc, inset, inset, h_icon, size - 2 * inset, size - 2 * inset,
+                     0, None, DI_NORMAL)
         g.SelectObject(hdc, previous)
 
         pixels = (ctypes.c_ubyte * (size * size * 4)).from_address(bits.value)
-        # Ringed in a darker shade of itself, as on macOS: a coloured dot
-        # alone was lost on a background of about its colour. At the right,
-        # halfway down: a tray icon is square, so that is its right edge.
-        radius = max(4.0, size * 0.28)
-        ring = max(1.0, size * 0.08)
-        cx, cy = size - radius, size / 2
-        _blend_disc(pixels, size, cx, cy, radius, tuple(round(c * 0.55) for c in color))
-        _blend_disc(pixels, size, cx, cy, radius - ring, color)
+        _back_with(pixels, size, color, size * 0.25)
 
         mask = g.CreateBitmap(size, size, 1, 1, None)
         icon_info = _ICONINFO(1, 0, 0, mask, color_bitmap)
@@ -5415,7 +5417,7 @@ class WindowsBackend(Backend):
         h_icon, h_icon_sm = _load_app_icons()
         self._tray_badge = badge
         if badge is not None:
-            # A new icon with the dot drawn in, owned like a loaded file icon.
+            # A new icon with the badge drawn in, owned like a loaded file icon.
             badged = _badged_icon(h_file_icon or h_icon_sm or h_icon, badge)
             if badged:
                 if h_file_icon:
