@@ -2,7 +2,8 @@
 
 import pytest
 
-from puikit import Event, EventType, Panel, PROFILE_GUI_DESKTOP, PROFILE_TUI, TextAttribute
+from puikit import (Event, EventType, Font, Panel, PROFILE_GUI_DESKTOP, PROFILE_TUI, Style,
+                    TextAttribute)
 from puikit.backends.memory_backend import MemoryBackend
 from puikit.widgets.button import _FOCUS_RING
 from puikit.widgets import (
@@ -1136,6 +1137,34 @@ def test_textblock_select_all_copies_all_rows(backend):
     panel.dispatch_event(_key("a", char="a", modifiers=frozenset({"cmd"})))
     panel.dispatch_event(_key("c", char="c", modifiers=frozenset({"cmd"})))
     assert panel.get_clipboard() == "ab\ncd"
+
+
+@pytest.mark.parametrize("font", [None, Font(size=13)])
+@pytest.mark.parametrize("wrap", ["word", "char"])
+@pytest.mark.parametrize("w", range(1, 30, 3))
+def test_textblock_copy_does_not_carry_the_wrap(backend, wrap, w, font):
+    text = ("  indented words,  with   uneven spaces between them\n\n"
+            "日本語の文章は、空白なしで折り返されます。mixed テーブル ⚠️ end\n"
+            "/a/very/long/path/with-no-spaces/at/all.txt done")
+    panel = Panel(backend)
+    block = TextBlock(text, style=Style(font=font), wrap=wrap, selectable=True)
+    panel.add(block, x=0, y=0, w=w, h=8)
+    panel.render()
+    assert len(block._sel_glyphs) > 4
+    block._select_all()
+    assert block.selection_text() == text
+
+
+def test_textblock_partial_copy_across_a_wrap(backend):
+    panel = Panel(backend)
+    block = TextBlock("alpha beta gamma delta\nnext", wrap=True, selectable=True)
+    panel.add(block, x=0, y=0, w=11, h=4)
+    panel.render()
+    panel.dispatch_event(Event(type=EventType.MOUSE_DOWN, x=6, y=0, button="left"))
+    panel.dispatch_event(Event(type=EventType.MOUSE_DRAG, x=5, y=1, button="left"))
+    assert block.selection_text() == "beta gamma"
+    panel.dispatch_event(Event(type=EventType.MOUSE_DRAG, x=2, y=2, button="left"))
+    assert block.selection_text() == "beta gamma delta\nne"
 
 
 # --- hover / accent ----------------------------------------------------------

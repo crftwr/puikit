@@ -49,6 +49,7 @@ from ..text import (
     may_break_between,
     truncate_to_width,
     word_bounds,
+    wrap_gaps,
     wrap_text,
 )
 from ..theme import DEFAULT_THEME
@@ -653,7 +654,9 @@ class LogView(Widget):
             if self.wrap:
                 li = bisect.bisect_right(self._row_starts, r) - 1
                 if li != line:
-                    line, gaps = li, self._wrap_gaps(li)
+                    line = li
+                    gaps = wrap_gaps(self.lines[li][0],
+                                     [seg for seg, _style in self._wrap_rows[li]])
                 sub = r - self._row_starts[li]
                 gap = gaps[sub]
             if r > r0 and not sub:
@@ -663,21 +666,6 @@ class LogView(Widget):
                 parts.append(gap)
             parts.append("".join(glyphs[start:end]))
         return "".join(parts)
-
-    def _wrap_gaps(self, li: int) -> list[str]:
-        """What stood before each display row of logical line ``li``: the
-        whitespace the wrap dropped there, "" where it dropped none. Read back
-        from the line itself, so wrapping has nothing more to keep."""
-        text = self.lines[li][0]
-        gaps: list[str] = []
-        end = 0
-        for seg, _style in self._wrap_rows[li]:  # type: ignore[index]
-            # Only whitespace is ever dropped, and no row after it starts with
-            # any: the first place the row is found is where it was.
-            at = text.find(seg, end)
-            gaps.append(text[end:at])
-            end = at + len(seg)
-        return gaps
 
     def clear_selection(self) -> None:
         """Drop any active selection (and its highlight), leaving the buffer and

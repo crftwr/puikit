@@ -524,6 +524,22 @@ def wrap_text(text: str, width: float, measure, *, word: bool = True) -> list[st
     return lines or [""]
 
 
+def wrap_gaps(text: str, rows: list[str]) -> list[str]:
+    """What stood in ``text`` before each of the ``rows`` it was wrapped into:
+    the whitespace the wrap dropped there, "" where it dropped none. A copy puts
+    these back between the rows, so where the view wrapped never shows. Works
+    for :func:`wrap_text` and any wrap that, like it, drops only whitespace."""
+    gaps: list[str] = []
+    end = 0
+    for row in rows:
+        # No row after dropped whitespace starts with any, so the first place
+        # the row is found is where it was.
+        at = text.find(row, end)
+        gaps.append(text[end:at])
+        end = at + len(row)
+    return gaps
+
+
 # --- scramble primitives (used by puikit.textfx) ---------------------------------
 #
 # Junk glyphs for the un-revealed tail of a text reveal, split by rendered width
