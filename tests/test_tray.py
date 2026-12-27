@@ -131,6 +131,13 @@ def test_memory_backend_calls_on_menu_before_the_menu_only_with_on_click():
     assert called == [1], "without on_click any click opens the menu, as before"
 
 
+def test_memory_backend_secondary_click_without_a_menu_calls_on_click():
+    backend = MemoryBackend(width=20, height=5)
+    clicks = []
+    backend.set_tray(image="/x/a.png", on_click=lambda: clicks.append(1))
+    assert backend.open_tray_menu() is None and clicks == [1]
+
+
 def test_window_opacity_is_a_base_no_op_and_recorded_in_memory():
     from puikit.backend import WindowHandle
     assert WindowHandle.set_opacity(None, 0.5) is None

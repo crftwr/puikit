@@ -385,7 +385,10 @@ class MemoryBackend(Backend):
 
     def open_tray_menu(self):
         """A secondary click on the tray item, as a test sends it: on_menu
-        runs, and the menu it opens is returned."""
+        runs, and the menu it opens is returned. With no menu, on_click runs."""
+        if self.tray_on_click is not None and self.tray_calls[-1][1] is None:
+            self.tray_on_click()
+            return None
         if self.tray_on_menu is not None:
             self.tray_on_menu()
         return self.tray_calls[-1][1] if self.tray_calls else None

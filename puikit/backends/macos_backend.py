@@ -2627,7 +2627,7 @@ class MacOSBackend(Backend):
 
     def _tray_clicked(self) -> None:
         """The status item was pressed while ``on_click`` is set: the menu on
-        a secondary click, otherwise the app's own window."""
+        a secondary click, if there is one, otherwise the app's own window."""
         event = NSApp.currentEvent()
         secondary = event is not None and (
             int(event.type()) in (int(NSEventTypeRightMouseDown), int(NSEventTypeRightMouseUp))
@@ -2652,7 +2652,7 @@ class MacOSBackend(Backend):
                     self._status_item.setMenu_(None)
             return
         on_click = self._tray_on_click
-        if on_click is not None and not secondary:
+        if on_click is not None:
             try:
                 on_click()
             except Exception:
@@ -6505,6 +6505,7 @@ class MacOSBackend(Backend):
         # thread — so a right-click that moved the cursor onto the clicked row
         # left the old frame up while the menu was open, and nothing showed
         # which row the menu was for. One synchronous draw, once per menu.
+        # In the window it was asked for in, which may be a secondary one.
         view = self._target_view()
         if view is not None:
             view.displayIfNeeded()
@@ -6512,7 +6513,7 @@ class MacOSBackend(Backend):
         # the menu closes: the UI thread is held for as long as the user reads
         # the menu, which is theirs to spend, not a stall.
         with self._watchdog_paused():
-            ns_menu.popUpMenuPositioningItem_atLocation_inView_(None, point, self._view)
+            ns_menu.popUpMenuPositioningItem_atLocation_inView_(None, point, view)
         if on_done is not None:
             on_done()
 
