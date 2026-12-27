@@ -708,6 +708,33 @@ def test_begin_end_text_input_toggle_the_context():
     assert spy.calls == ["deactivate"]
 
 
+def test_losing_focus_mid_composition_does_not_render_inside_the_frame(monkeypatch):
+    # Panel.render calls end_text_input when the focused field is gone. The
+    # composition it tears down says so in an event, and an app renders on every
+    # event: that was a frame inside the frame, and the process ended.
+    from Foundation import NSMakeRange
+    from puikit.event import EventType
+
+    backend = MacOSBackend()
+    view, _spy = _view_with_spy()
+    backend._view = view
+    view.backend = backend
+    seen, posted = [], []
+    backend._handler = lambda event: seen.append(event)
+    monkeypatch.setattr(backend, "call_on_main_thread", posted.append)
+    backend.begin_text_input()
+    view.setMarkedText_selectedRange_replacementRange_(
+        "にほ", NSMakeRange(2, 0), NSMakeRange(0, 0))
+    seen.clear()
+
+    backend.end_text_input()
+    assert seen == [], "not from inside the call"
+    assert not view.hasMarkedText()
+    for callback in posted:
+        callback()
+    assert [(e.type, e.hints["preedit"]) for e in seen] == [(EventType.IME_COMPOSITION, "")]
+
+
 def _batch_segments(backend, text):
     """The column segmentation _render_text performs, as (text, column) pairs:
     one entry per batched run or solo glyph. Mirrors the draw loop without
