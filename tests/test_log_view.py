@@ -129,6 +129,40 @@ def test_logview_select_all_and_copy(backend):
     assert panel.get_clipboard() == "alpha\nbeta"
 
 
+_COPY_LINES = [
+    "  indented words,  with   uneven spaces between them",
+    "",
+    "日本語のログは、空白なしで折り返されます。mixed テーブル ⚠️ end",
+    "/a/very/long/path/with-no-spaces/at/all/in/it.log done",
+]
+
+
+@pytest.mark.parametrize("font", [None, Font(size=13)])
+@pytest.mark.parametrize("wrap", ["word", "char"])
+@pytest.mark.parametrize("w", range(2, 30, 3))
+def test_logview_copy_does_not_carry_the_wrap(backend, wrap, w, font):
+    panel = Panel(backend)
+    log = LogView([(t, Style(font=font)) for t in _COPY_LINES], wrap=wrap, auto_scroll=False)
+    panel.add(log, x=0, y=0, w=w, h=5)
+    panel.render()
+    assert log._total_rows > len(_COPY_LINES)
+    log._select_all()
+    assert log.selection_text() == "\n".join(_COPY_LINES)
+
+
+def test_logview_partial_copy_across_a_wrap(backend):
+    panel = Panel(backend)
+    log = LogView(["alpha beta gamma delta", "next"], wrap=True, auto_scroll=False)
+    panel.add(log, x=0, y=0, w=12, h=5)  # a column goes to the scrollbar
+    panel.render()
+    assert [log._row_at(i)[0].rstrip() for i in range(3)] == ["alpha beta", "gamma delta", "next"]
+    log._sel_anchor, log._sel_cursor = (0, 6), (1, 5)
+    assert log.selection_text() == "beta gamma"
+    # From inside a continuation row on into the next line.
+    log._sel_anchor, log._sel_cursor = (1, 6), (2, 2)
+    assert log.selection_text() == "delta\nne"
+
+
 def test_logview_selection_color_tracks_focus(backend):
     panel = Panel(backend)
     log = LogView(["alpha"], auto_scroll=False)
