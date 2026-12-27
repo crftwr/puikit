@@ -396,8 +396,13 @@ class DrawContext:
         text_variant: Any = None,
         translucent: bool = False,
         bleed: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
+        ink: bool = False,
     ):
         self._backend = backend
+        # Auto-ink for this subtree even where the Panel's auto_ink is off: a
+        # list's selected row asks it (hints["ink"]), so a row widget's own
+        # colors stay legible on the selection fill. Inherited by children.
+        self._ink = ink
         self._rect = rect
         # How far past each edge (left, top, right, bottom; base units) this
         # widget may draw: the margin of the LayoutView around it, on the edges
@@ -439,6 +444,11 @@ class DrawContext:
         self._fills: list[tuple[float, float, float, float, Any]] = []
         self._big_fills: list[tuple[float, float, float, float, Any]] = []
 
+    def _auto_ink(self) -> bool:
+        """Whether text here is lifted to a legible floor: the Panel's
+        auto_ink, or this subtree's own ask (see ``_ink``)."""
+        return self._ink or bool(getattr(self._panel, "auto_ink", False))
+
     def _text_style(self, style: Style, ink: bool = True, over_fill: bool = False) -> Style:
         """Resolve a Style for drawing/measuring *text*: the shared `_resolve`
         seam, plus a theme-driven default foreground. A text run that names no
@@ -456,7 +466,7 @@ class DrawContext:
             # styles over and over, and each resolve built new Style objects.
             theme = panel.theme
             key = ("text", style, ink, over_fill, None if theme is None else theme.text,
-                   bool(getattr(panel, "auto_ink", False)), self._background, id(self._caps),
+                   self._auto_ink(), self._background, id(self._caps),
                    self._ink_veil())
             memo = getattr(panel, "_style_memo", None)
             hit = memo.get(key) if memo is not None else None
@@ -480,7 +490,7 @@ class DrawContext:
         # fill, where the glyphs land on whatever a widget painted underneath and
         # that widget owns the contrast (e.g. a cursor row that strokes an outline
         # over its own fill).
-        if (ink and self._panel is not None and getattr(self._panel, "auto_ink", False)
+        if (ink and self._panel is not None and self._auto_ink()
                 and resolved.fg is not None and resolved.bg is not None
                 and not is_transparent(resolved.fg) and not is_transparent(resolved.bg)):
             inked = self._ink_for(resolved.fg, resolved.bg, _auto_ink_target(resolved.attr))
@@ -2016,6 +2026,7 @@ class DrawContext:
             bleed=bleed,
             # Pointer work (hover, a row under the pointer) reaches the margin too.
             hit_rect=clip if bleed != _NO_BLEED else None,
+            ink=self._ink or bool(hints.get("ink", False)),
         )
         widget.draw(child_ctx)
         child_ctx._close()
