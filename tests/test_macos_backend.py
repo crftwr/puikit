@@ -1220,6 +1220,16 @@ class TestOverlayInputWindow:
         # which for this window is always.
         assert win.nswindow.hidesOnDeactivate() is False
 
+    @pytest.mark.parametrize("overlay_input", ["none", "mouse", "keyboard"])
+    def test_only_a_topmost_window_floats(self, backend, overlay_input):
+        # AppKit makes a utility panel float unless told otherwise.
+        from AppKit import NSFloatingWindowLevel, NSNormalWindowLevel
+        b, WindowStyle = backend
+        for topmost, level in ((False, NSNormalWindowLevel), (True, NSFloatingWindowLevel)):
+            win = b.create_window(20, 4, style=WindowStyle(
+                topmost=topmost, activates=False, overlay_input=overlay_input))
+            assert win.nswindow.level() == level
+
     def test_on_demand_leaves_the_keyboard_alone(self, backend):
         b, WindowStyle = backend
         win = b.create_window(20, 4, style=WindowStyle(

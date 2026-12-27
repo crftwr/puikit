@@ -22,7 +22,7 @@ backend = create_backend(
 | Field | Default | macOS | Windows |
 |---|---|---|---|
 | `frameless` | `False` | borderless `NSWindow` (no title bar; cannot become key) | `WS_POPUP` |
-| `topmost` | `False` | `NSFloatingWindowLevel` | `WS_EX_TOPMOST` |
+| `topmost` | `False` | `NSFloatingWindowLevel`; `False`: `NSNormalWindowLevel`, also for the `NSPanel` of `overlay_input`, which AppKit makes floating | `WS_EX_TOPMOST` |
 | `activates` | `True` | `False`: `orderFrontRegardless()` — shown without key status or app activation | `False`: `WS_EX_NOACTIVATE` + `SW_SHOWNA` |
 | `resizable` | `True` | drops `NSWindowStyleMaskResizable` | drops `WS_THICKFRAME \| WS_MAXIMIZEBOX` |
 | `tool` | `False` | no-op today | `WS_EX_TOOLWINDOW` (out of taskbar / Alt-Tab) |
