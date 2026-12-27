@@ -1928,6 +1928,10 @@ class MarkdownView(Widget):
     _accessible_text = "static"  # its own texts are only read
     focusable = True
 
+    # Text that scrolls past the top or bottom goes on into the margin around
+    # it, and the scroll bar sits at its outer edge (DrawContext.bleed).
+    bleeds = True
+
     def __init__(
         self,
         source: str = "",
@@ -2928,6 +2932,10 @@ class MarkdownView(Widget):
         # wraps to the real pane edge, not a column-snapped one.
         full_w, view_h = ctx.size_units
         self._view_h = view_h
+        _, above, bar_r, below = ctx.bleed
+        # The bar stands in the margin on the right, if there is one: the text
+        # gives up only what of it is left over the text.
+        bar_over = max(0.0, 1.0 - bar_r)
 
         # A remote image that settled since the last layout: rebuild now — this
         # catches backends whose downloads land between natural repaints without
@@ -2968,7 +2976,7 @@ class MarkdownView(Widget):
             sliced = not self._search_pattern and self._link_focus < 0 and not self._pin_end
             slice_s = 0.0 if resizing else _LAYOUT_SLICE
             deadline = time.perf_counter() + slice_s if sliced else None
-            done = self._layout(full_w - 1.0, lc, theme, deadline=deadline,
+            done = self._layout(full_w - bar_over, lc, theme, deadline=deadline,
                                 min_h=self.offset + view_h)
             if not done and not self._layout_ticking:
                 panel = ctx.panel
@@ -2976,7 +2984,7 @@ class MarkdownView(Widget):
                     panel is not None and panel.request_animation_ticks(self._layout_tick))
                 if not self._layout_ticking:
                     # A still backend renders only on demand: finish now.
-                    self._layout(full_w - 1.0, lc, theme)
+                    self._layout(full_w - bar_over, lc, theme)
         rows = self._rows or []
         content_h = self._row_tops[-1]
         if self._pin_end and self._layout_done:
@@ -3002,13 +3010,13 @@ class MarkdownView(Widget):
         # Binary-search the cumulative tops for the first row whose bottom is
         # below the viewport top, then draw down until a row starts past the
         # bottom edge (the clip trims the partial rows at either end).
-        first = max(0, bisect.bisect_right(self._row_tops, self.offset) - 1)
+        first = max(0, bisect.bisect_right(self._row_tops, self.offset - above) - 1)
         boxes_drawn: set = set()
         self._draw_timeline(ctx, rows, view_h)
         for index in range(first, len(rows)):
             row = rows[index]
             y = self._row_tops[index] - self.offset
-            if y >= view_h:
+            if y >= view_h + below:
                 break
             if row.box is not None and row.box[0] not in boxes_drawn:
                 boxes_drawn.add(row.box[0])
@@ -3106,7 +3114,8 @@ class MarkdownView(Widget):
             # Fractional width keeps the bar flush to the right edge at pixel
             # granularity; ctx.width is truncated to whole base units.
             ctx.draw_scrollbar(
-                ctx.size_units[0] - 1, 0, view_h, max(0.0, min(1.0, pos)), ratio, self.style
+                ctx.size_units[0] + bar_r - 1, -above, view_h + above + below,
+                max(0.0, min(1.0, pos)), ratio, self.style
             )
 
     def _copy_shown(self, ctx: DrawContext, rows: list[_Row], index: int) -> bool:
@@ -3173,9 +3182,10 @@ class MarkdownView(Widget):
                 y0, y1, cx = tops[i + 1], tops[j], x + 0.5
             y0 -= self.offset
             y1 -= self.offset
-            if y1 <= 0 or y0 >= view_h or y1 <= y0:
+            top, bottom = -ctx.bleed[1], view_h + ctx.bleed[3]   # into the margin
+            if y1 <= top or y0 >= bottom or y1 <= y0:
                 continue
-            y0, y1 = max(0.0, y0), min(view_h, y1)
+            y0, y1 = max(top, y0), min(bottom, y1)
             ctx.draw_hairline(cx, y0, y1 - y0, vertical=True)
 
     def _draw_dot(self, ctx: DrawContext, row: _Row, y: float, theme: Theme) -> None:
