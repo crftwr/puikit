@@ -19,6 +19,7 @@ from collections.abc import Callable
 
 from .._accessibility import TEXT_FIELD, Accessible
 from ..backend import DEFAULT_STYLE, Style, TextAttribute
+from ..color import _mix_rgb
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
@@ -41,7 +42,10 @@ _EDGE_MARGIN = 3.0
 
 
 class TextEdit(Widget):
-    focusable = True
+    @property
+    def focusable(self) -> bool:
+        # A disabled field is passed over by Tab and by a click.
+        return self.enabled
     wants_text_input = True  # engages IME / text-input while focused
 
     def __init__(
@@ -54,8 +58,13 @@ class TextEdit(Widget):
         style: Style = DEFAULT_STYLE,
         mask: str | None = None,
         placeholder: str = "",
+        enabled: bool = True,
     ):
         self.text = text
+        # False: the field is drawn grayed out, and takes neither focus, keys
+        # nor the pointer, for a setting that does not apply while another is
+        # chosen. Its text is kept, and shows again when it is enabled.
+        self.enabled = enabled
         # Muted text shown while the field is empty (no text, no composition),
         # saying what to type there: "Type a request, or pick one below". It
         # is drawn only, never part of ``self.text``, so it is not copied,
@@ -162,6 +171,9 @@ class TextEdit(Widget):
         theme = ctx.theme or DEFAULT_THEME
         w = min(self.width, ctx.width)
         if w - self.right_pad < 3:
+            return
+        if not self.enabled:
+            self._draw_disabled(ctx, theme, w - 2 - self.right_pad)
             return
         # One column of padding on each side, plus any right reserve for an
         # external adornment drawn over the field box (the box still spans w).
@@ -275,6 +287,27 @@ class TextEdit(Widget):
         # right_pad reserve (e.g. a combo chevron) keeps the ``]`` clear of it.
         if ctx.focused:
             ctx.draw_focus_brackets(field_full_w, field_h, theme, bg=bg)
+
+    def _draw_disabled(self, ctx, theme, field_w) -> None:
+        """The field grayed out: its face and outline halfway into the surface
+        under it, its text (or placeholder) dimmed, no caret and no hover."""
+        field_full_w = min(float(self.width), ctx.size_units[0])
+        self._field_w = field_full_w
+        field_h = ctx.size_units[1]
+        ty = (field_h - 1.0) / 2.0
+        under = ctx.background or theme.surface_bg("content") or theme.control_bg
+        bg = _mix_rgb(theme.control_bg, under, 0.5)
+        ctx.round_rect(0, 0, field_full_w, field_h, Style(bg=bg), radius=_FIELD_RADIUS,
+                       hints={"fill": True})
+        text = self._display(self.text) or self.placeholder
+        while text and ctx.measure_text(text) > field_w:
+            text = text[:-1]
+        if text:
+            ctx.draw_text(1, ty, text,
+                          Style(fg=theme.muted_text, bg=bg, attr=TextAttribute.DIM))
+        ctx.round_rect(0, 0, field_full_w, field_h,
+                       Style(fg=_mix_rgb(theme.control_border, under, 0.5)),
+                       radius=_FIELD_RADIUS)
 
     def _draw_placeholder(self, ctx, theme, field_w, bg, ty) -> None:
         """The placeholder, dimmed and clipped to the field. Dimmed, not only
@@ -444,6 +477,8 @@ class TextEdit(Widget):
     # --- events --------------------------------------------------------------
 
     def handle_event(self, event: Event) -> bool:
+        if not self.enabled:
+            return False
         handled = self._handle_event(event)
         if handled and event.type in (
             EventType.KEY, EventType.MOUSE_DOWN, EventType.MOUSE_DRAG,

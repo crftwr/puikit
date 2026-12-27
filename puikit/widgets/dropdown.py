@@ -13,6 +13,8 @@ resolves the compositing per backend.
 
 from __future__ import annotations
 
+import math
+
 from collections.abc import Callable, Sequence
 
 from .._accessibility import POPUP, Accessible
@@ -20,6 +22,7 @@ from ..backend import DEFAULT_STYLE, Style
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
+from ..text import elide
 from ..theme import DEFAULT_THEME
 from ._input import is_activate
 from .base import control_height, tap_pitch, CONTROL_HEIGHT, Widget
@@ -48,13 +51,18 @@ class DropDown(Widget):
         options: Sequence[str],
         selected: int = 0,
         on_change: Callable[[int, str], None] | None = None,
-        width: int = 22,
+        width: int | None = None,
         style: Style = DEFAULT_STYLE,
     ):
         self.options = list(options)
         self.selected = selected
         self.on_change = on_change
+        # The field's width in base units. None (the default): as wide as the
+        # longest option, measured in the face it is drawn in, plus the room for
+        # the padding and the chevron. A label that does not fit (a given width,
+        # or a narrower slot) is cut by measured width and ends in "…".
         self.width = width
+        self._natural = 22.0  # the measured width, until the first measure or draw
         self.style = style
         self.open = False
         # Captured at draw time so event handling can reach the Panel (to push
@@ -79,8 +87,19 @@ class DropDown(Widget):
             # pixel backends — matching the other single-line controls.
             h = 1.0 if ctx.snap else control_height(ctx)
             return SizeRequest(min=1.0, preferred=h, max=h)
-        w = float(self.width)
+        w = self._full_width(ctx.measure_text)
         return SizeRequest(min=w, preferred=w, max=w)
+
+    def _full_width(self, measure=None) -> float:
+        """The field's width: the given one, else the longest option's measured
+        width, rounded up to a whole unit, plus a column of padding on the left
+        and three for the chevron and the space before it."""
+        if self.width is not None:
+            return float(self.width)
+        if measure is not None:
+            longest = max((measure(str(o), self.style) for o in self.options), default=0.0)
+            self._natural = float(math.ceil(longest) + 4)
+        return self._natural
 
     # --- drawing -------------------------------------------------------------
 
@@ -92,10 +111,11 @@ class DropDown(Widget):
         if self.options:
             self.selected = max(0, min(self.selected, len(self.options) - 1))
         theme = ctx.theme or DEFAULT_THEME
-        w = min(self.width, ctx.width)
+        full = self._full_width(ctx.measure_text)
+        w = min(int(full), ctx.width)
         if w < 5:
             return
-        field_w = min(float(self.width), ctx.size_units[0])
+        field_w = min(full, ctx.size_units[0])
         self._field_w = field_w  # captured for hit-testing
         hovering = ctx.hovered_in(field_w)
         if hovering:
@@ -110,8 +130,10 @@ class DropDown(Widget):
         ctx.round_rect(0, 0, field_w, field_h, Style(bg=bg), radius=_FIELD_RADIUS, hints={"fill": True})
 
         label = self.options[self.selected] if self.options else ""
-        field = label[: w - 4].ljust(w - 4)
-        ctx.draw_text(1, ty, field, Style(fg=theme.text, bg=bg))
+        field = elide(str(label), field_w - 4, "…",
+                      measure=lambda t: ctx.measure_text(t, self.style))
+        if field:
+            ctx.draw_text(1, ty, field, Style(fg=theme.text, bg=bg))
         # The chevron is a fixed affordance, not a focus cue: it stays the
         # neutral text color in every state. Focus is carried by the vector
         # border (below) and the grid bracket markers (end of draw).
@@ -162,7 +184,7 @@ class DropDown(Widget):
             self._popup, z=_POPUP_Z,
             hints={
                 "x": x, "y": y + fh,
-                "w": float(self.width), "h": float(len(self.options)) * row_h,
+                "w": self._full_width(), "h": float(len(self.options)) * row_h,
             },
         )
 

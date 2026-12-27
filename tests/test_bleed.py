@@ -163,3 +163,24 @@ def test_without_a_margin_nothing_changes():
     panel.render()
     assert _screen(backend)[0] == "item 3"
     assert backend.bars[-1] == (19, 0, 10)
+
+
+def test_a_rows_fill_can_run_on_into_the_margin_on_its_sides():
+    def picked(fill_bleed):
+        backend = _Bars(width=20, height=10)
+        panel = Panel(backend)
+        lst = ListView(_items(3), fill_bleed=fill_bleed)
+        panel.set_layout(VSplit(Item(LayoutView(VSplit(Item(lst)), margin_units=2))))
+        panel.focus(lst)
+        panel.render()
+        return backend, lst
+
+    backend, lst = picked(True)
+    fill = backend.style_at(5, 2).bg
+    assert fill is not None
+    assert backend.style_at(0, 2).bg == fill and backend.style_at(19, 2).bg == fill
+    assert _screen(backend)[2].startswith("  item 0")   # the text keeps its place
+    assert backend.style_at(0, 3).bg != fill             # only the picked row
+
+    backend, _ = picked(False)
+    assert backend.style_at(0, 2).bg != backend.style_at(5, 2).bg

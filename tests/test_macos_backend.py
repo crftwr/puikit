@@ -1622,6 +1622,37 @@ def test_set_tray_image_swaps_the_image_and_keeps_the_rest(tmp_path):
         backend.set_tray()
 
 
+def test_set_tray_while_its_menu_is_open_keeps_the_menu_on_show(tmp_path):
+    """An app that states the tray again from a timer while the item's menu
+    is open must not take that menu off the item and let it go: AppKit, still
+    showing it, touched it freed (Yorozu crashed in
+    accessibilityPopUpMenuCreated). The new menu waits for the next click."""
+    from puikit import Menu, MenuItem
+
+    image = tmp_path / "ItemTemplate.png"
+    _write_png(image, 18)
+    backend = MacOSBackend()
+    try:
+        backend.set_tray(image=str(image), menu=Menu(MenuItem("First")),
+                         on_click=lambda: None)
+        shown, responder = backend._tray_ns_menu, backend._tray_responder
+        # As _tray_clicked has it while performClick runs: the menu on show.
+        backend._tray_open = (shown, responder)
+        backend._status_item.setMenu_(shown)
+        backend.set_tray(image=str(image), menu=Menu(MenuItem("Second")),
+                         on_click=lambda: None)
+        assert backend._status_item.menu() is shown
+        assert backend._tray_open == (shown, responder)
+        assert backend._tray_ns_menu is not shown          # the next click's
+        assert backend._tray_ns_menu.itemAtIndex_(0).title() == "Second"
+        backend._tray_open = None
+        backend.set_tray(image=str(image), menu=Menu(MenuItem("Third")),
+                         on_click=lambda: None)
+        assert backend._status_item.menu() is None          # closed: off again
+    finally:
+        backend.set_tray()
+
+
 def test_set_tray_image_without_an_item_does_nothing(tmp_path):
     backend = MacOSBackend()
     backend.set_tray_image(str(tmp_path / "missing.png"))
@@ -2004,3 +2035,15 @@ def test_ctline_kept_only_where_core_text_draws_the_same():
         ("struck", Style(font=Font(), attr=TextAttribute.STRIKETHROUGH)),
     ]:
         assert line_of(text, style) is None, text
+
+
+def test_a_view_without_a_window_handle_reads_it_quickly():
+    # A miss on a PyObjC object searches the Objective-C selectors (about
+    # 1 ms), and mouseMoved_ reads pk_window on every move: a view that was
+    # never given one must still find it at once, on the class.
+    import timeit
+
+    view = _PuiKitView.alloc().init()
+    assert view.pk_window is None and view._pk_tree is None
+    per_read = timeit.timeit(lambda: getattr(view, "pk_window", None), number=200) / 200
+    assert per_read < 50e-6

@@ -18,10 +18,11 @@ from dataclasses import replace
 from typing import Any
 
 from .._accessibility import LIST, Accessible, AccessiblePart
-from ..backend import DEFAULT_STYLE, Style
+from ..backend import DEFAULT_STYLE, Style, TextAttribute
 from ..event import Event, EventType
 from ..panel import DrawContext, Rect
 from ..text import elide, truncate_to_width
+from ..color import _mix_rgb
 from ._input import is_activate
 from .base import SELECTION_OPACITY, Widget, draw_list_row, selected_row_style, tap_pitch
 
@@ -45,6 +46,8 @@ class ListView(Widget):
         ellipsis: str = "",
         elide_where: str = "end",
         allow_no_selection: bool = False,
+        hover: bool = True,
+        fill_bleed: bool = False,
     ):
         # When row_factory is None, items are strings drawn one per row. With a
         # row_factory, items may be any value; row_factory(item) -> Widget gives
@@ -89,6 +92,16 @@ class ListView(Widget):
         self._viewport_h = 1     # whole visible rows, used by paging keys
         self._view_h = 1.0       # exact viewport height in base units
         self._bleed_tb = (0.0, 0.0)  # margin above and below the rows draw into
+        # The row under the pointer is tinted (theme.hover_bg), unless it is
+        # the selected one, so a click's target shows before the click.
+        self.hover = hover
+        # True: a selected or hovered row's fill runs on into the margin on the
+        # list's sides (DrawContext.bleed), edge to edge of the pane, while its
+        # content stays where the margin puts it - the margin is then the room
+        # inside the row. False: the fill spans the list's own rect, as before.
+        self.fill_bleed = fill_bleed
+        self._fill_sides = (0.0, 0.0)  # how far a row's fill runs past it, left and right
+        self._hover = -1  # the row under the pointer at the last draw, or -1
 
     # --- selection -------------------------------------------------------------
 
@@ -238,18 +251,26 @@ class ListView(Widget):
         # below. ctx.width is truncated to whole base units and would leave a
         # sub-unit gap before the bar.
         fill_w = ctx.size_units[0] - bar_over
+        if self.fill_bleed:
+            right_end = ctx.size_units[0] + bleed_r - (1.0 if show_bar else 0.0)
+            self._fill_sides = (bleed_l, max(0.0, right_end - fill_w))
+        else:
+            self._fill_sides = (0.0, 0.0)
 
         # A pointing hand over a selectable row (within the content, not the
         # scrollbar column), matching the click hit-test below. One intent;
         # resolved per backend.
+        self._hover = -1
         pointer = ctx.pointer
         if pointer is not None and self.items:
             sx, sy, _sw, _sh = ctx.screen_rect
             lx, ly = pointer[0] - sx, pointer[1] - sy
             row_index = math.floor((self.offset + ly) / self._row_h)
-            if (0 <= lx < fill_w and -bleed_t <= ly < view_h + bleed_b
+            if (-bleed_l <= lx < fill_w and -bleed_t <= ly < view_h + bleed_b
                     and 0 <= row_index < len(self.items)):
                 ctx.set_cursor("pointer")
+                if self.hover:
+                    self._hover = row_index
 
         if self.row_factory is None:
             self._draw_text_rows(ctx, view_h, inner_w, fill_w)
@@ -304,8 +325,12 @@ class ListView(Widget):
                     style = selected_row_style(
                         style, ctx.theme, ctx.focused, ctx.vector_shapes
                     )
+                elif index == self._hover and ctx.theme is not None:
+                    style = replace(style, bg=self._hover_bg(ctx))
                 # A row taller than its line (a touch screen's) centres the text.
                 dy = (row_h - self._line_h) / 2.0
+                if style.bg is not None and not (style.attr & TextAttribute.REVERSE):
+                    self._fill_past(ctx, top, row_h, fill_w, style.bg, SELECTION_OPACITY)
                 if dy > 0:
                     if style.bg is not None:
                         ctx.fill_rect(0, top, fill_w, row_h, Style(bg=style.bg),
@@ -335,8 +360,31 @@ class ListView(Widget):
                     bg = self._selection_bg(ctx)
                     if bg is not None:
                         hints["bg"] = bg
+                elif index == self._hover and ctx.theme is not None:
+                    hints["bg"] = self._hover_bg(ctx)
+                if "bg" in hints:
+                    self._fill_past(ctx, top, row_h, inner_w, hints["bg"], None)
                 ctx.draw_child(self.row_widget(index), 0, top, inner_w, row_h, hints=hints)
             index += 1
+
+    def _fill_past(self, ctx: DrawContext, top: float, row_h: float, fill_w: float,
+                   bg: tuple[int, int, int], opacity: float | None) -> None:
+        """Run a row's fill on into the margin on either side (fill_bleed)."""
+        left, right = self._fill_sides
+        if left > 0:
+            ctx.fill_rect(-left, top, left, row_h, Style(bg=bg), opacity=opacity)
+        if right > 0:
+            ctx.fill_rect(fill_w, top, right, row_h, Style(bg=bg), opacity=opacity)
+
+    def _hover_bg(self, ctx: DrawContext) -> tuple[int, int, int]:
+        """The hovered row's tint: halfway from the pane the list sits on (a
+        navigation column has its own shade) to the inactive selection, so it
+        reads on any surface and is always fainter than a selected row."""
+        theme = ctx.theme
+        under = self.style.bg or ctx.background
+        if under is None:
+            return theme.hover_bg
+        return _mix_rgb(under, theme.selection_inactive_bg, 0.5)
 
     def _selection_bg(self, ctx: DrawContext) -> tuple[int, int, int] | None:
         """Background fill for the selected row of a widget list. The selection
