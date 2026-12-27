@@ -2242,6 +2242,7 @@ class MacOSBackend(Backend):
         self._tray_on_click = None    # set_tray's on_click: the menu waits for a secondary click
         self._tray_on_menu = None     # set_tray's on_menu: called before that menu opens
         self._tray_ns_menu = None     # that menu, kept off the item while on_click is set
+        self._tray_open = None        # (menu, responder) on show while that menu is open
         self._tray_target = None      # the button's retained target then
         self._tray_highlighted = False
         self._tray_pill = None        # the NSView set_tray_highlighted draws behind it
@@ -2599,7 +2600,13 @@ class MacOSBackend(Backend):
             # A status item with a menu opens it on any click, before any
             # action is sent; so the menu stays off the item and is put on it
             # only for the secondary click that opens it (_tray_clicked).
-            self._status_item.setMenu_(None)
+            # Not while it is open: an app's timer that states the tray again
+            # then would take the menu on show off the item and let it go, and
+            # AppKit, still showing it, touched it freed (Yorozu, SIGSEGV in
+            # accessibilityPopUpMenuCreated). The new menu is the one put on
+            # the item for the next secondary click.
+            if self._tray_open is None:
+                self._status_item.setMenu_(None)
             if self._tray_target is None:
                 self._tray_target = _PuiKitTrayTarget.alloc().init()
                 self._tray_target.backend = self
@@ -2626,10 +2633,17 @@ class MacOSBackend(Backend):
                 except Exception:
                     logging.getLogger(__name__).exception("tray on_menu failed")
             # Tracked while performClick runs; taken off again afterwards so
-            # that the next primary click reaches the action.
-            self._status_item.setMenu_(self._tray_ns_menu)
-            self._status_item.button().performClick_(None)
-            self._status_item.setMenu_(None)
+            # that the next primary click reaches the action. The menu on show
+            # and its responder are held until it closes, whatever set_tray
+            # puts in their place meanwhile.
+            self._tray_open = (self._tray_ns_menu, self._tray_responder)
+            try:
+                self._status_item.setMenu_(self._tray_ns_menu)
+                self._status_item.button().performClick_(None)
+            finally:
+                self._tray_open = None
+                if self._status_item is not None:
+                    self._status_item.setMenu_(None)
             return
         on_click = self._tray_on_click
         if on_click is not None and not secondary:
