@@ -1514,7 +1514,8 @@ class Backend(ABC):
         ``on_click`` makes the item open the app's own window instead, the
         way a menu bar extra opens a popover and a tray icon a flyout: a
         primary click calls it on the main thread, and ``menu`` opens on a
-        secondary click (right click, or Control-click on macOS). Without it
+        secondary click (right click, or Control-click on macOS); with no
+        ``menu``, a secondary click calls it too. Without it
         any click opens ``menu``, as before. Each call states it afresh;
         ``tray_frame_px`` says where to put such a window. ``on_menu``, with
         ``on_click``, is called just before that menu opens, for the app to

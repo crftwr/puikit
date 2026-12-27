@@ -5405,7 +5405,7 @@ class WindowsBackend(Backend):
         text colour, as a template image is on macOS. ``title`` is used as the tooltip fallback since a text glyph
         cannot be a tray icon on Windows. Left or right click opens ``menu``;
         with ``on_click``, a left click calls it and the right click opens
-        ``menu``, after ``on_menu``. Passing neither ``title`` nor ``image``
+        ``menu``, after ``on_menu``, or calls it too when there is no menu. Passing neither ``title`` nor ``image``
         removes."""
         self._tray_on_click = on_click
         self._tray_on_menu = on_menu if on_click is not None else None
@@ -6007,19 +6007,21 @@ class WindowsBackend(Backend):
             self._menu_responder = _win32_menu.MenuResponder()
         hmenu = _win32_menu.build_popup_menu(menu, self._menu_responder)
         pt = wintypes.POINT(int(x * self._base_w), int(y * self._base_h))
-        native.user32.ClientToScreen(self._hwnd, ctypes.byref(pt))
-        native.user32.SetForegroundWindow(self._hwnd)
+        # The window it was asked for in, which may be a secondary one.
+        hwnd = self._target_hwnd()
+        native.user32.ClientToScreen(hwnd, ctypes.byref(pt))
+        native.user32.SetForegroundWindow(hwnd)
         # Paint the frame the app rendered for this menu before the modal loop
         # starts, so what the menu is about (the row a right-click moved the
         # cursor to) is on screen while it is open — as on macOS.
-        native.user32.UpdateWindow(self._hwnd)
+        native.user32.UpdateWindow(hwnd)
         # TrackPopupMenu pumps its own message loop until the menu closes: time
         # the user spends reading a menu, not a stall to report.
         with self._watchdog_paused():
-            native.user32.TrackPopupMenu(hmenu, native.TPM_RIGHTBUTTON, pt.x, pt.y, 0, self._hwnd, None)
+            native.user32.TrackPopupMenu(hmenu, native.TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None)
         # MS-documented workaround so the popup closes correctly if the user
         # clicks elsewhere instead of choosing an item.
-        native.user32.PostMessageW(self._hwnd, 0, 0, 0)
+        native.user32.PostMessageW(hwnd, 0, 0, 0)
         _win32_menu.destroy_menu_recursive(hmenu)
         if on_done is not None:
             on_done()
@@ -6058,6 +6060,14 @@ class WindowsBackend(Backend):
             return 0
         if msg == native.WM_DESTROY:
             self._forget_window(handle)
+            return 0
+        if msg == native.WM_COMMAND:  # from a popup_menu in this window
+            if self._menu_responder is not None:
+                self._menu_responder.fire(native.loword(wparam))
+            return 0
+        if msg == native.WM_INITMENUPOPUP:
+            if self._menu_responder is not None:
+                self._menu_responder.revalidate(wparam)
             return 0
         if msg in (native.WM_LBUTTONDOWN, native.WM_RBUTTONDOWN, native.WM_MBUTTONDOWN):
             return self._on_mouse_down(msg, lparam)
@@ -6481,9 +6491,12 @@ class WindowsBackend(Backend):
                 if on_click is not None:
                     on_click()
                 return 0
-            # A left click calls on_click when there is one; otherwise left
-            # or right click on the tray icon opens the tray menu.
-            if lparam == native.WM_LBUTTONUP and self._tray_on_click is not None:
+            # A left click calls on_click when there is one, and so does a
+            # right click when there is no menu; otherwise left or right
+            # click on the tray icon opens the tray menu.
+            if self._tray_on_click is not None and (
+                    lparam == native.WM_LBUTTONUP
+                    or (lparam == native.WM_RBUTTONUP and self._tray_menu is None)):
                 try:
                     self._tray_on_click()
                 except Exception:

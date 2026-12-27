@@ -1084,6 +1084,47 @@ def test_popup_menu_draws_the_pending_frame_before_it_opens(monkeypatch):
     assert calls == ["draw", "popup"]
 
 
+def test_popup_menu_opens_in_the_window_it_was_asked_for_in(monkeypatch):
+    # A secondary window's menu was placed by the main window's view, so it
+    # opened elsewhere on the screen, or beside a hidden main window.
+    from types import SimpleNamespace
+
+    from puikit.backends import _macos_menu
+
+    class _View:
+        def displayIfNeeded(self):
+            pass
+
+    views = []
+
+    class _Menu:
+        def popUpMenuPositioningItem_atLocation_inView_(self, item, point, view):
+            views.append(view)
+
+    monkeypatch.setattr(_macos_menu, "build_popup_menu", lambda menu: (_Menu(), None))
+    backend = MacOSBackend()
+    backend._view, secondary = _View(), _View()
+    with backend._window_scope(SimpleNamespace(view=secondary)):
+        backend.popup_menu(object(), 1.0, 2.0)
+    backend.popup_menu(object(), 1.0, 2.0)
+    assert views == [secondary, backend._view]
+
+
+def test_a_secondary_tray_click_without_a_menu_calls_on_click(monkeypatch):
+    from types import SimpleNamespace
+
+    from puikit.backends import macos_backend
+
+    event = SimpleNamespace(type=lambda: macos_backend.NSEventTypeRightMouseUp,
+                            modifierFlags=lambda: 0)
+    monkeypatch.setattr(macos_backend, "NSApp", SimpleNamespace(currentEvent=lambda: event))
+    backend = MacOSBackend()
+    clicks = []
+    backend._tray_on_click = lambda: clicks.append(1)
+    backend._tray_clicked()
+    assert clicks == [1]
+
+
 # --- who gets the click that activates the application -----------------------
 
 
