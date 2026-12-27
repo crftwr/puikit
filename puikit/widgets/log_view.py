@@ -17,13 +17,13 @@ three things a log needs:
 - **selection + clipboard copy** — drag to highlight across rows (even rows
   scrolled off-screen), double-click to take a word and triple-click a whole
   display row (a following drag then extends by that same word/line unit),
-  ``Cmd``/``Ctrl``+``A`` to select all, ``Cmd``/``Ctrl``+``C`` to copy, exactly
-  what the eye sees (wrapped rows copy as separate lines).
+  ``Cmd``/``Ctrl``+``A`` to select all, ``Cmd``/``Ctrl``+``C`` to copy. A
+  wrapped line copies as the one line it is, not as the rows it shows as.
 
 The selection is modeled over **global display rows** — the rows the widget
 would paint after wrapping, numbered across the whole buffer — as ``(row,
-glyph_index)`` positions, so a copy reproduces the on-screen layout without the
-widget materializing every row's glyphs up front.
+glyph_index)`` positions, so the widget never materializes every row's glyphs up
+front; a copy rejoins the rows of one logical line.
 
 Navigation is pure scrolling (a log has no "current item"): arrows / page keys /
 home / end move the viewport, and the view *follows the tail* — an append keeps
@@ -637,19 +637,47 @@ class LogView(Widget):
         return (start, end) if start < end else None
 
     def selection_text(self) -> str:
-        """The selected text, display rows joined by newlines (empty when
-        nothing is selected)."""
+        """The selected text, one line per log line however many display rows
+        it wrapped onto (empty when nothing is selected)."""
         sel = self._selection_range()
         if sel is None:
             return ""
         (r0, c0), (r1, c1) = sel
         parts: list[str] = []
+        line, gaps = -1, []  # the wrapped line being joined, and its gaps
         for r in range(r0, min(r1, self._total_rows - 1) + 1):
             glyphs = glyph_runs(self._row_at(r)[0])
             start = c0 if r == r0 else 0
             end = c1 if r == r1 else len(glyphs)
+            sub, gap = 0, ""
+            if self.wrap:
+                li = bisect.bisect_right(self._row_starts, r) - 1
+                if li != line:
+                    line, gaps = li, self._wrap_gaps(li)
+                sub = r - self._row_starts[li]
+                gap = gaps[sub]
+            if r > r0 and not sub:
+                parts.append("\n")
+            if r > r0 or (not sub and not start):
+                # An indent too wide for the view was dropped before row 0.
+                parts.append(gap)
             parts.append("".join(glyphs[start:end]))
-        return "\n".join(parts)
+        return "".join(parts)
+
+    def _wrap_gaps(self, li: int) -> list[str]:
+        """What stood before each display row of logical line ``li``: the
+        whitespace the wrap dropped there, "" where it dropped none. Read back
+        from the line itself, so wrapping has nothing more to keep."""
+        text = self.lines[li][0]
+        gaps: list[str] = []
+        end = 0
+        for seg, _style in self._wrap_rows[li]:  # type: ignore[index]
+            # Only whitespace is ever dropped, and no row after it starts with
+            # any: the first place the row is found is where it was.
+            at = text.find(seg, end)
+            gaps.append(text[end:at])
+            end = at + len(seg)
+        return gaps
 
     def clear_selection(self) -> None:
         """Drop any active selection (and its highlight), leaving the buffer and
