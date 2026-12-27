@@ -69,6 +69,7 @@ class Splitter(FocusContainer, Widget):
         flat: bool = False,
         grab_first: float = 0.0,
         grab_second: float = 0.0,
+        keep: str | None = None,
     ):
         self.first = first
         self.second = second
@@ -92,6 +93,14 @@ class Splitter(FocusContainer, Widget):
         self._grab_first = grab_first
         self._grab_second = grab_second
         self.fraction = fraction
+        # ``keep="first"`` (or ``"second"``): when the splitter is resized, that
+        # pane keeps its length and the other takes the change, as a sidebar
+        # does when its window is widened. The length is the one the fraction
+        # gave at the first draw, then whatever a drag (or a new ``fraction``)
+        # sets. None: both panes grow and shrink in proportion, as before.
+        self.keep = keep
+        self._kept: float | None = None           # the kept pane's length
+        self._kept_fraction: float | None = None  # the fraction that length gave
         self.min_first = min_first
         self.min_second = min_second
         self._focused: Any | None = next(
@@ -148,6 +157,18 @@ class Splitter(FocusContainer, Widget):
         hi = max(0.0, avail - self.min_second)
         return max(0.0, min(max(extent, self.min_first), hi))
 
+    def _keep_length(self, avail: float) -> None:
+        """Turn the kept pane's length into the fraction for ``avail``. A drag
+        or a caller setting ``fraction`` changes the length kept."""
+        if avail <= 0:
+            return
+        if self._kept is None or self.fraction != self._kept_fraction:
+            share = self.fraction if self.keep == "first" else 1.0 - self.fraction
+            self._kept = share * avail
+        share = min(1.0, self._kept / avail)
+        self.fraction = share if self.keep == "first" else 1.0 - share
+        self._kept_fraction = self.fraction
+
     def _layout(self, wu: float, hu: float) -> tuple[Rect, Rect, Rect]:
         hw = self._handle
         if self._horizontal:
@@ -172,6 +193,8 @@ class Splitter(FocusContainer, Widget):
         self._handle = self._handle_thickness(ctx)
         self._grab = self._grab_margin(ctx)
         wu, hu = ctx.size_units
+        if self.keep in ("first", "second"):
+            self._keep_length(max(0.0, (wu if self._horizontal else hu) - self._handle))
         first, handle, second = self._layout(wu, hu)
         self._first_rect, self._handle_rect, self._second_rect = first, handle, second
         # The divider runs on into the margin where the panes do, so it meets
