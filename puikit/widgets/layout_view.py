@@ -15,7 +15,7 @@ from typing import Any
 from ..event import Event, EventType, aimed_at_focus
 from ..focus import FocusContainer, focus_on_click
 from ..layout import SizeRequest
-from ..panel import DrawContext, Rect
+from ..panel import DrawContext, Rect, reach
 from ._input import MouseCapture
 from .base import Widget
 
@@ -23,6 +23,9 @@ from .base import Widget
 class LayoutView(FocusContainer, Widget):
     _accessible_text = "static"  # its own texts are only read
     focusable = True
+    # Passes the bleed it is given on to the children on its edges, and its own
+    # margin to the children against it (see DrawContext.bleed).
+    bleeds = True
 
     def __init__(
         self, layout: Any, margin_px: float = 0.0, margin_units: float = 0.0
@@ -37,6 +40,9 @@ class LayoutView(FocusContainer, Widget):
         self.margin_units = float(margin_units)
         # Resolved (widget, rect) pairs from the last draw, for event routing.
         self._placements: list[tuple[Any, Rect]] = []
+        # Where each of them also takes clicks: its rect and the margin it
+        # draws into, if it scrolls there (DrawContext.bleed).
+        self._reach: list[tuple[Any, Rect]] = []
         self._focused: Any | None = None
         # The child a press went to: the rest of that gesture keeps reaching it
         # even once the pointer has left it (see MouseCapture).
@@ -47,6 +53,7 @@ class LayoutView(FocusContainer, Widget):
         from the new tree on the next draw."""
         self.layout = layout
         self._placements = []
+        self._reach = []
         self._focused = None
         self._capture.release()
 
@@ -95,9 +102,20 @@ class LayoutView(FocusContainer, Widget):
                 (wdg for wdg, _ in self._placements if getattr(wdg, "focusable", False)),
                 None,
             )
+        # A child against an edge of the hosted area may draw into the margin
+        # there (and past it, by what this view may itself draw past its rect).
+        bl, bt, br, bb = ctx.bleed
+        eps = 1e-6
+        self._reach = []
         for widget, rect, hints in placements:
             child_hints = {**hints, "focused": widget is self._focused}
-            ctx.draw_child(widget, rect.x, rect.y, rect.w, rect.h, hints=child_hints)
+            edges = (mx + bl if rect.x <= mx + eps else 0.0,
+                     my + bt if rect.y <= my + eps else 0.0,
+                     mx + br if rect.x + rect.w >= w - mx - eps else 0.0,
+                     my + bb if rect.y + rect.h >= h - my - eps else 0.0)
+            drawn = ctx.draw_child(widget, rect.x, rect.y, rect.w, rect.h,
+                                   hints=child_hints, bleed=edges)
+            self._reach.append((widget, reach(rect, drawn)))
         for divider in lctx.dividers:
             ctx.draw_divider(divider)
 
@@ -115,19 +133,34 @@ class LayoutView(FocusContainer, Widget):
                 for widget, rect in self._placements:
                     if widget is captured:
                         return self._deliver_captured(widget, rect, event)
-            for widget, rect in reversed(self._placements):
-                if event.x is not None and rect.contains(event.x, event.y):
-                    if event.type is EventType.MOUSE_DOWN:
-                        focus_on_click(self, widget)
-                        self._capture.press(widget)
-                    local = event.translated(-rect.x, -rect.y)
-                    return bool(widget.handle_event(local))
+            target = self._widget_at(event.x, event.y)
+            if target is not None:
+                widget, rect = target
+                if event.type is EventType.MOUSE_DOWN:
+                    focus_on_click(self, widget)
+                    self._capture.press(widget)
+                local = event.translated(-rect.x, -rect.y)
+                return bool(widget.handle_event(local))
             if event.type is EventType.MOUSE_DOWN:
                 self._capture.press(None)  # pressed on a margin / divider
             return False
         if self._focused is not None:
             return bool(self._focused.handle_event(event))
         return False
+
+    def _widget_at(self, x, y) -> tuple[Any, Rect] | None:
+        """The child under (x, y) and its rect: the one whose rect it is in,
+        else one that scrolls into the margin where it is."""
+        if x is None:
+            return None
+        for widget, rect in reversed(self._placements):
+            if rect.contains(x, y):
+                return widget, rect
+        rects = dict((id(w), r) for w, r in self._placements)
+        for widget, area in reversed(self._reach):
+            if area.contains(x, y) and id(widget) in rects:
+                return widget, rects[id(widget)]
+        return None
 
     def _deliver_captured(self, widget: Any, rect: Rect, event: Event) -> bool:
         if event.type is EventType.MOUSE_CLICK and not (

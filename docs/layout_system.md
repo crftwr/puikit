@@ -378,6 +378,23 @@ surface background, so it reads as symmetric padding. `set_layout(layout)` swaps
 re-picks focus, which is how an app switches pages without coordinate
 placement: each page is a `Split`, hosted in one `LayoutView`.
 
+**A margin places content; it does not clip what scrolls.** A child that lies
+against an edge of the hosted area may draw past its rect on that edge, into the
+margin, if it declares `bleeds = True`: `ctx.draw_child(..., bleed=...)` widens
+its clip, and the child reads how far from `ctx.bleed` (left, top, right,
+bottom, in base units). The scrolling widgets (`ListView`, `ScrollView`,
+`MarkdownView`) lay their content out within their rect, as before, so that at
+rest it keeps the margin; but rows that scroll past the top or bottom go on into
+the margin, and the scroll bar stands at the margin's outer edge, full height,
+as a scrolled box's padding does on the web. A click on a row drawn in the
+margin reaches the widget (at a negative local `y` above it). The containers
+that pass bleed on (`LayoutView`, `Splitter`) give it to the children on their
+own edges, so a list inside a splitter inside a margined page still reaches the
+page's edges. A child not against the edge (a list under a heading) gets none
+there, and a widget that does not declare `bleeds` is clipped to its rect
+exactly as before. `LogView`, `TextArea`, `TableView`, `Tree`, `JsonView` and
+`TerminalView` do not draw into a margin yet.
+
 This is what makes the demo catalog possible: the shell **and every page** are
 layouts (no page hand-places a widget at a coordinate), shown snapped to base units
 on TUI and resolved at pixel granularity on GUI, dividers and surface roles

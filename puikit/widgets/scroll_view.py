@@ -31,6 +31,9 @@ from .base import Widget
 
 class ScrollView(FocusContainer, Widget):
     _accessible_text = "static"  # its own texts are only read
+    # What scrolls past the top or bottom goes on into the margin around it,
+    # and the scroll bar sits at its outer edge (DrawContext.bleed).
+    bleeds = True
     focusable = True
     # A scrollable view is a focus stop even with no focusable child: arrow /
     # page keys scroll it, so the keyboard must be able to reach it.
@@ -124,13 +127,14 @@ class ScrollView(FocusContainer, Widget):
         self._measure_content(ctx)
         entries, total = self._entries()
         show_bar = total > self._view_h + 1e-9
-        content_w = width - (1 if show_bar else 0)
+        _, above, bar_r, below = ctx.bleed
+        content_w = width - (max(0.0, 1.0 - bar_r) if show_bar else 0)
         self._clamp(total)
 
         for widget, top, h in entries:
             y = top - self.offset
-            if y >= self._view_h or y + h <= 0:
-                continue  # fully outside the viewport — skip (clip trims edges)
+            if y >= self._view_h + below or y + h <= -above:
+                continue  # fully outside the viewport and the margin around it
             hints = {"focused": widget is self._focused}
             ctx.draw_child(widget, 0, y, content_w, h, hints=hints)
 
@@ -139,7 +143,8 @@ class ScrollView(FocusContainer, Widget):
             denom = total - self._view_h
             pos = self.offset / denom if denom > 0 else 0.0
             ctx.draw_scrollbar(
-                width - 1, 0, self._view_h, max(0.0, min(1.0, pos)), ratio, self.style
+                width + bar_r - 1, -above, self._view_h + above + below,
+                max(0.0, min(1.0, pos)), ratio, self.style
             )
 
     # --- events --------------------------------------------------------------

@@ -24,7 +24,7 @@ from typing import Any
 from ..backend import Style
 from ..event import Event, EventType, aimed_at_focus
 from ..focus import FocusContainer, focus_on_click
-from ..panel import DrawContext, Rect
+from ..panel import DrawContext, Rect, reach
 from ..theme import DEFAULT_THEME
 from ._input import MouseCapture
 from .base import Widget
@@ -55,6 +55,8 @@ def _clamp01(v: float) -> float:
 
 class Splitter(FocusContainer, Widget):
     focusable = True
+    # Its panes on its edges may draw into the margin around it (DrawContext.bleed).
+    bleeds = True
 
     def __init__(
         self,
@@ -99,6 +101,10 @@ class Splitter(FocusContainer, Widget):
         self._first_rect = Rect(0, 0, 0, 0)
         self._second_rect = Rect(0, 0, 0, 0)
         self._handle_rect = Rect(0, 0, 0, 0)
+        self._along = (0.0, 0.0)  # the divider's extent along its length, with the bleed
+        # Where each pane also takes clicks: the margin it draws into, if any.
+        self._first_reach = self._first_rect
+        self._second_reach = self._second_rect
         self._handle = _HANDLE_UNITS  # thickness in base units; set per draw
         self._grab = _GRAB_UNITS      # grab margin in base units; set per draw
         self._snap = False            # whole-unit backend? set per draw
@@ -168,14 +174,20 @@ class Splitter(FocusContainer, Widget):
         wu, hu = ctx.size_units
         first, handle, second = self._layout(wu, hu)
         self._first_rect, self._handle_rect, self._second_rect = first, handle, second
-        ctx.draw_child(
+        # The divider runs on into the margin where the panes do, so it meets
+        # the lines and edges around the splitter rather than stopping short.
+        bl, bt, br, bb = ctx.bleed
+        self._along = (-bt, hu + bb) if self._horizontal else (-bl, wu + br)
+        handle = (Rect(handle.x, -bt, handle.w, hu + bt + bb) if self._horizontal
+                  else Rect(-bl, handle.y, wu + bl + br, handle.h))
+        self._first_reach = reach(first, ctx.draw_child(
             self.first, first.x, first.y, first.w, first.h,
             hints={"focused": self.first is self._focused},
-        )
-        ctx.draw_child(
+        ))
+        self._second_reach = reach(second, ctx.draw_child(
             self.second, second.x, second.y, second.w, second.h,
             hints={"focused": self.second is self._focused},
-        )
+        ))
         hovered = self._is_hovered(ctx)
         # Resize affordance: a horizontal splitter (side-by-side panes, vertical
         # handle) drags left/right; a vertical one drags up/down. Requested
@@ -206,21 +218,21 @@ class Splitter(FocusContainer, Widget):
         """Brighten the extended grab band(s) — the visible bar(s) the divider
         rides on — while active. Each ``grab_*`` is the bar's thickness (the host
         sets it so), so the wash covers exactly the bar and no more."""
-        wu, hu = self._size
+        lo, hi = self._along
         if self._grab_first > 0.0:
             if self._horizontal:
                 self._drag.draw_highlight(
-                    ctx, handle.x - self._grab_first, 0, self._grab_first, hu, active)
+                    ctx, handle.x - self._grab_first, lo, self._grab_first, hi - lo, active)
             else:
                 self._drag.draw_highlight(
-                    ctx, 0, handle.y - self._grab_first, wu, self._grab_first, active)
+                    ctx, lo, handle.y - self._grab_first, hi - lo, self._grab_first, active)
         if self._grab_second > 0.0:
             if self._horizontal:
                 self._drag.draw_highlight(
-                    ctx, handle.x + handle.w, 0, self._grab_second, hu, active)
+                    ctx, handle.x + handle.w, lo, self._grab_second, hi - lo, active)
             else:
                 self._drag.draw_highlight(
-                    ctx, 0, handle.y + handle.h, wu, self._grab_second, active)
+                    ctx, lo, handle.y + handle.h, hi - lo, self._grab_second, active)
 
     def _handle_thickness(self, ctx: DrawContext) -> float:
         """Handle thickness in base units: a whole cell on a character grid (a
@@ -250,10 +262,10 @@ class Splitter(FocusContainer, Widget):
             g1, g2 = self._grab_first, self._grab_second
         else:
             g1 = g2 = self._grab
-        w, hh = ctx.size_units
+        lo, hi = self._along
         if self._horizontal:
-            return ctx.pointer_in(h.x - g1, 0, h.w + g1 + g2, hh)
-        return ctx.pointer_in(0, h.y - g1, w, h.h + g1 + g2)
+            return ctx.pointer_in(h.x - g1, lo, h.w + g1 + g2, hi - lo)
+        return ctx.pointer_in(lo, h.y - g1, hi - lo, h.h + g1 + g2)
 
     def _draw_handle(self, ctx: DrawContext, handle: Rect, active: bool) -> None:
         # The divider line is the whole affordance (no grip mark). At rest it is a
@@ -365,11 +377,11 @@ class Splitter(FocusContainer, Widget):
                 # click, not a click on the other pane.
                 return False
             return bool(child.handle_event(event.translated(-rect.x, -rect.y)))
-        for name, child, rect in (
-            ("first", self.first, self._first_rect),
-            ("second", self.second, self._second_rect),
-        ):
-            if x is not None and rect.contains(x, y):
+        panes = (("first", self.first, self._first_rect, self._first_reach),
+                 ("second", self.second, self._second_rect, self._second_reach))
+        # In a pane's rect, else in the margin it draws into.
+        for name, child, rect, area in (*((n, c, r, r) for n, c, r, _ in panes), *panes):
+            if x is not None and area.contains(x, y):
                 if event.type is EventType.MOUSE_DOWN:
                     focus_on_click(self, child)
                     self._capture.press(name)

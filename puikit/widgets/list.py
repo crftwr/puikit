@@ -12,6 +12,7 @@ Panel layer resolves it, exactly as for top-level widgets.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
@@ -29,6 +30,9 @@ _NO_IDENTITY = object()  # set_items(key=): nothing was selected
 
 class ListView(Widget):
     focusable = True
+    # Rows that scroll past the top or bottom go on into the margin around the
+    # list, and the scroll bar sits at its outer edge (DrawContext.bleed).
+    bleeds = True
 
     def __init__(
         self,
@@ -84,6 +88,7 @@ class ListView(Widget):
         self._rows: list[Widget | None] = [None] * len(self.items)
         self._viewport_h = 1     # whole visible rows, used by paging keys
         self._view_h = 1.0       # exact viewport height in base units
+        self._bleed_tb = (0.0, 0.0)  # margin above and below the rows draw into
 
     # --- selection -------------------------------------------------------------
 
@@ -222,12 +227,17 @@ class ListView(Widget):
 
         content_h = len(self.items) * self._row_h
         show_bar = content_h > view_h
-        inner_w = ctx.width - (1 if show_bar else 0)
+        # The bar stands at the outer edge of the margin on the right, if there
+        # is one: the rows give up only what of it is left over them.
+        bleed_l, bleed_t, bleed_r, bleed_b = ctx.bleed
+        self._bleed_tb = (bleed_t, bleed_b)
+        bar_over = max(0.0, 1.0 - bleed_r) if show_bar else 0.0
+        inner_w = int(ctx.size_units[0] - bar_over)
         # Exact (fractional) text extent so a row background reaches the real pane
-        # edge — up to the scrollbar's left edge (size_units[0] - 1), which is
-        # where the bar is drawn below. ctx.width is truncated to whole base units
-        # and would leave a sub-unit gap before the bar.
-        fill_w = ctx.size_units[0] - (1 if show_bar else 0)
+        # edge — up to the scrollbar's left edge, which is where the bar is drawn
+        # below. ctx.width is truncated to whole base units and would leave a
+        # sub-unit gap before the bar.
+        fill_w = ctx.size_units[0] - bar_over
 
         # A pointing hand over a selectable row (within the content, not the
         # scrollbar column), matching the click hit-test below. One intent;
@@ -236,8 +246,9 @@ class ListView(Widget):
         if pointer is not None and self.items:
             sx, sy, _sw, _sh = ctx.screen_rect
             lx, ly = pointer[0] - sx, pointer[1] - sy
-            row_index = int((self.offset + ly) / self._row_h)
-            if 0 <= lx < fill_w and 0 <= ly < view_h and 0 <= row_index < len(self.items):
+            row_index = math.floor((self.offset + ly) / self._row_h)
+            if (0 <= lx < fill_w and -bleed_t <= ly < view_h + bleed_b
+                    and 0 <= row_index < len(self.items)):
                 ctx.set_cursor("pointer")
 
         if self.row_factory is None:
@@ -254,7 +265,8 @@ class ListView(Widget):
             # truncated to whole base units and would snap the bar in character
             # steps, leaving a variable gap against the edge.
             ctx.draw_scrollbar(
-                ctx.size_units[0] - 1, 0, view_h, max(0.0, min(1.0, pos)), ratio, self.style
+                ctx.size_units[0] + bleed_r - 1, -bleed_t, view_h + bleed_t + bleed_b,
+                max(0.0, min(1.0, pos)), ratio, self.style
             )
 
     def _draw_text_rows(
@@ -270,12 +282,13 @@ class ListView(Widget):
         # a grid backend measure_text returns the column width, so this is the
         # same result as the monospace path.
         measure = lambda t: ctx.measure_text(t, self.style)
-        index = int(self.offset / row_h)
+        above, below = self._bleed_tb   # rows go on into the margin there
+        index = max(0, math.floor((self.offset - above) / row_h))
         while index < len(self.items):
             top = index * row_h - self.offset
-            if top >= view_h:
+            if top >= view_h + below:
                 break
-            if index >= 0 and top + row_h > 0:
+            if index >= 0 and top + row_h > -above:
                 # Truncate by display width, not character count: an item with a
                 # wide glyph (CJK, emoji) is fewer characters than columns, so a
                 # length-based clip would let the row overflow the pane by a
@@ -307,14 +320,15 @@ class ListView(Widget):
         # row's highlight uses: a row widget's selection fill and its own layout
         # reach the pane's real edge, not the last whole base unit before it.
         row_h = self._row_h
-        # The first (possibly partial) visible row; one row may start just above
-        # the top edge, where the pane clip trims it.
-        index = int(self.offset / row_h)
+        # The first (possibly partial) visible row; one row may start above the
+        # top edge, in the margin there or where the pane clip trims it.
+        above, below = self._bleed_tb
+        index = max(0, math.floor((self.offset - above) / row_h))
         while index < len(self.items):
             top = index * row_h - self.offset
-            if top >= view_h:
+            if top >= view_h + below:
                 break
-            if top + row_h > 0:
+            if top + row_h > -above:
                 selected = index == self.selected
                 hints: dict[str, Any] = {"focused": selected}
                 if selected:
@@ -414,7 +428,8 @@ class ListView(Widget):
         return False
 
     def _handle_click(self, event: Event) -> bool:
-        index = int((self.offset + (event.y or 0)) / self._row_h)
+        # A row scrolled into the margin above the list is clicked at y < 0.
+        index = math.floor((self.offset + (event.y or 0)) / self._row_h)
         if not (0 <= index < len(self.items)):
             return False
         self.selected = index

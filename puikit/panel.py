@@ -395,9 +395,14 @@ class DrawContext:
         widget: Any = None,
         text_variant: Any = None,
         translucent: bool = False,
+        bleed: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
     ):
         self._backend = backend
         self._rect = rect
+        # How far past each edge (left, top, right, bottom; base units) this
+        # widget may draw: the margin of the LayoutView around it, on the edges
+        # it lies against. See ``bleed``.
+        self._bleed = bleed
         self._caps = capabilities
         self._clip = clip if clip is not None else rect
         self._panel = panel
@@ -653,6 +658,20 @@ class DrawContext:
     @property
     def height(self) -> int:
         return int(self._rect.h)
+
+    @property
+    def bleed(self) -> tuple[float, float, float, float]:
+        """How far (left, top, right, bottom; base units) a widget may draw past
+        its rect: the margin of the ``LayoutView`` it sits in, on the edges it
+        lies against, and the margins further out on edges that line up.
+
+        A margin places content, it does not clip it. A widget that scrolls
+        (``bleeds = True``) lays its content out within its rect, but draws
+        what scrolls past the rect's top or bottom on into the margin, and its
+        scroll bar at the margin's outer edge, as a scrolled box's padding does
+        on the web. Every other widget gets ``(0, 0, 0, 0)`` and is clipped to
+        its rect as before."""
+        return self._bleed
 
     @property
     def size_units(self) -> tuple[float, float]:
@@ -1091,7 +1110,10 @@ class DrawContext:
         # e.g. ListView's smooth scroll): its visible part is clipped in. x may
         # be fractional too (a few pixels of sub-unit padding on a pixel backend);
         # the slice math is taken in whole cells so truncation stays grid-safe.
-        if not -1 < y < self._rect.h:
+        # A widget that may draw into the margin around it (``bleed``) draws
+        # its text there too.
+        bleed_l, bleed_t, bleed_r, bleed_b = self._bleed
+        if not -1 - bleed_t < y < self._rect.h + bleed_b:
             return
         if not over_fill and style.bg is not None and self._painted_under(x, y, style.bg):
             over_fill = True
@@ -1122,10 +1144,10 @@ class DrawContext:
             if text:
                 self._backend.draw_text(self._rect.x + x, self._rect.y + y, text, resolved)
             return
-        if x < 0:
-            text = text[int(math.ceil(-x)):]
-            x = 0
-        text = text[: max(0, math.ceil(self._rect.w - x))]
+        if x < -bleed_l:
+            text = text[int(math.ceil(-bleed_l - x)):]
+            x = -bleed_l
+        text = text[: max(0, math.ceil(self._rect.w + bleed_r - x))]
         if not text:
             return
         self._backend.draw_text(self._rect.x + x, self._rect.y + y, text, resolved)
@@ -1934,7 +1956,8 @@ class DrawContext:
         w: float,
         h: float,
         hints: dict[str, Any] | None = None,
-    ) -> None:
+        bleed: tuple[float, float, float, float] | None = None,
+    ) -> tuple[float, float, float, float]:
         """Draw a child widget at (x, y, w, h) in this context's coordinates.
 
         The child is clipped to the intersection of its rect with all
@@ -1942,14 +1965,27 @@ class DrawContext:
         transition cascades to children while children can also animate
         individually. A "bg" hint (or the theme color of a "surface" role)
         fills the child's pane; otherwise the parent's background is
-        inherited."""
+        inherited.
+
+        A child that declares ``bleeds = True`` may also draw past its rect
+        (see :attr:`bleed`): by ``bleed`` if given (a ``LayoutView`` passes its
+        margin), else by this context's own bleed on each edge the child lies
+        against. Returns the child's bleed, so a container can route a click in
+        it to the child."""
         hints = hints or {}
         rect = Rect(self._rect.x + x, self._rect.y + y, w, h)
         if self._panel is not None:
             rect = self._panel._interpolate_rect(widget, rect)
-        clip = _intersect(self._clip, rect)
+        if not getattr(widget, "bleeds", False):
+            bleed = _NO_BLEED
+        elif bleed is None:
+            bleed = _edges_bleed(self._bleed, x, y, w, h, *self.size_units)
+        outer = rect if bleed == _NO_BLEED else Rect(
+            rect.x - bleed[0], rect.y - bleed[1],
+            rect.w + bleed[0] + bleed[2], rect.h + bleed[1] + bleed[3])
+        clip = _intersect(self._clip, outer)
         if clip is None:
-            return
+            return bleed
         self._backend.begin_group(widget, rect)
         # The clip is set inside the group so GUI transforms carry it along.
         self._backend.push_clip(clip.x, clip.y, clip.w, clip.h)
@@ -1977,6 +2013,9 @@ class DrawContext:
             focused=child_focused, widget=widget,
             text_variant=self._text_variant,
             translucent=self._translucent,
+            bleed=bleed,
+            # Pointer work (hover, a row under the pointer) reaches the margin too.
+            hit_rect=clip if bleed != _NO_BLEED else None,
         )
         widget.draw(child_ctx)
         child_ctx._close()
@@ -1984,6 +2023,27 @@ class DrawContext:
         if self._panel is not None:
             self._panel._apply_group_effect(widget, rect)
         self._backend.end_group(widget)
+        return bleed
+
+
+_NO_BLEED = (0.0, 0.0, 0.0, 0.0)
+
+
+def _edges_bleed(bleed, x, y, w, h, pw, ph, eps=1e-6):
+    """A child's share of its parent's bleed: on each edge it lies against."""
+    if bleed == _NO_BLEED:
+        return _NO_BLEED
+    left, top, right, bottom = bleed
+    return (left if x <= eps else 0.0, top if y <= eps else 0.0,
+            right if x + w >= pw - eps else 0.0, bottom if y + h >= ph - eps else 0.0)
+
+
+def reach(rect: Rect, bleed: tuple[float, float, float, float]) -> Rect:
+    """Where a child that may draw past its rect by ``bleed`` takes clicks."""
+    if bleed == _NO_BLEED:
+        return rect
+    return Rect(rect.x - bleed[0], rect.y - bleed[1],
+                rect.w + bleed[0] + bleed[2], rect.h + bleed[1] + bleed[3])
 
 
 @dataclass
