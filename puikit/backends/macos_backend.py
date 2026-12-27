@@ -1001,6 +1001,12 @@ class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
     via doCommandBySelector: (re-translated from the current key event)."""
 
     backend = None  # set right after alloc/init
+    # Defaults for what is set on some views only. A lookup that misses on
+    # a PyObjC object searches the Objective-C selectors, about 1 ms each:
+    # mouseMoved_ asks for pk_window several times, so a miss there made
+    # every pointer move lag behind.
+    pk_window = None
+    _pk_tree = None
 
     def isFlipped(self):
         return True  # top-left origin, matching base-unit coordinates

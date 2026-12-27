@@ -2035,3 +2035,15 @@ def test_ctline_kept_only_where_core_text_draws_the_same():
         ("struck", Style(font=Font(), attr=TextAttribute.STRIKETHROUGH)),
     ]:
         assert line_of(text, style) is None, text
+
+
+def test_a_view_without_a_window_handle_reads_it_quickly():
+    # A miss on a PyObjC object searches the Objective-C selectors (about
+    # 1 ms), and mouseMoved_ reads pk_window on every move: a view that was
+    # never given one must still find it at once, on the class.
+    import timeit
+
+    view = _PuiKitView.alloc().init()
+    assert view.pk_window is None and view._pk_tree is None
+    per_read = timeit.timeit(lambda: getattr(view, "pk_window", None), number=200) / 200
+    assert per_read < 50e-6
