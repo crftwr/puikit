@@ -404,6 +404,15 @@ class _SemLine:
     images: list[tuple[str, str, str | None, int | None, int | None]] | None = None
 
 
+class _Line(list):
+    """One wrapped line of spans. ``joint`` is what stood between it and the
+    line before: the whitespace the wrap dropped there ("" when it dropped
+    none), or None when the line starts the text or follows a hard break. A
+    copy joins lines with it, so where the view wrapped never shows."""
+
+    joint: str | None = None
+
+
 @dataclass
 class _Row:
     """One laid-out display row. ``x0`` is the base-unit x of its first span (a
@@ -450,6 +459,8 @@ class _Row:
     # A row of an ``images`` block: each picture as (x, path, alt, w, h, href),
     # drawn bottom-aligned in the row as inline images sit on a line.
     images: list[tuple[float, str, str | None, float, float, str | None]] | None = None
+    # Set on a row that only continues the one above, wrapped (see _Line).
+    joint: str | None = None
 
 
 @dataclass
@@ -461,7 +472,7 @@ class _TableRow:
     Keeping horizontals and verticals on separate grid rows means the ``│`` from a
     text row sits directly above/below the ``┼`` of a border row and connects."""
 
-    cells: list[tuple[float, float, str, list[list[Span]]]]
+    cells: list[tuple[float, float, str, list[_Line]]]
     edges: list[float]
     hline: bool = False
     role: str = ""
@@ -1643,7 +1654,7 @@ def _measure_cells(cells: list[Span], measure) -> float:
     return sum(measure(text, style) for text, style, _ in _merge_cells(cells))
 
 
-def _wrap_spans(spans: list[Span], width: float, measure, *, word: bool) -> list[list[Span]]:
+def _wrap_spans(spans: list[Span], width: float, measure, *, word: bool) -> list[_Line]:
     """Word-wrap a styled line to ``width`` base units, preserving each glyph's
     style (and link href) across the break. A literal ``\\n`` cell is a hard line
     break: the flow is split there and each segment starts a fresh row."""
@@ -1652,7 +1663,7 @@ def _wrap_spans(spans: list[Span], width: float, measure, *, word: bool) -> list
     ]
     if not any(c[0] == "\n" for c in cells):
         return _wrap_cells(cells, width, measure, word=word)
-    rows: list[list[Span]] = []
+    rows: list[_Line] = []
     seg: list[Span] = []
     for c in cells:
         if c[0] == "\n":
@@ -1661,7 +1672,7 @@ def _wrap_spans(spans: list[Span], width: float, measure, *, word: bool) -> list
         else:
             seg.append(c)
     rows.extend(_wrap_cells(seg, width, measure, word=word))
-    return rows or [[]]
+    return rows or [_Line()]
 
 
 # --- incremental-search highlight ---------------------------------------------
@@ -1714,32 +1725,41 @@ def _wrap_tokens(cells: list[Span]):
         i = j
 
 
-def _wrap_cells(cells: list[Span], width: float, measure, *, word: bool) -> list[list[Span]]:
+def _wrap_cells(cells: list[Span], width: float, measure, *, word: bool) -> list[_Line]:
     """Wrap a flat cell list to ``width`` base units. ``measure(text, style)``
     reports a fragment's width in base units (a column count on the grid, native
     metrics for a proportional font), so the same wrap follows both. ``word=False``
-    breaks between glyphs regardless (the fenced-code path), so no content is lost."""
+    breaks between glyphs regardless (the fenced-code path), so no content is lost.
+    Each line after the first carries its ``joint``."""
     if width <= 0 or not cells:
-        return [_merge_cells(cells)] if cells else [[]]
-    rows: list[list[Span]] = []
+        return [_Line(_merge_cells(cells))]
+    rows: list[_Line] = []
+    dropped = ""  # whitespace dropped since the last line was closed
     cur: list[Span] = []
     cur_w = 0.0
+
+    def close_line() -> None:
+        nonlocal cur, cur_w, dropped
+        line = _Line(_merge_cells(cur))
+        if rows:
+            line.joint = dropped
+        rows.append(line)
+        cur, cur_w, dropped = [], 0.0, ""
 
     def hard_break(token: list[Span]) -> None:
         nonlocal cur, cur_w
         for cell in token:
             w = measure(cell[0], cell[1])
             if cur and cur_w + w > width:
-                rows.append(cur)
-                cur, cur_w = [], 0.0
+                close_line()
             cur.append(cell)
             cur_w += w
 
     if not word:
         hard_break(cells)
         if cur:
-            rows.append(cur)
-        return [_merge_cells(r) for r in rows]
+            close_line()
+        return rows
 
     for is_space, token in _wrap_tokens(cells):
         tok_w = _measure_cells(token, measure)
@@ -1748,17 +1768,17 @@ def _wrap_cells(cells: list[Span], width: float, measure, *, word: bool) -> list
             cur_w += tok_w
             continue
         if cur:
-            rows.append(cur)
-            cur, cur_w = [], 0.0
+            close_line()
         if is_space:
+            dropped += "".join(c[0] for c in token)
             continue  # whitespace at a wrap boundary is dropped
         if tok_w <= width:
             cur, cur_w = list(token), tok_w
         else:
             hard_break(token)
     if cur:
-        rows.append(cur)
-    return [_merge_cells(r) for r in rows] or [[]]
+        close_line()
+    return rows or [_Line()]
 
 
 #: The height, in logical pixels, a terminal cell is taken to have when an
@@ -2614,7 +2634,8 @@ class MarkdownView(Widget):
                 x0 = text_x
             height = max((line_height(st) for _, st, _ in cells), default=line_height(base))
             hlevel = sem.level if sem.block == "heading" else 0
-            rows.append(_Row(x0, cells, height, quote=qd, heading=hlevel))
+            rows.append(_Row(x0, cells, height, quote=qd, heading=hlevel,
+                             joint=row.joint))
 
     def _image_size(self, lc: LayoutContext, src: str) -> tuple[int, int] | None:
         """``lc.measure_image(src)``, remembered for as long as the document."""
@@ -2743,7 +2764,7 @@ class MarkdownView(Widget):
             row_avail = max(1.0, avail - (label_w if k == 0 else 0.0))
             wrapped = _wrap_spans(spans or [("", base, None)], row_avail, measure, word=False)
             for row in wrapped:
-                rows.append(_Row(left, row, h, quote=qd, code_bg=bg))
+                rows.append(_Row(left, row, h, quote=qd, code_bg=bg, joint=row.joint))
         if copy_index >= 0 and rows:
             rows[0].copy_label = copy_index
             rows[0].copy_x = width - _CODE_PAD
@@ -2854,7 +2875,7 @@ class MarkdownView(Widget):
             # Cell text carries the band bg per glyph (a grid draw_text replaces the
             # whole cell style, so the fill alone would be erased under the text);
             # draw() also fills the band across the row so the gaps carry it too.
-            cells: list[tuple[float, float, str, list[list[Span]]]] = []
+            cells: list[tuple[float, float, str, list[_Line]]] = []
             images: list[tuple[str, str | None, float, float] | None] = []
             text_dy: list[float] = []
             cell_h = self._line_pitch
@@ -2872,7 +2893,7 @@ class MarkdownView(Widget):
                     images.append((src, c.alt or None, iw, ih))
                     dy = _snap_rows(ih, lc)
                     cap = (_wrap_spans(to_spans(c.caption, base_style), w, measure, word=True)
-                           if c.caption else [[]])
+                           if c.caption else [_Line()])
                     text_dy.append(dy if c.caption else 0.0)
                     cell_h = max(cell_h, dy + (len(cap) * self._line_pitch if c.caption else 0.0))
                     cells.append((text_x, w, align, cap))
@@ -3415,14 +3436,14 @@ class MarkdownView(Widget):
 
     def _table_lines(
         self, row: _Row
-    ) -> list[tuple[int, int, list[Span], list[str], float, float]]:
+    ) -> list[tuple[int, int, _Line, list[str], float, float]]:
         """A table text row's cell lines as ``(cell, line, spans, glyphs, x_start,
         y_off)`` in cell-major, line order — the order a ``(cell, line, glyph)``
         sub-position sorts by. ``x_start`` is the absolute x the line's text draws
         at (its alignment offset baked in, mirroring :meth:`_draw_table_row`) and
         ``y_off`` its y from the row top; empty for an ``hline`` / non-table row."""
         tr = row.table
-        out: list[tuple[int, int, list[Span], list[str], float, float]] = []
+        out: list[tuple[int, int, _Line, list[str], float, float]] = []
         if tr is None or tr.hline:
             return out
         for cell_idx, (text_x, w, align, lines) in enumerate(tr.cells):
@@ -3755,8 +3776,9 @@ class MarkdownView(Widget):
 
     def selection_text(self) -> str:
         """The selected text as plain lines joined by newlines (empty when nothing
-        is selected). A wrapped paragraph copies as the display rows it shows; a
-        table row copies its selected cells tab-separated (a border adds no line)."""
+        is selected). A wrapped paragraph or code line copies as the one line it
+        is, however many rows it shows as; a table row copies its selected cells
+        tab-separated (a border adds no line)."""
         sel = self._selection_range()
         if sel is None:
             return ""
@@ -3770,7 +3792,10 @@ class MarkdownView(Widget):
             if row.copy_block >= 0:
                 continue  # a Copy button is chrome, not document text
             lr = self._row_local_range(r, sel)
-            if row.table is not None:
+            if row.joint is not None and parts:
+                text = "".join(self._row_glyphs(r)[lr[0][2]:lr[1][2]]) if lr else ""
+                parts[-1] += row.joint + text
+            elif row.table is not None:
                 if row.table.hline:
                     continue
                 parts.append(self._table_row_text(row, lr) if lr else "")
@@ -3784,20 +3809,24 @@ class MarkdownView(Widget):
         self, row: _Row, lr: tuple[tuple[int, int, int], tuple[int, int, int]]
     ) -> str:
         """A table text row's selected cells as tab-separated plain text (each
-        cell's wrapped lines joined by a space), so a paste lands in spreadsheet
-        columns. Every cell across the selected span is emitted — an empty one as
-        an empty column — so the tabs keep the columns aligned."""
+        cell's wrapped lines rejoined, a hard break in it as a space), so a paste
+        lands in spreadsheet columns. Every cell across the selected span is
+        emitted — an empty one as an empty column — so the tabs keep the columns
+        aligned."""
         lo, hi = lr
         per_cell: dict[int, list[str]] = {c: [] for c in range(lo[0], hi[0] + 1)}
-        for cell, line, _spans, glyphs, *_ in self._table_lines(row):
+        for cell, line, spans, glyphs, *_ in self._table_lines(row):
             key = (cell, line)
             if key < (lo[0], lo[1]) or key > (hi[0], hi[1]):
                 continue
             gs = lo[2] if key == (lo[0], lo[1]) else 0
             ge = hi[2] if key == (hi[0], hi[1]) else len(glyphs)
             if ge > gs:
-                per_cell.setdefault(cell, []).append("".join(glyphs[gs:ge]))
-        return "\t".join(" ".join(per_cell[c]) for c in range(lo[0], hi[0] + 1))
+                got = per_cell.setdefault(cell, [])
+                if got:
+                    got.append(" " if spans.joint is None else spans.joint)
+                got.append("".join(glyphs[gs:ge]))
+        return "\t".join("".join(per_cell[c]) for c in range(lo[0], hi[0] + 1))
 
     def selection_html(self) -> str:
         """The selected text as an HTML fragment carrying the shown formatting —
@@ -3829,12 +3858,22 @@ class MarkdownView(Widget):
             if row.copy_block >= 0:
                 r += 1
                 continue
-            lr = self._row_local_range(r, sel)
-            frag = self._spans_html(row.spans, lr[0][2], lr[1][2], heading=bool(row.heading)) if lr else ""
+            # The row and the ones it wrapped onto are one line of HTML.
+            frag = ""
+            first = r
+            while True:
+                lr = self._row_local_range(r, sel)
+                if r > first:
+                    frag += rows[r].joint
+                if lr:
+                    frag += self._spans_html(rows[r].spans, lr[0][2], lr[1][2],
+                                             heading=bool(row.heading))
+                r += 1
+                if r > r1 or r >= len(rows) or rows[r].joint is None:
+                    break
             if row.heading and frag:
                 frag = f"<h{row.heading}>{frag}</h{row.heading}>"
             out.append(frag)
-            r += 1
         return "<html><body>" + "<br>\n".join(out) + "</body></html>"
 
     def _table_html(
@@ -3862,7 +3901,7 @@ class MarkdownView(Widget):
         self, row: _Row, lr: tuple[tuple[int, int, int], tuple[int, int, int]], header: bool
     ) -> list[str]:
         """The selected cells of one table row as ``<th>`` / ``<td>`` HTML, one per
-        covered cell (its lines' formatted fragments space-joined)."""
+        covered cell (its lines rejoined as in :meth:`_table_row_text`)."""
         lo, hi = lr
         tag = "th" if header else "td"
         per_cell: dict[int, list[str]] = {c: [] for c in range(lo[0], hi[0] + 1)}
@@ -3875,10 +3914,13 @@ class MarkdownView(Widget):
             if ge > gs:
                 # A header cell is bold by layout; <th> already conveys that, so
                 # drop the per-run BOLD (the ``heading`` flag) to avoid <th><strong>.
-                per_cell.setdefault(cell, []).append(self._spans_html(spans, gs, ge, heading=header))
+                got = per_cell.setdefault(cell, [])
+                if got:
+                    got.append(" " if spans.joint is None else spans.joint)
+                got.append(self._spans_html(spans, gs, ge, heading=header))
         # Every cell across the span emits a <td>/<th> (an empty one included), so
         # the row keeps its column count when a cell has no text.
-        return [f"<{tag}>{' '.join(per_cell[c])}</{tag}>" for c in range(lo[0], hi[0] + 1)]
+        return [f"<{tag}>{''.join(per_cell[c])}</{tag}>" for c in range(lo[0], hi[0] + 1)]
 
     def _spans_html(self, spans: list[Span], gstart: int, gend: int, heading: bool = False) -> str:
         """HTML for the selected glyph range ``[gstart, gend)`` of one line of

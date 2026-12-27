@@ -1596,6 +1596,54 @@ def test_double_click_selects_word(backend):
     assert view.selection_text() == "bold"
 
 
+def _select_all(panel):
+    panel.dispatch_event(Event(type=EventType.KEY, key="a", modifiers={"cmd"}))
+
+
+@pytest.mark.parametrize("w", range(4, 40))
+def test_copy_does_not_carry_the_wrap(backend, w):
+    # Wherever the view wraps, the copy is the text: words keep their space,
+    # Japanese gains none, a hard break and a paragraph break stay.
+    source = ("# A heading of words\n\nsome plain words, wrapped somewhere  \nhard break\n\n"
+              "日本語の文章は、空白なしで折り返されます。\n\n- an item of the list\n")
+    panel, view = _mk(backend, source=source, w=w, h=12)
+    _select_all(panel)
+    lines = [ln.strip() for ln in view.selection_text().split("\n")]
+    assert [ln.lstrip("•-* ") for ln in lines if ln] == [
+        "A heading of words", "some plain words, wrapped somewhere", "hard break",
+        "日本語の文章は、空白なしで折り返されます。", "an item of the list"]
+    html = view.selection_html()
+    assert html.count("<h1>") == 1 and "<h1>A heading of words</h1>" in html
+    assert "日本語の文章は、空白なしで折り返されます。" in html
+
+
+def test_copy_of_a_wrapped_code_line_is_one_line(backend):
+    code = "first = call(argument, another)\n    second = 2"
+    panel, view = _mk(backend, source=f"```\n{code}\n```", w=16, h=12)
+    assert len(view._rows) > 2
+    _select_all(panel)
+    assert view.selection_text().strip("\n") == code
+
+
+def test_partial_selection_across_a_wrap(backend):
+    panel, view = _mk(backend, source="alpha beta gamma delta", w=11, h=6)
+    assert view._rows[1].joint is not None
+    view._sel_anchor, view._sel_cursor = (0, 0, 0, 6), (1, 0, 0, 5)
+    assert view.selection_text() == "beta gamma"
+    assert view.selection_html() == "<html><body>beta gamma</body></html>"
+
+
+def test_copy_of_a_wrapped_table_cell_adds_no_space(backend):
+    source = ("| 名前 | 説明 |\n|---|---|\n"
+              "| 項目 | 日本語の長い説明が折り返されます |\n| two | some words that wrap |\n")
+    panel, view = _mk(backend, source=source, w=24, h=20)
+    assert any(len(c[3]) > 1 for row in view._rows if row.table for c in row.table.cells)
+    _select_all(panel)
+    assert "項目\t日本語の長い説明が折り返されます" in view.selection_text()
+    assert "two\tsome words that wrap" in view.selection_text()
+    assert "<td>日本語の長い説明が折り返されます</td>" in view.selection_html()
+
+
 def test_drag_suppresses_link_open(backend):
     opened = []
 
