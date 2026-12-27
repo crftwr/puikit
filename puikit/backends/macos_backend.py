@@ -123,6 +123,7 @@ from AppKit import (
     NSView,
     NSWorkspace,
     NSFloatingWindowLevel,
+    NSNormalWindowLevel,
     NSWindow,
     NSPanel,
     NSWindowStyleMaskBorderless,
@@ -3204,8 +3205,9 @@ class MacOSBackend(Backend):
             # title bar the panel mask forces, and AppKit keeps dragging the
             # window by it regardless of whether anything is drawn there.
             nswindow.setMovable_(False)
-        if ws.topmost:
-            nswindow.setLevel_(NSFloatingWindowLevel)
+        # Said either way: AppKit makes a utility panel float from the start, so
+        # one that is not to be topmost has to be brought down.
+        nswindow.setLevel_(NSFloatingWindowLevel if ws.topmost else NSNormalWindowLevel)
         # AppKit's default releases a closed window while the Python handle
         # still references it; lifetime stays with the handle instead.
         nswindow.setReleasedWhenClosed_(False)
@@ -3232,6 +3234,10 @@ class MacOSBackend(Backend):
             # Key, but the application is never activated: the style mask is
             # what makes those two separable.
             nswindow.makeKeyAndOrderFront_(None)
+            # That orders it only among the windows of an application that is
+            # not active: one that is not topmost came up with the keys behind
+            # the active application's window.
+            nswindow.orderFrontRegardless()
         else:
             nswindow.orderFrontRegardless()
 
