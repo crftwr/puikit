@@ -243,7 +243,7 @@ class ListView(Widget):
         if self.row_factory is None:
             self._draw_text_rows(ctx, view_h, inner_w, fill_w)
         else:
-            self._draw_widget_rows(ctx, view_h, inner_w)
+            self._draw_widget_rows(ctx, view_h, fill_w)
 
         if show_bar:
             ratio = view_h / content_h
@@ -302,7 +302,10 @@ class ListView(Widget):
                     draw_list_row(ctx, top, clipped, text_w, style, fill_w=fill_w, row_h=row_h)
             index += 1
 
-    def _draw_widget_rows(self, ctx: DrawContext, view_h: float, inner_w: int) -> None:
+    def _draw_widget_rows(self, ctx: DrawContext, view_h: float, inner_w: float) -> None:
+        # inner_w is the exact (fractional) width up to the scrollbar, as a text
+        # row's highlight uses: a row widget's selection fill and its own layout
+        # reach the pane's real edge, not the last whole base unit before it.
         row_h = self._row_h
         # The first (possibly partial) visible row; one row may start just above
         # the top edge, where the pane clip trims it.

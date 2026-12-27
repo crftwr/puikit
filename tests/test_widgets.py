@@ -538,3 +538,23 @@ class TestListViewNoSelection:
         lst.selected = -1
         panel.render()
         assert [backend.style_at(0, row) for row in range(3)] == plain
+
+
+def test_listview_widget_rows_reach_a_fractional_pane_edge():
+    # On a pixel layout a pane is a fraction of a base unit wide: a row widget
+    # (and the selection fill it inherits) spans it all, as a text row's
+    # highlight does, not the last whole unit before it.
+    from puikit.capability import PROFILE_GUI_DESKTOP
+
+    widths = []
+
+    class Row(Label):
+        def draw(self, ctx):
+            widths.append(ctx.size_units[0])
+            super().draw(ctx)
+
+    panel = Panel(MemoryBackend(width=40, height=10, capabilities=PROFILE_GUI_DESKTOP))
+    lst = ListView(["a", "b"], row_factory=lambda item: Row(item))
+    panel.add(lst, x=0, y=0, w=20.5, h=10)
+    panel.render()
+    assert widths and all(w == pytest.approx(20.5) for w in widths)
