@@ -104,6 +104,34 @@ def test_a_splitters_panes_reach_the_margin_on_the_splitters_edges():
     assert right_bar == (29, 0, 10)             # the right one at the window's edge
 
 
+class _Fills(MemoryBackend):
+    """Notes every filled rect: (x, y, w, h)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fills = []
+
+    def fill_rect(self, x, y, w, h, *args, **kwargs):
+        self.fills.append((x, y, w, h))
+        super().fill_rect(x, y, w, h, *args, **kwargs)
+
+
+def test_a_splitters_divider_runs_on_into_the_margin():
+    backend = _Fills(width=30, height=10)
+    panel = Panel(backend)
+    split = Splitter(ListView(_items(30)), ListView(_items(30)))
+    panel.set_layout(VSplit(Item(LayoutView(VSplit(Item(split)), margin_units=2))))
+    panel.render()
+    handle = split._handle_rect
+    x = 2 + handle.x
+    assert any(f[0] == x and f[1] == 0 and f[3] == 10 for f in backend.fills)
+    # And it can be grabbed there: a press in the margin above it starts a drag.
+    panel.dispatch_event(Event(type=EventType.MOUSE_DOWN, x=x, y=0, button="left"))
+    panel.dispatch_event(Event(type=EventType.MOUSE_DRAG, x=x + 3, y=0, button="left"))
+    panel.render()
+    assert split._handle_rect.x > handle.x
+
+
 def test_markdown_and_scroll_views_reach_the_margin_too():
     backend = _Bars(width=20, height=10)
     panel = Panel(backend)
