@@ -128,3 +128,34 @@ def test_a_hovered_row_is_fainter_than_a_selected_one(backend):
         return  # no pane background to step off: the theme's hover_bg
     selected = panel.theme.selection_inactive_bg
     assert 0 < oklab_distance(plain, hovered) < oklab_distance(plain, selected)
+
+
+def _gray_rows(backend):
+    from puikit import Style
+    from puikit.widgets import Label
+    gray = (140, 140, 146)
+    panel = Panel(backend)
+    lst = ListView(["one", "two", "three"], row_factory=lambda text: Label(text, Style(fg=gray)))
+    panel.add(lst, x=0, y=0, w=20, h=6)
+    panel.focus(lst)
+    panel.render()
+    return panel, lst, gray
+
+
+def test_a_selected_rows_own_text_stays_legible_on_the_selection_fill(backend):
+    # A row widget's colors are chosen for the pane: gray reads there, but not
+    # on the selection's accent. The row's text is lifted on it, even though
+    # the panel's auto_ink is off; the other rows keep their color.
+    panel, lst, gray = _gray_rows(backend)
+    assert not panel.auto_ink
+    picked = backend.style_at(0, 0.2)
+    assert picked.bg == panel.theme.selection_active_bg
+    assert picked.fg != gray
+    assert backend.style_at(0, lst._row_h + 0.2).fg == gray
+
+
+def test_a_lifted_row_text_reads_better_than_the_color_it_was_given(backend):
+    from puikit.color import apca_lc
+    panel, lst, gray = _gray_rows(backend)
+    picked = backend.style_at(0, 0.2)
+    assert abs(apca_lc(picked.fg, picked.bg)) > abs(apca_lc(gray, picked.bg))

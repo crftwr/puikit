@@ -360,6 +360,9 @@ class ListView(Widget):
                     bg = self._selection_bg(ctx)
                     if bg is not None:
                         hints["bg"] = bg
+                        # The row's own colors were chosen for the pane, not
+                        # for the selection fill: keep its text legible there.
+                        hints["ink"] = True
                 elif index == self._hover and ctx.theme is not None:
                     hints["bg"] = self._hover_bg(ctx)
                 if "bg" in hints:
