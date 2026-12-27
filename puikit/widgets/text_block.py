@@ -21,7 +21,7 @@ from ..backend import DEFAULT_STYLE, Style
 from ..event import Event
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
-from ..text import _split_lines, wrap_text
+from ..text import _split_lines, wrap_gaps, wrap_text
 from ..theme import DEFAULT_THEME
 from ._selection import SelectableText
 from .base import Widget
@@ -41,9 +41,9 @@ class TextBlock(SelectableText, Widget):
         # True / "word": fold long lines on word boundaries. "char": break
         # anywhere. The mode only changes how a line maps to display rows.
         self.wrap = wrap
-        # Opt-in mouse selection + clipboard copy (copies the wrapped rows as
-        # separate lines — what is visually selected). Selectable blocks are
-        # focusable so the copy shortcut reaches them; plain ones are inert leaves.
+        # Opt-in mouse selection + clipboard copy (a wrapped line copies
+        # as the one line it is). Selectable blocks are focusable so the copy
+        # shortcut reaches them; plain ones are inert leaves.
         self.selectable = selectable
         if selectable:
             self.focusable = True
@@ -57,25 +57,31 @@ class TextBlock(SelectableText, Widget):
         """The logical lines folded to ``width`` when wrapping is on, else the
         logical lines unchanged. ``measure`` reports a string's width in the
         same unit as ``width`` (the pane's base unit / column)."""
+        return [row for rows in self._folded(width, measure) for row in rows]
+
+    def _folded(self, width: float, measure) -> list[list[str]]:
+        """The display rows of each logical line."""
         if not self.wrap or width <= 0:
-            return self.lines
+            return [[line] for line in self.lines]
         word = self.wrap != "char"
-        rows: list[str] = []
-        for line in self.lines:
-            rows.extend(wrap_text(line, width, measure, word=word))
-        return rows
+        return [wrap_text(line, width, measure, word=word) for line in self.lines]
 
     def draw(self, ctx: DrawContext) -> None:
         width, _ = ctx.size_units
-        rows = self._display_lines(width, lambda t: ctx.measure_text(t, self.style))
+        folded = self._folded(width, lambda t: ctx.measure_text(t, self.style))
+        rows = [row for line_rows in folded for row in line_rows]
         # Advance by the font's row pitch, not a flat base unit: a taller
         # proportional/sized font needs more vertical space per line, or the
         # rows would overlap. The grid font reports 1.0, so this is unchanged
         # for ordinary text.
         pitch = ctx.line_height(self.style)
         if self.selectable:
+            joints = []
+            for line, line_rows in zip(self.lines, folded):
+                first, *rest = wrap_gaps(line, line_rows)
+                joints += ["\n" + first, *rest]
             self._set_selection_rows(
-                rows, pitch, ctx.panel, lambda t: ctx.measure_text(t, self.style)
+                rows, pitch, ctx.panel, lambda t: ctx.measure_text(t, self.style), joints
             )
         theme = ctx.theme or DEFAULT_THEME
         # The exact height, not ctx.height: that one is whole units, and a

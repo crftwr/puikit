@@ -12,10 +12,10 @@ focused widget).
 
 The selection is modeled over the *displayed* rows — the strings the widget
 actually painted, after any wrapping — as ``(row, glyph_index)`` positions. One
-core therefore serves a single-line label and a multi-line wrapped block alike,
-and a copy reproduces exactly what the eye sees (wrapped rows copy as separate
-lines). The widget hands its drawn rows to ``_set_selection_rows`` each draw so
-the later mouse hit-test and copy work off the same geometry.
+core therefore serves a single-line label and a multi-line wrapped block alike.
+The widget hands its drawn rows to ``_set_selection_rows`` each draw so the later
+mouse hit-test and copy work off the same geometry, and with them what joins each
+row to the one above, so a wrapped line copies as the one line it is.
 """
 
 from __future__ import annotations
@@ -60,6 +60,7 @@ class SelectableText:
         self._sel_anchor: Pos | None = None  # fixed end of the selection
         self._sel_cursor: Pos | None = None  # moving end (drag / shift-click)
         self._sel_glyphs: list[list[str]] = []  # glyph runs per displayed row
+        self._sel_joints: list[str] | None = None  # see _set_selection_rows
         self._sel_pitch: float = 1.0            # row pitch in base units
         # Maps a prefix string to its rendered width; the subclass supplies a
         # font-aware one each draw. The column-count default keeps hit-testing
@@ -81,7 +82,15 @@ class SelectableText:
 
     # --- fed by the subclass's draw -----------------------------------------
 
-    def _set_selection_rows(self, rows: list[str], pitch: float, panel, measure=None) -> None:
+    def _set_selection_rows(
+        self, rows: list[str], pitch: float, panel, measure=None,
+        joints: list[str] | None = None,
+    ) -> None:
+        """Take the rows just drawn. ``joints`` is what a copy puts before each
+        row: a newline (then any indent the wrap dropped) before a line's first
+        row, and before a row it wrapped onto only the whitespace dropped there.
+        None: every row is a line of its own."""
+        self._sel_joints = joints
         self._sel_glyphs = [glyph_runs(r) for r in rows]
         self._sel_pitch = pitch or 1.0
         if measure is not None:
@@ -132,8 +141,8 @@ class SelectableText:
         return (start, end) if start < end else None
 
     def selection_text(self) -> str:
-        """The selected text, rows joined by newlines (empty when nothing is
-        selected)."""
+        """The selected text, a wrapped line as the one line it is (empty when
+        nothing is selected)."""
         sel = self._selection_range()
         if sel is None:
             return ""
@@ -143,8 +152,13 @@ class SelectableText:
             glyphs = self._sel_glyphs[r]
             start = c0 if r == r0 else 0
             end = c1 if r == r1 else len(glyphs)
+            joint = self._sel_joints[r] if self._sel_joints is not None else "\n"
+            if r > r0:
+                parts.append(joint)
+            elif not start and joint.startswith("\n"):
+                parts.append(joint[1:])  # the line from its start: its indent too
             parts.append("".join(glyphs[start:end]))
-        return "\n".join(parts)
+        return "".join(parts)
 
     # --- events --------------------------------------------------------------
 

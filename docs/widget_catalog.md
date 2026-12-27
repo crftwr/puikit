@@ -22,7 +22,7 @@ One implementation each, running unchanged on every backend.
 | `Widget` | `base.py` | Base class: geometry, `measure`, draw, event, focus |
 | `Container` | `container.py` | Groups children; layout host |
 | `Label` | `label.py` | Single-line static text (opt-in `selectable`: drag-select + copy) |
-| `TextBlock` | `text_block.py` | Multi-line static text with wrapping (opt-in `selectable`: drag-select + copy) |
+| `TextBlock` | `text_block.py` | Multi-line static text with wrapping (opt-in `selectable`: drag-select + copy; a wrapped line copies as one line) |
 | `Button` | `button.py` | Clickable, label-sized (intrinsic), `on_click` |
 | `Checkbox` | `checkbox.py` | Boolean toggle |
 | `RadioGroup` | `radio.py` | Mutually exclusive choice |
