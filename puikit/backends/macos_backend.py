@@ -1065,6 +1065,17 @@ class _PuiKitView(NSView, protocols=[_NS_TEXT_INPUT_CLIENT]):
         to its WindowHandle.on_event (a bound Panel installs itself there);
         the main window keeps the run_event_loop handler path."""
         window_handle = getattr(self, "pk_window", None)
+        if getattr(self.backend, "_cancelling", 0):
+            # end_text_input is tearing a composition down, inside the frame
+            # that found the field had lost focus. An app renders on every
+            # event: handled here, that would be a frame inside the frame, and
+            # the process ends. It waits for the frame, and is dropped if its
+            # window closed meanwhile (as on Windows, crftwr/yorozu#3).
+            def later():
+                if getattr(self, "pk_window", None) is window_handle and self.backend is not None:
+                    self._pk_dispatch(event)
+            self.backend.call_on_main_thread(later)
+            return
         if window_handle is not None:
             if window_handle.on_event is not None:
                 window_handle.on_event(event)
@@ -2461,6 +2472,8 @@ class MacOSBackend(Backend):
         # bindings work under any input source); while True it routes through
         # the OS text-input services (insertText / IME composition).
         self._text_input_active = False
+        # Set while end_text_input tears a composition down (see _pk_dispatch).
+        self._cancelling = 0
         # Retained NSMenu target for the installed app menu bar, so item
         # callbacks survive (an NSMenuItem does not retain its target).
         self._menu_responder: Any = None
@@ -5231,14 +5244,18 @@ class MacOSBackend(Backend):
         field."""
         self._text_input_active = False
         if self._view is not None:
-            if self._view.hasMarkedText():
-                self._view.unmarkText()
-            # Read the context directly: inputContext() now reports nil (the flag
-            # just went False), but we still need to tear down any composition.
-            ctx = getattr(self._view, "_input_context", None)
-            if ctx is not None:
-                ctx.discardMarkedText()
-            self._view._sync_input_context()  # flag False -> deactivate
+            self._cancelling += 1
+            try:
+                if self._view.hasMarkedText():
+                    self._view.unmarkText()
+                # Read the context directly: inputContext() now reports nil (the flag
+                # just went False), but we still need to tear down any composition.
+                ctx = getattr(self._view, "_input_context", None)
+                if ctx is not None:
+                    ctx.discardMarkedText()
+                self._view._sync_input_context()  # flag False -> deactivate
+            finally:
+                self._cancelling -= 1
 
     def request_text_input(self, x: float, y: float, hints: dict[str, Any] | None = None) -> None:
         """Record where the focused text widget's caret is (base units, possibly
