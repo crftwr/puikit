@@ -20,6 +20,15 @@ from ._input import MouseCapture
 from .base import Widget
 
 
+def _widgets(layout: Any):
+    """The widgets a layout places, those in its nested splits included."""
+    for item in getattr(layout, "items", ()):
+        if hasattr(item.content, "resolve"):
+            yield from _widgets(item.content)
+        else:
+            yield item.content
+
+
 class LayoutView(FocusContainer, Widget):
     _accessible_text = "static"  # its own texts are only read
     focusable = True
@@ -49,13 +58,21 @@ class LayoutView(FocusContainer, Widget):
         self._capture: MouseCapture[Any] = MouseCapture()
 
     def set_layout(self, layout: Any) -> None:
-        """Replace the hosted layout (e.g. switching pages) and re-pick focus
-        from the new tree on the next draw."""
+        """Replace the hosted layout. A widget that is in the new one too keeps
+        the focus, and the drag that began in it (a page laid out again around
+        its field, as Panel.set_layout keeps it); else (switching pages) focus
+        is picked from the new tree on the next draw."""
         self.layout = layout
         self._placements = []
         self._reach = []
-        self._focused = None
-        self._capture.release()
+        widgets = list(_widgets(layout))
+        # Kept here, not found again by the draw: a frame looks for a text field
+        # with the focus before it draws, and finding none ends the IME's
+        # composition.
+        if not any(w is self._focused and getattr(w, "focusable", False) for w in widgets):
+            self._focused = None
+        if not any(w is self._capture._target for w in widgets):
+            self._capture.release()
 
     def focus_children(self) -> list[Any]:
         # Resolved from the last draw; the hosted layout's focusable widgets in
