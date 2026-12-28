@@ -191,3 +191,26 @@ def test_click_places_the_caret_on_the_row(backend):
     y = field._text_y + 1.2  # inside the second row
     field.handle_event(Event(type=EventType.MOUSE_DOWN, x=2.0, y=y, button="left"))
     assert field.cursor == 5  # 'd' 'e' | 'f'
+
+
+def test_a_selection_leaves_no_gap_where_the_font_closes_pairs_up():
+    """A run is narrower than its characters summed when the font kerns: the
+    selected part starts where the character was, not past it."""
+    class Kerned(MemoryBackend):
+        def measure_text(self, text, style=None):
+            return len(text) - 0.5 * text.count(".x")
+
+    backend = Kerned(width=40, height=6, capabilities=PROFILE_GUI_DESKTOP)
+    panel, field = _field(backend, "a.xb.xcd", w=30)
+    runs = []
+    draw_run = field._draw_run
+    field._draw_run = lambda ctx, theme, text, x, *rest: (
+        runs.append((text, x)), draw_run(ctx, theme, text, x, *rest))
+    # From an x right after a closed-up pair, and in plain text after two.
+    for start, x in ((2, 1.5), (6, 5.0)):
+        field._anchor, field.cursor = start, 7
+        runs.clear()
+        panel.render()
+        assert runs[1] == (field.text[start:7], x)
+        assert field._index_in_row(0, x, field.text) == start
+    assert field._x_in_row(0, 8, field.text) == 7.0

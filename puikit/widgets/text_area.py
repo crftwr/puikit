@@ -246,8 +246,20 @@ class TextArea(Widget):
         return lo
 
     def _x_in_row(self, row: int, idx: int, disp: str) -> float:
-        start, _end = self._rows[row]
-        return sum(self._char_w(c) for c in disp[start:idx])
+        start, end = self._rows[row]
+        return self._x_at(disp, start, end, idx)
+
+    def _x_at(self, disp: str, start: int, end: int, idx: int) -> float:
+        """Where the character at ``idx`` falls in the row ``start..end`` drawn
+        as one run. A proportional font closes some pairs up (kerning, Japanese
+        punctuation), so a run is narrower than its characters' widths summed.
+        The next character is measured with the ones before it, then taken off:
+        how it sits against them is part of where it is."""
+        if idx <= start:
+            return 0.0
+        if idx >= end:
+            return self._measure(_expand(disp[start:end]))
+        return self._measure(_expand(disp[start:idx + 1])) - self._char_w(disp[idx])
 
     def _index_in_row(self, row: int, x: float, disp: str) -> int:
         start, end = self._rows[row]
@@ -257,13 +269,15 @@ class TextArea(Widget):
         nxt = self._rows[row + 1][0] if row + 1 < len(self._rows) else None
         if nxt == end and end > start:
             last = end - 1
-        pos = 0.0
-        for i in range(start, last):
-            cw = self._char_w(disp[i])
-            if pos + cw / 2 > x:
-                return i
-            pos += cw
-        return last
+        # The first character whose middle is right of x.
+        lo, hi = start, last
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self._x_at(disp, start, end, mid) + self._char_w(disp[mid]) / 2 > x:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
 
     def content_rows(self, measure, width: float) -> int:
         """How many visual rows the text takes wrapped in a field ``width``
@@ -336,13 +350,12 @@ class TextArea(Widget):
                 break
             start, end = rows[r]
             y = vpad + vis
-            x = 0.0
             run, run_x, run_key = "", 0.0, None
             for i in range(start, end + 1):
                 if i == caret and caret_row == r:
-                    caret_xy = (x, y)
+                    caret_xy = (self._x_at(disp, start, end, i), y)
                 if i == target_lo and pre_start <= i <= pre_end and self._preedit:
-                    anchor_xy = (x, y)
+                    anchor_xy = (self._x_at(disp, start, end, i), y)
                 if i == end:
                     break
                 ch = disp[i]
@@ -353,9 +366,8 @@ class TextArea(Widget):
                     self._draw_run(ctx, theme, run, run_x, y, run_key, bg, sel_bg)
                     run = ""
                 if not run:
-                    run_x, run_key = x, key
-                run += " " * _TAB_SPACES if ch == "\t" else ch
-                x += self._char_w(ch)
+                    run_x, run_key = self._x_at(disp, start, end, i), key
+                run += _expand(ch)
             if run:
                 self._draw_run(ctx, theme, run, run_x, y, run_key, bg, sel_bg)
         if not disp and self.placeholder:
@@ -405,12 +417,8 @@ class TextArea(Widget):
         start = self.cursor
         row = self._row_of(start)
         base = self._x_in_row(row, start, disp) if row < len(self._rows) else 0.0
-        char_xs = []
-        acc = base
-        for k in range(len(self._preedit) + 1):
-            char_xs.append(sx + 1 + acc)
-            if k < len(self._preedit):
-                acc += self._char_w(self._preedit[k])
+        char_xs = [sx + 1 + base + self._measure(self._preedit[:k])
+                   for k in range(len(self._preedit) + 1)]
         ctx.panel.request_text_input(sx + 1 + x, sy + y, {"ime_char_xs": char_xs})
 
     def _blink_tick(self) -> bool:
@@ -739,6 +747,11 @@ class TextArea(Widget):
         self._follow = True
         if self.on_change is not None:
             self.on_change(self.text)
+
+
+def _expand(text: str) -> str:
+    """``text`` as it is drawn: a tab as spaces."""
+    return text.replace("\t", " " * _TAB_SPACES)
 
 
 def _normalize(text: str) -> str:
