@@ -709,6 +709,16 @@ into a busy loop.
 
 ---
 
+### Pointer shape
+
+`set_pointer_shape` maps a CSS cursor name to a system cursor (`_CURSORS`) and
+records it per window. `SetCursor` alone does not last: Windows sends
+`WM_SETCURSOR` on every uncaptured mouse move, and `DefWindowProc` answers it
+with the window class's arrow. So `_on_set_cursor` answers it in the client area
+with the recorded shape, and leaves the border to `DefWindowProc`.
+
+---
+
 ## 12. Relationship to other systems
 
 - [`rendering_system.md`](rendering_system.md) — the primitive floor this

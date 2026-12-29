@@ -3354,3 +3354,104 @@ def test_a_block_puts_on_the_display_list_what_its_calls_would():
     assert b._back == [("fill", 3.0, 4.0, 10, 1, Style(bg=(1, 2, 3))),
                        ("text", 4.0, 4.0, "ab", flow),
                        ("fill", 3.0, 4.0, 2, 1, Style(bg=(4, 5, 6)), 0.5)]
+
+
+# --- pointer shape ---------------------------------------------------------
+
+
+@pytest.fixture
+def pointer_backend(monkeypatch):
+    """A backend with a main window and one secondary, no real HWNDs, and the
+    cursors SetCursor was given (as IDC_* ids)."""
+    applied = []
+    monkeypatch.setattr(native.user32, "LoadCursorW", lambda _inst, idc: idc.value)
+    monkeypatch.setattr(native.user32, "SetCursor", applied.append)
+    monkeypatch.setattr(native.user32, "DefWindowProcW", lambda *a: 0)
+    b = WindowsBackend()
+    b._hwnd = 100
+    popup = windows_backend.WinWindowHandle.__new__(windows_backend.WinWindowHandle)
+    popup.hwnd = 200
+    b._hwnd_windows[200] = popup
+    return b, popup, applied
+
+
+def _set_cursor_msg(b, hwnd, hit=native.HTCLIENT):
+    return b._handle_message(hwnd, native.WM_SETCURSOR, hwnd,
+                             (native.WM_MOUSEMOVE << 16) | hit)
+
+
+def test_pointer_shape_survives_the_next_mouse_move(pointer_backend):
+    b, _popup, applied = pointer_backend
+    assert _set_cursor_msg(b, 100) == 1
+    b.set_pointer_shape("col-resize")   # applied at once: the pointer may be still
+    b.set_pointer_shape("col-resize")   # unchanged: nothing to do
+    assert _set_cursor_msg(b, 100) == 1
+    b.set_pointer_shape(None)
+    assert applied == [native.IDC_ARROW, native.IDC_SIZEWE, native.IDC_SIZEWE,
+                       native.IDC_ARROW]
+
+
+def test_unknown_pointer_shape_is_the_arrow(pointer_backend):
+    b, _popup, applied = pointer_backend
+    b.set_pointer_shape("no-such-cursor")
+    _set_cursor_msg(b, 100)
+    assert applied == [native.IDC_ARROW]
+
+
+def test_window_border_keeps_the_system_cursor(pointer_backend):
+    b, _popup, applied = pointer_backend
+    _set_cursor_msg(b, 100)
+    applied.clear()
+    HTLEFT = 10
+    assert _set_cursor_msg(b, 100, HTLEFT) == 0   # DefWindowProc's answer
+    b.set_pointer_shape("text")
+    assert applied == []
+
+
+def test_each_window_keeps_its_own_pointer_shape(pointer_backend):
+    b, popup, applied = pointer_backend
+    _set_cursor_msg(b, 200)
+    applied.clear()
+    b.set_pointer_shape("text")         # the main window renders behind the popup
+    assert applied == []
+    with b._window_scope(popup):
+        b.set_pointer_shape("pointer")
+    assert applied == [native.IDC_HAND]
+    _set_cursor_msg(b, 100)
+    _set_cursor_msg(b, 200)
+    assert applied[1:] == [native.IDC_IBEAM, native.IDC_HAND]
+
+
+@pytest.mark.parametrize("hwnd", [100, 200])
+def test_a_window_the_pointer_left_does_not_set_it(pointer_backend, hwnd):
+    b, popup, applied = pointer_backend
+    _set_cursor_msg(b, hwnd)
+    applied.clear()
+    b._handle_message(hwnd, native.WM_MOUSELEAVE, 0, 0)
+    with b._window_scope(popup if hwnd == 200 else None):
+        b.set_pointer_shape("text")
+    assert applied == []
+
+
+def test_every_pointer_shape_is_a_real_system_cursor():
+    b = WindowsBackend()
+    assert all(b._load_cursor(shape) for shape in b._CURSORS)
+
+
+def test_pointer_shape_on_a_real_window():
+    """Through the real window procedure: SendMessage reaches our handler, and
+    the OS reports the cursor we asked for."""
+    get_cursor = ctypes.WinDLL("user32").GetCursor
+    get_cursor.restype = ctypes.c_void_p
+    b = WindowsBackend()
+    b.open()
+    try:
+        b.set_pointer_shape("col-resize")
+        send = ctypes.WinDLL("user32").SendMessageW
+        send.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+        send.restype = ctypes.c_ssize_t
+        assert send(b._hwnd, native.WM_SETCURSOR, b._hwnd,
+                    (native.WM_MOUSEMOVE << 16) | native.HTCLIENT) == 1
+        assert get_cursor() == b._load_cursor("col-resize")
+    finally:
+        b.close()
