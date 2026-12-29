@@ -404,7 +404,9 @@ class TextArea(Widget):
         attr = TextAttribute.UNDERLINE if marked else TextAttribute.NORMAL
         if target:
             attr |= TextAttribute.UNDERLINE_THICK
-        fg = theme.accent if marked else theme.text
+        # The composition keeps the text color; the underline alone marks it
+        # (the accent is too dark to read on a dark field).
+        fg = theme.text
         if selected:
             ctx.fill_mark(1 + x, y, ctx.measure_text(text), 1.0, sel_bg)
         ctx.draw_text(1 + x, y, text, Style(fg=fg, bg=sel_bg if selected else bg, attr=attr))
