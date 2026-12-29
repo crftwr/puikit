@@ -250,7 +250,9 @@ class TextEdit(Widget):
             # The selection reads as active only while the field holds focus: a
             # visible blue when focused, a muted neutral otherwise
             # (docs/interaction_states.md §5).
-            fg = theme.accent if marked else theme.text
+            # The composition keeps the text color, as native fields do: the
+            # underline marks it, and the accent is too dark on a dark field.
+            fg = theme.text
             cell_bg = sel_bg if selected else bg
             if selected:
                 ctx.fill_mark(1 + col, ty, nxt - col, 1.0, sel_bg)

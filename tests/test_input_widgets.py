@@ -15,6 +15,7 @@ from puikit.widgets import (
     RadioGroup,
     ScrollView,
     TextBlock,
+    TextArea,
     TextEdit,
 )
 
@@ -384,6 +385,21 @@ def test_textedit_marks_selected_clause_with_thick_underline(backend):
         assert attr & TextAttribute.UNDERLINE       # every composed glyph underlined
     thick = [bool(attr & TextAttribute.UNDERLINE_THICK) for attr in attrs]
     assert thick == [False, True, True, False]       # only the selected clause
+
+
+@pytest.mark.parametrize("widget", [TextEdit, TextArea])
+def test_composition_is_drawn_in_the_text_color(backend, widget):
+    # The accent on a dark field is under 2:1, so the composition is marked by
+    # its underline and stays as readable as committed text.
+    panel = Panel(backend)
+    panel.add(widget(""), x=0, y=0, w=16, h=1)
+    panel.dispatch_event(
+        Event(type=EventType.IME_COMPOSITION, hints={"preedit": "abcd", "caret": 4})
+    )
+    panel.render()
+    style = backend.style_at(1, 0)
+    assert style.fg == panel.theme.text
+    assert style.attr & TextAttribute.UNDERLINE
 
 
 def _blink_renders(panel, field, monkeypatch, seconds=3.0):
