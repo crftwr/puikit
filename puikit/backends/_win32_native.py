@@ -2315,6 +2315,18 @@ SW_SHOWNORMAL = 1
 SW_SHOWNA = 8  # show without activating (WindowStyle.activates=False)
 
 IDC_ARROW = 32512
+IDC_IBEAM = 32513
+IDC_WAIT = 32514
+IDC_CROSS = 32515
+IDC_SIZENWSE = 32642
+IDC_SIZENESW = 32643
+IDC_SIZEWE = 32644
+IDC_SIZENS = 32645
+IDC_SIZEALL = 32646
+IDC_NO = 32648
+IDC_HAND = 32649
+IDC_APPSTARTING = 32650
+IDC_HELP = 32651
 
 WM_DESTROY = 0x0002
 WM_SIZE = 0x0005
@@ -2471,6 +2483,7 @@ user32.MsgWaitForMultipleObjectsEx.argtypes = [
 user32.LoadCursorW.restype = ctypes.c_void_p
 user32.LoadCursorW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 user32.SetCursor.argtypes = [ctypes.c_void_p]
+user32.SetCursor.restype = ctypes.c_void_p
 
 user32.GetClientRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]

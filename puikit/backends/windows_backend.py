@@ -1585,6 +1585,11 @@ class WindowsBackend(Backend):
         self._active_win: WinWindowHandle | None = None
         # set_clear_color, per window (None: the main window).
         self._clear_colors: dict = {}
+        # set_pointer_shape, per window (None: the main window): the name asked
+        # for and its HCURSOR. _cursor_hwnd is the window whose client area the
+        # pointer is in, 0 when it is in none of ours.
+        self._pointer_cursors: dict[WinWindowHandle | None, tuple[str | None, int | None]] = {}
+        self._cursor_hwnd = 0
         self._fonts: dict[TextAttribute, Any] = {}
         # Per-Style text formats cached by (Font, bold, italic).
         self._style_fonts: dict[tuple, Any] = {}
@@ -2858,6 +2863,75 @@ class WindowsBackend(Backend):
         hwnd = self._target_hwnd()
         if hwnd:
             native.user32.InvalidateRect(hwnd, None, False)
+
+    # --- pointer shape -------------------------------------------------------
+
+    # CSS/X cursor name -> system cursor. Names Windows has no cursor for fall
+    # through to the arrow. It has no open/closed hand either: "grab" takes the
+    # link hand and "grabbing" the four-way move arrow.
+    _CURSORS = {
+        "text": native.IDC_IBEAM,
+        "vertical-text": native.IDC_IBEAM,
+        "pointer": native.IDC_HAND,
+        "crosshair": native.IDC_CROSS,
+        "not-allowed": native.IDC_NO,
+        "no-drop": native.IDC_NO,
+        "grab": native.IDC_HAND,
+        "grabbing": native.IDC_SIZEALL,
+        "move": native.IDC_SIZEALL,
+        "all-scroll": native.IDC_SIZEALL,
+        "wait": native.IDC_WAIT,
+        "progress": native.IDC_APPSTARTING,
+        "help": native.IDC_HELP,
+        "col-resize": native.IDC_SIZEWE,
+        "ew-resize": native.IDC_SIZEWE,
+        "e-resize": native.IDC_SIZEWE,
+        "w-resize": native.IDC_SIZEWE,
+        "row-resize": native.IDC_SIZENS,
+        "ns-resize": native.IDC_SIZENS,
+        "n-resize": native.IDC_SIZENS,
+        "s-resize": native.IDC_SIZENS,
+        "nwse-resize": native.IDC_SIZENWSE,
+        "nw-resize": native.IDC_SIZENWSE,
+        "se-resize": native.IDC_SIZENWSE,
+        "nesw-resize": native.IDC_SIZENESW,
+        "ne-resize": native.IDC_SIZENESW,
+        "sw-resize": native.IDC_SIZENESW,
+    }
+
+    def _load_cursor(self, shape: str | None) -> int | None:
+        idc = self._CURSORS.get(shape, native.IDC_ARROW)
+        return native.user32.LoadCursorW(None, ctypes.c_void_p(idc))
+
+    def set_pointer_shape(self, shape: str | None) -> None:
+        """Set the OS pointer under the mouse. ``shape`` is a CSS/X cursor name
+        resolved via ``_CURSORS``; ``None`` or an unknown name is the arrow.
+
+        Recorded against the window being rendered, since each window's Panel
+        pushes its own shape every frame, and applied now only when the pointer
+        is in that window: the pointer may be still, and then no WM_SETCURSOR
+        comes to apply it. Otherwise _on_set_cursor applies it on arrival."""
+        window = self._active_win
+        if shape == self._pointer_cursors.get(window, (None, None))[0]:
+            return
+        cursor = self._load_cursor(shape)
+        self._pointer_cursors[window] = (shape, cursor)
+        if self._cursor_hwnd and self._cursor_hwnd == self._target_hwnd():
+            native.user32.SetCursor(cursor)
+
+    def _on_set_cursor(self, handle: "WinWindowHandle | None", hwnd: int,
+                       wparam: int, lparam: int) -> bool:
+        """WM_SETCURSOR, sent on every mouse move that is not captured. True
+        when the shape was applied; False leaves it to DefWindowProc, which
+        has the resize arrows for the window's own border."""
+        if wparam != hwnd or native.loword(lparam) != native.HTCLIENT:
+            if self._cursor_hwnd == hwnd:
+                self._cursor_hwnd = 0
+            return False
+        self._cursor_hwnd = hwnd
+        cursor = self._pointer_cursors.get(handle, (None, None))[1]
+        native.user32.SetCursor(cursor or self._load_cursor(None))
+        return True
 
     @_holds_render_lock
     def set_post_effect(self, effect: Any | None) -> None:
@@ -5966,6 +6040,8 @@ class WindowsBackend(Backend):
                 # position a composition on a destroyed HWND.
                 self._text_input_active = False
                 self._text_input_hwnd = 0
+            if self._cursor_hwnd == handle.hwnd:
+                self._cursor_hwnd = 0
             _hwnd_backends.pop(handle.hwnd, None)
             self._hwnd_windows.pop(handle.hwnd, None)
         if handle in self._secondary_windows:
@@ -5973,6 +6049,7 @@ class WindowsBackend(Backend):
         # Keyed by the handle, a strong reference: left in place it keeps the
         # handle and the app's window object behind it alive (Keyhac #377).
         self._clear_colors.pop(handle, None)
+        self._pointer_cursors.pop(handle, None)
         if self._active_win is handle:
             self._active_win = None
 
@@ -6096,6 +6173,8 @@ class WindowsBackend(Backend):
             return self._on_mouse_move(wparam, lparam)
         if msg == native.WM_MOUSELEAVE:
             self._tracking_mouse = False
+            if self._cursor_hwnd == hwnd:
+                self._cursor_hwnd = 0
             self._dispatch(Event(type=EventType.MOUSE_MOVE, x=-1.0, y=-1.0))
             return 0
         if msg == native.WM_MOUSEWHEEL:
@@ -6400,6 +6479,8 @@ class WindowsBackend(Backend):
 
     def _handle_message(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         handle = self._hwnd_windows.get(hwnd)
+        if msg == native.WM_SETCURSOR and self._on_set_cursor(handle, hwnd, wparam, lparam):
+            return 1  # handled: DefWindowProc would put the class arrow back
         if handle is not None:
             # Scope the whole handler to that window: _front/_back, size and
             # _dispatch all follow _active_win, so the shared mouse/key/IME
@@ -6556,6 +6637,8 @@ class WindowsBackend(Backend):
             return self._on_mouse_move(wparam, lparam)
         if msg == native.WM_MOUSELEAVE:
             self._tracking_mouse = False
+            if self._cursor_hwnd == hwnd:
+                self._cursor_hwnd = 0
             self._dispatch(Event(type=EventType.MOUSE_MOVE, x=-1.0, y=-1.0))
             return 0
         if msg == native.WM_MOUSEWHEEL:
