@@ -150,6 +150,15 @@ def test_window_opacity_is_a_base_no_op_and_recorded_in_memory():
     assert window.opacity == 0.25
 
 
+def test_a_window_can_start_hidden():
+    backend = MemoryBackend(width=20, height=5)
+    assert backend.create_window(10, 4).visible
+    window = backend.create_window(10, 4, start_hidden=True)
+    assert not window.visible
+    window.show()
+    assert window.visible
+
+
 def test_memory_backend_records_busy_and_blinking():
     backend = MemoryBackend()
     backend.set_tray(image="/x/keyhac.ico", badge=(255, 149, 0))

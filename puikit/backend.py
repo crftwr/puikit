@@ -382,7 +382,11 @@ class WindowHandle:
     def set_opacity(self, opacity: float) -> None:
         """How opaque the whole window is, 0.0 to 1.0, for fading it in and
         out as a macOS popover or menu does. A no-op where the backend cannot
-        (the base, Windows): there the window simply shows and hides."""
+        (the base): there the window simply shows and hides.
+
+        For a window that fades in, make it with
+        ``create_window(start_hidden=True)``, set 0.0, ``show()`` it, render,
+        and raise the opacity from there: nothing is seen before its content."""
 
     @property
     def corner_radius_px(self) -> float:
@@ -1782,11 +1786,16 @@ class Backend(ABC):
     def create_window(self, width: int, height: int, title: str = "",
                       style: "WindowStyle | None" = None, *,
                       platform_options: "Mapping[str, Mapping[str, Any]] | None" = None,
+                      start_hidden: bool = False,
                       ) -> WindowHandle:
         """Create a secondary window (base units). UI-thread-only. The main
         window (the backend itself) must be open first — secondary windows
         share its base unit and fonts. Bind a Panel with
         ``Panel(backend, window=handle)``.
+
+        The window is on the screen at once, before anything is drawn in it.
+        With ``start_hidden`` it is not until ``show()``, so it can be placed
+        and rendered first.
 
         ``platform_options`` holds what only one platform understands, keyed
         by the platform's backend name, so an app passes the same dict to

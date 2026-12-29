@@ -796,6 +796,22 @@ class WinWindowHandle(WindowHandle):
         if not self._closed:
             native.user32.ShowWindow(self.hwnd, native.SW_HIDE)
 
+    def set_opacity(self, opacity: float) -> None:
+        if self._closed:
+            return
+        alpha = round(min(1.0, max(0.0, float(opacity))) * 255)
+        u = native.user32
+        ex_style = u.GetWindowLongW(self.hwnd, native.GWL_EXSTYLE)
+        if not ex_style & native.WS_EX_LAYERED:
+            if alpha == 255:
+                return
+            # DWM applies one alpha to the whole layered window, whatever its
+            # swap chain presents. The style is added by the first fade and
+            # stays: taking it off again could show a frame without content.
+            u.SetWindowLongW(self.hwnd, native.GWL_EXSTYLE,
+                             ex_style | native.WS_EX_LAYERED)
+        u.SetLayeredWindowAttributes(self.hwnd, 0, alpha, native.LWA_ALPHA)
+
     def close(self) -> None:
         if self._closed:
             return
@@ -5867,7 +5883,7 @@ class WindowsBackend(Backend):
 
     def create_window(self, width: int, height: int, title: str = "",
                       style: WindowStyle | None = None, *,
-                      platform_options=None) -> WinWindowHandle:
+                      platform_options=None, start_hidden: bool = False) -> WinWindowHandle:
         """A real secondary HWND sharing this backend's D3D device, device
         context, fonts and base unit. Bind a Panel with
         Panel(backend, window=handle)."""
@@ -5911,7 +5927,8 @@ class WindowsBackend(Backend):
             native.user32.SetWindowPos(
                 hwnd, None, 0, 0, w_px + 16, h_px + 39,
                 native.SWP_NOZORDER | native.SWP_NOACTIVATE | native.SWP_NOMOVE)
-        handle.show()
+        if not start_hidden:
+            handle.show()
         return handle
 
     @_holds_render_lock
