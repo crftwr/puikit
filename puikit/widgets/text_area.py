@@ -34,6 +34,7 @@ from collections.abc import Callable
 
 from .._accessibility import TEXT_AREA, Accessible
 from ..backend import DEFAULT_STYLE, Style, TextAttribute
+from ..color import LC_MIN_NONTEXT
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
@@ -404,12 +405,14 @@ class TextArea(Widget):
         attr = TextAttribute.UNDERLINE if marked else TextAttribute.NORMAL
         if target:
             attr |= TextAttribute.UNDERLINE_THICK
-        # The composition keeps the text color; the underline alone marks it
-        # (the accent is too dark to read on a dark field).
+        # The composition keeps the text color; its underline marks it, in the
+        # accent, lifted only where that would sink into the field (a dark one).
         fg = theme.text
+        rule = ctx.ink(theme.accent, on=bg, target=LC_MIN_NONTEXT) if marked else None
         if selected:
             ctx.fill_mark(1 + x, y, ctx.measure_text(text), 1.0, sel_bg)
-        ctx.draw_text(1 + x, y, text, Style(fg=fg, bg=sel_bg if selected else bg, attr=attr))
+        ctx.draw_text(1 + x, y, text, Style(fg=fg, bg=sel_bg if selected else bg, attr=attr,
+                                                underline_color=rule))
 
     def _notify_input_position(self, ctx: DrawContext, xy, disp: str) -> None:
         if ctx.panel is None or xy is None:

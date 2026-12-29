@@ -3,7 +3,8 @@
 import pytest
 
 from puikit import (Event, EventType, Font, Panel, PROFILE_GUI_DESKTOP, PROFILE_TUI, Style,
-                    TextAttribute)
+                    TextAttribute, derive_theme)
+from puikit.color import LC_MIN_NONTEXT, apca_lc, legible_ink
 from puikit.backends.memory_backend import MemoryBackend
 from puikit.widgets.button import _FOCUS_RING
 from puikit.widgets import (
@@ -389,8 +390,9 @@ def test_textedit_marks_selected_clause_with_thick_underline(backend):
 
 @pytest.mark.parametrize("widget", [TextEdit, TextArea])
 def test_composition_is_drawn_in_the_text_color(backend, widget):
-    # The accent on a dark field is under 2:1, so the composition is marked by
-    # its underline and stays as readable as committed text.
+    # The accent on a dark field is under 2:1, so the composition stays as
+    # readable as committed text and its underline carries the accent, lifted
+    # there to where a rule can be seen.
     panel = Panel(backend)
     panel.add(widget(""), x=0, y=0, w=16, h=1)
     panel.dispatch_event(
@@ -398,8 +400,26 @@ def test_composition_is_drawn_in_the_text_color(backend, widget):
     )
     panel.render()
     style = backend.style_at(1, 0)
-    assert style.fg == panel.theme.text
+    theme = panel.theme
+    assert style.fg == theme.text
     assert style.attr & TextAttribute.UNDERLINE
+    assert style.underline_color == legible_ink(theme.accent, theme.control_bg, LC_MIN_NONTEXT)
+    assert abs(apca_lc(style.underline_color, theme.control_bg)) >= LC_MIN_NONTEXT - 1
+
+
+def test_composition_underline_is_the_plain_accent_where_it_reads(backend):
+    panel = Panel(backend)
+    panel.theme = derive_theme(
+        background=(255, 255, 255), foreground=(30, 30, 30), muted=(110, 110, 110),
+        accent=(0, 122, 204), surface=(235, 235, 238), selection=(120, 180, 240))
+    panel.add(TextEdit("x"), x=0, y=0, w=16, h=1)
+    panel.dispatch_event(
+        Event(type=EventType.IME_COMPOSITION, hints={"preedit": "abcd", "caret": 4})
+    )
+    panel.render()
+    styles = [backend.style_at(col, 0) for col in range(1, 6)]
+    assert sum(s.underline_color == (0, 122, 204) for s in styles) == 4
+    assert sum(s.underline_color is None for s in styles) == 1  # the committed "x"
 
 
 def _blink_renders(panel, field, monkeypatch, seconds=3.0):
