@@ -285,7 +285,7 @@ class AndroidBackend(WebBackend):
 
     def create_window(self, width: int, height: int, title: str = "",
                       style: WindowStyle | None = None, *,
-                      platform_options=None) -> WindowHandle:
+                      platform_options=None, start_hidden: bool = False) -> WindowHandle:
         """Open a secondary window: on a dual-screen device, the other screen.
 
         Left to itself the window goes where a second window best fits the
@@ -323,6 +323,8 @@ class AndroidBackend(WebBackend):
         self._windows[window_id] = window
         self._await_size(window)
         window._height = height
+        if start_hidden:
+            window.hide()
         return window
 
     def _post_font_resize(self) -> None:

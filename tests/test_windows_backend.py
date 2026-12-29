@@ -1961,6 +1961,40 @@ def test_closing_a_window_drops_its_clear_color():
         backend.close()
 
 
+def test_a_window_starts_hidden_and_takes_an_opacity():
+    import ctypes
+    backend = WindowsBackend(width=20, height=6, title="puikit-mw-opacity",
+                             start_hidden=True)
+    backend.open()
+    try:
+        def layered():
+            return bool(native.user32.GetWindowLongW(win.hwnd, native.GWL_EXSTYLE)
+                        & native.WS_EX_LAYERED)
+
+        def alpha():
+            value = ctypes.c_ubyte()
+            assert native.user32.GetLayeredWindowAttributes(
+                ctypes.c_void_p(win.hwnd), None, ctypes.byref(value), None)
+            return value.value
+
+        win = backend.create_window(10, 4, start_hidden=True)
+        assert not native.user32.IsWindowVisible(win.hwnd)
+        win.set_opacity(1.0)
+        assert not layered(), "a window that never fades stays an ordinary one"
+        win.set_opacity(0.0)
+        assert layered() and alpha() == 0
+        win.show()
+        assert native.user32.IsWindowVisible(win.hwnd) and alpha() == 0
+        win.set_opacity(0.5)
+        assert alpha() == 128
+        win.set_opacity(3)
+        assert alpha() == 255
+        win.close()
+        win.set_opacity(0.5)  # closed: nothing to do
+    finally:
+        backend.close()
+
+
 def test_multi_window_capability_declared():
     assert WindowsBackend.PROFILE.supports("multi_window")
 

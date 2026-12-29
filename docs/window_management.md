@@ -128,6 +128,13 @@ win.on_close = ...                       # user clicked close
 
 - `create_window` is UI-thread-only and requires the backend to be open
   (secondary windows share the main window's base unit and fonts).
+- `create_window(..., start_hidden=True)` keeps the window off the screen
+  until `show()`. Without it the window is shown before anything is drawn in
+  it.
+- `win.set_opacity(0.0 to 1.0)` is for fading a whole window in and out
+  (`NSWindow.alphaValue`; `WS_EX_LAYERED` with one alpha on Windows; a no-op
+  elsewhere). To fade in: make it with `start_hidden=True`, set 0.0,
+  `show()`, render, then raise the opacity.
 - What only one platform understands goes in `platform_options`, keyed by
   the backend's name (`create_backend`'s, e.g. `"android"`). Each backend
   reads its own entry and ignores the others, so one call serves every

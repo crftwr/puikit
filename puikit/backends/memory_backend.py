@@ -411,10 +411,11 @@ class MemoryBackend(Backend):
 
     def create_window(self, width: int, height: int, title: str = "",
                       style: WindowStyle | None = None, *,
-                      platform_options=None) -> _MemoryWindowHandle:
+                      platform_options=None, start_hidden: bool = False) -> _MemoryWindowHandle:
         self._assert_ui_thread("create_window")
         self._own_platform_options(platform_options, ())  # takes none yet
         handle = _MemoryWindowHandle(self, width, height, title, style)
+        handle.visible = not start_hidden
         self.windows.append(handle)
         return handle
 

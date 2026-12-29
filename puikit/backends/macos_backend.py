@@ -124,6 +124,7 @@ from AppKit import (
     NSWorkspace,
     NSFloatingWindowLevel,
     NSNormalWindowLevel,
+    NSWindowAnimationBehaviorNone,
     NSWindow,
     NSPanel,
     NSWindowStyleMaskBorderless,
@@ -3146,7 +3147,7 @@ class MacOSBackend(Backend):
 
     def create_window(self, width: int, height: int, title: str = "",
                       style: WindowStyle | None = None, *,
-                      platform_options=None) -> MacWindowHandle:
+                      platform_options=None, start_hidden: bool = False) -> MacWindowHandle:
         """A real secondary NSWindow sharing this backend's base unit and
         fonts. Bind a Panel with Panel(backend, window=handle)."""
         self._assert_ui_thread("create_window")
@@ -3218,6 +3219,10 @@ class MacOSBackend(Backend):
             # title bar the panel mask forces, and AppKit keeps dragging the
             # window by it regardless of whether anything is drawn there.
             nswindow.setMovable_(False)
+        if ws.frameless:
+            # AppKit animates some windows, panels among them, as they come and
+            # go. A frameless one is the app's to animate (set_opacity).
+            nswindow.setAnimationBehavior_(NSWindowAnimationBehaviorNone)
         # Said either way: AppKit makes a utility panel float from the start, so
         # one that is not to be topmost has to be brought down.
         nswindow.setLevel_(NSFloatingWindowLevel if ws.topmost else NSNormalWindowLevel)
@@ -3241,7 +3246,9 @@ class MacOSBackend(Backend):
         delegate.handle = handle
         nswindow.setDelegate_(delegate)
 
-        if ws.activates:
+        if start_hidden:
+            pass  # AppKit has it off the screen until it is ordered in
+        elif ws.activates:
             nswindow.makeKeyAndOrderFront_(None)
         elif overlay == "keyboard":
             # Key, but the application is never activated: the style mask is

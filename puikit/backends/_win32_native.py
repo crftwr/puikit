@@ -2481,6 +2481,8 @@ user32.GetWindow.argtypes = [HWND, ctypes.c_uint]
 user32.GetWindow.restype = HWND
 user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
 user32.GetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.argtypes = [HWND, ctypes.c_int, ctypes.c_long]
+user32.SetWindowLongW.restype = ctypes.c_long
 user32.IsWindowVisible.argtypes = [HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 
@@ -2929,6 +2931,7 @@ WS_EX_TRANSPARENT = 0x00000020
 WS_EX_LAYERED = 0x00080000
 
 ULW_ALPHA = 0x00000002
+LWA_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
 
@@ -2990,6 +2993,9 @@ user32.UpdateLayeredWindow.argtypes = [
     ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD,
 ]
 user32.UpdateLayeredWindow.restype = wintypes.BOOL
+user32.SetLayeredWindowAttributes.argtypes = [
+    HWND, wintypes.COLORREF, ctypes.c_ubyte, wintypes.DWORD]
+user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
 
 
 def create_layered_surface(width: int, height: int) -> tuple:
