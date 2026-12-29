@@ -19,7 +19,7 @@ from collections.abc import Callable
 
 from .._accessibility import TEXT_FIELD, Accessible
 from ..backend import DEFAULT_STYLE, Style, TextAttribute
-from ..color import _mix_rgb
+from ..color import LC_MIN_NONTEXT, _mix_rgb
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
@@ -226,6 +226,8 @@ class TextEdit(Widget):
         # property of the cells it covers (the grid stores one style per cell).
         view = self._view
         sel_bg = theme.text_selection_bg if ctx.focused else theme.text_selection_inactive_bg
+        # The accent, lifted only where it would sink into the field (a dark one).
+        rule = ctx.ink(theme.accent, on=bg, target=LC_MIN_NONTEXT) if self._preedit else None
         col = 0.0          # measured offset of the prefix already drawn
         caret_col = None
         anchor_col = None
@@ -250,13 +252,14 @@ class TextEdit(Widget):
             # The selection reads as active only while the field holds focus: a
             # visible blue when focused, a muted neutral otherwise
             # (docs/interaction_states.md §5).
-            # The composition keeps the text color, as native fields do: the
-            # underline marks it, and the accent is too dark on a dark field.
+            # The composition keeps the text color, as native fields do: its
+            # underline marks it, in the accent.
             fg = theme.text
             cell_bg = sel_bg if selected else bg
             if selected:
                 ctx.fill_mark(1 + col, ty, nxt - col, 1.0, sel_bg)
-            ctx.draw_text(1 + col, ty, ch, Style(fg=fg, bg=cell_bg, attr=attr))
+            ctx.draw_text(1 + col, ty, ch, Style(fg=fg, bg=cell_bg, attr=attr,
+                                                     underline_color=rule if marked else None))
             prefix += ch
             col = nxt
         if not disp and self.placeholder:
