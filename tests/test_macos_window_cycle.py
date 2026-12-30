@@ -1,7 +1,10 @@
 """Closing a macOS window must break what Python's gc cannot see (Keyhac #325),
 and take the window out of the backend's per-window records (Keyhac #377)."""
 
+import os
+import subprocess
 import sys
+import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -79,6 +82,74 @@ def test_closing_another_window_leaves_the_pointers_window_alone():
     second.close()
     assert backend._cursor_window is first
     assert first in backend._clear_colors
+
+
+def test_close_lets_go_of_the_apps_callbacks():
+    # on_event is a bound Panel's own method, and the Panel names the handle:
+    # left for the gc, which does not count a window's megabytes, closed
+    # windows piled up (605 MB in ExoHands).
+    handle, _view, _delegate = _handle()
+    handle.on_event = handle.on_close = lambda *a: None
+    handle.close()
+    assert handle.on_event is None and handle.on_close is None
+
+
+def test_a_frame_drawn_after_the_close_leaves_no_record():
+    # A handler may close its own window; its Panel still renders after it.
+    from puikit.backends.macos_backend import MacOSBackend
+    backend = MacOSBackend()
+    handle, _view, _delegate = _handle()
+    handle._backend = backend
+    handle.close()
+    backend._active_win = handle
+    backend.set_clear_color((1, 2, 3))
+    backend.set_pointer_shape("text")
+    assert handle not in backend._clear_colors
+    assert handle not in backend._pointer_cursors
+
+
+_REAL_WINDOWS = textwrap.dedent("""
+    import gc, weakref
+    import objc
+    from puikit import Item, Panel, VSplit
+    from puikit.backend import WindowStyle
+    from puikit.backends.macos_backend import MacOSBackend
+    from puikit.widgets import TextBlock
+
+    backend = MacOSBackend(activation_policy="accessory", start_hidden=True)
+    backend.open()
+    gc.collect()
+    gc.disable()          # closing alone has to be enough
+    handles, windows = [], []
+
+    def one(close):
+        window = backend.create_window(30, 10, start_hidden=True, style=WindowStyle(
+            frameless=True, tool=True, activates=False, overlay_input="mouse"))
+        panel = Panel(backend, window=window)
+        panel.set_layout(VSplit(Item(TextBlock("some text", wrap=True))))
+        panel.render()
+        panel.render()
+        handles.append(weakref.ref(window))
+        windows.append(objc.WeakRef(window.nswindow))
+        close(window)
+        panel.render()    # what a handler that closed its own window does
+
+    for close in (lambda w: w.close(), lambda w: w._on_user_close()) * 2:
+        with objc.autorelease_pool():
+            one(close)
+    alive = (sum(r() is not None for r in handles), sum(r() is not None for r in windows))
+    print("alive", *alive)
+""")
+
+
+def test_a_closed_window_is_freed_at_once():
+    # The records above are the ones known; this finds the next one too: a
+    # record of painted states, added later, kept every closed window again.
+    done = subprocess.run([sys.executable, "-c", _REAL_WINDOWS], capture_output=True,
+                          text=True, timeout=60,
+                          cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["alive", "0", "0"]
 
 
 def test_closing_the_backend_cuts_the_main_views_way_back():

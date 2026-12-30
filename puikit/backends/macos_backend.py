@@ -1760,6 +1760,7 @@ class MacWindowHandle(WindowHandle):
         self.front_widgets: dict[int, Any] = {}
         self.back_widgets: dict[int, Any] = {}
         self.shown_panel: Any = None
+        self.painted_state: tuple | None = None  # see _frame_unchanged
         self._closed = False
 
     # -- WindowHandle -------------------------------------------------------
@@ -1792,6 +1793,10 @@ class MacWindowHandle(WindowHandle):
         self.view._pk_tree = None
         self._delegate.handle = None
         self.front_widgets, self.back_widgets, self.shown_panel = {}, {}, None
+        # handle -> on_event -> Panel -> handle is one the gc does see, but the
+        # window's backing store (megabytes) is not memory it counts: nothing
+        # hurries it, and closed windows pile up until it happens to run.
+        self.on_event = self.on_close = None
         # The backend's per-window records are keyed by this handle, which is
         # an ordinary strong reference: left in place, each one keeps the
         # handle - and through its on_event/on_close the app's whole window
@@ -1889,9 +1894,10 @@ class MacWindowHandle(WindowHandle):
         self._closed = True
         if self in self._backend._secondary_windows:
             self._backend._secondary_windows.remove(self)
+        on_close = self.on_close
         self._let_go()
-        if self.on_close is not None:
-            self.on_close()
+        if on_close is not None:
+            on_close()
 
     def _on_did_resize(self) -> None:
         if self.on_event is not None:
@@ -4150,6 +4156,8 @@ class MacOSBackend(Backend):
             # first, and one frame shows them all.
             view.displayIfNeeded()
 
+    _painted_state_main: tuple | None = None  # the main window's, see below
+
     def _frame_unchanged(self, old: list, new: list) -> bool:
         """Whether the view shows ``new`` already: the same display list as
         the last, painted with the same things besides it (_paint_state).
@@ -4157,9 +4165,12 @@ class MacOSBackend(Backend):
         (its transform follows the clock). A post effect does not count: its
         moving parts are layers of their own. Not the first frame."""
         state = self._paint_state()
-        states = self.__dict__.setdefault("_painted_states", {})
-        same_state = states.get(self._active_win) == state
-        states[self._active_win] = state
+        # Kept on the window's own handle, so that it goes with the window.
+        if self._active_win is not None:
+            before, self._active_win.painted_state = self._active_win.painted_state, state
+        else:
+            before, self._painted_state_main = self._painted_state_main, state
+        same_state = before == state
         if not old or not same_state or self._animations:
             return False
         return old == new
@@ -5420,6 +5431,8 @@ class MacOSBackend(Backend):
         pointer. A background window still records its shape; it takes effect
         when the pointer arrives, via ``cursorUpdate_``."""
         window = self._active_win
+        if window is not None and window.closed:
+            return  # a frame drawn after its close: nothing would drop the record
         current, _cursor = self._pointer_cursors.get(window, (None, None))
         if shape == current:
             return
@@ -5453,6 +5466,8 @@ class MacOSBackend(Backend):
 
     def set_clear_color(self, color: Any | None) -> None:
         # Set by the Panel on every render; a change repaints with that frame.
+        if self._active_win is not None and self._active_win.closed:
+            return  # a frame drawn after its close: nothing would drop the record
         self._clear_colors[self._active_win] = tuple(color[:3]) if color else None
 
     def set_background(self, background: Any | None) -> None:

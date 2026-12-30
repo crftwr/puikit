@@ -2912,6 +2912,8 @@ class WindowsBackend(Backend):
         is in that window: the pointer may be still, and then no WM_SETCURSOR
         comes to apply it. Otherwise _on_set_cursor applies it on arrival."""
         window = self._active_win
+        if window is not None and window.closed:
+            return  # a frame drawn after its close: nothing would drop the record
         if shape == self._pointer_cursors.get(window, (None, None))[0]:
             return
         cursor = self._load_cursor(shape)
@@ -2976,6 +2978,8 @@ class WindowsBackend(Backend):
         # The render lock only for a change: taken on every render, it made the
         # UI thread wait out the render thread's frame on each one (xefm#1034:
         # 4 s of a 20 s scroll).
+        if self._active_win is not None and self._active_win.closed:
+            return  # a frame drawn after its close: nothing would drop the record
         value = tuple(color[:3]) if color else None
         if self._clear_colors.get(self._active_win, _NO_CLEAR) == value:
             return
