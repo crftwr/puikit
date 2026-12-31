@@ -3928,6 +3928,10 @@ class MacOSBackend(Backend):
     ) -> None:
         self._back.append(("chevron", x, y, w, h, expanded, style))
 
+    def draw_polyline(self, x: float, y: float, points: Any, style: Style = DEFAULT_STYLE,
+                      width: float = 1.0) -> None:
+        self._back.append(("polyline", x, y, points, style, width))
+
     def dim_rect(
         self, x: int, y: int, w: int, h: int, scrim: Any = None, per_cell: bool = False,
         fade: bool = False,
@@ -4275,6 +4279,8 @@ class MacOSBackend(Backend):
                     self._render_check(*command[1:])
                 elif kind == "chevron":
                     self._render_chevron(*command[1:])
+                elif kind == "polyline":
+                    self._render_polyline(*command[1:])
                 elif kind == "dim":
                     self._render_dim(*command[1:])
                 elif kind == "shadow":
@@ -4954,6 +4960,20 @@ class MacOSBackend(Backend):
             path.lineToPoint_((cx + k, cy))
             path.lineToPoint_((cx - k, cy + 2 * k))
         path.setLineWidth_(max(1.4, k * 0.5))
+        path.setLineCapStyle_(1)   # NSLineCapStyleRound
+        path.setLineJoinStyle_(1)  # NSLineJoinStyleRound
+        _ns_color(style.fg or _DEFAULT_FG).setStroke()
+        path.stroke()
+
+    def _render_polyline(self, x: float, y: float, points: Any, style: Style,
+                         width: float) -> None:
+        bw, bh = self._base_w, self._base_h
+        path = NSBezierPath.bezierPath()
+        line_to = path.lineToPoint_
+        path.moveToPoint_(((x + points[0]) * bw, (y + points[1]) * bh))
+        for i in range(2, len(points), 2):
+            line_to(((x + points[i]) * bw, (y + points[i + 1]) * bh))
+        path.setLineWidth_(width)
         path.setLineCapStyle_(1)   # NSLineCapStyleRound
         path.setLineJoinStyle_(1)  # NSLineJoinStyleRound
         _ns_color(style.fg or _DEFAULT_FG).setStroke()

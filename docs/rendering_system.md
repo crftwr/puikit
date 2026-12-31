@@ -76,6 +76,7 @@ backend has a small mandatory surface and everything richer degrades on its own.
   | Backend method | Capability | Panel fallback when absent |
   |----------------|------------|----------------------------|
   | `draw_round_rect`, `draw_check`, `draw_chevron` | `vector_shapes` | box-drawing + ASCII marks |
+  | `draw_polyline` | `vector_shapes` | `fill_rect` over the cells the line passes through |
   | `draw_icon` | `icons` | text/emoji glyph |
   | `draw_image` | `images` | centered alt glyph |
   | `draw_shadow` | `shadow` | `shadow_rect` (darkened halo) |
@@ -152,6 +153,12 @@ the text color, and wants its other spelling (xefm's `FilePane` switches to `[`
 | `draw_hairline(x, y, length, *, vertical, style)` | A free-form thin rule a widget positions itself. `vector_shapes` → a device-pixel-thin `fill_rect`; grid → the box-drawing run (`─` / `│`), drawn `ink=False` on the default cell background so terminals connect the line seamlessly (`docs/box_drawing.md`). |
 | `draw_frame_divider(y, style)` | A horizontal rule that **connects into the surrounding box frame** (the line under a dialog title). Vector → a full-width device-pixel line meeting both side strokes; grid → the `├ … ┤` tee run so a single-line frame stays continuous. |
 | `draw_divider(divider)` | Render a *layout* `Divider` rect (§5 of the layout doc). `hairline` backend → a `fill_rect`; else box-drawing on the default background. |
+
+And one for a line that *is* the content - a waveform, a graph, an envelope:
+
+| Method | Intent / resolution |
+|--------|---------------------|
+| `draw_polyline(x, y, points, style, *, width)` | One open line through `points` (flat: x0, y0, x1, y1, …, base units from (x, y)), `width` device-independent pixels wide. `vector_shapes` → one stroked path, whatever the number of points; grid → each column's cells it passes through are filled. Made for a line that changes every frame: the web and Android backends send it as the frame's own, never kept. A line that stays belongs in a `draw_block`. |
 
 A widget never chooses "line vs contrast" — it declares a layout `divider=`
 strength and the layout/theme resolve it (`docs/layout_system.md` §5). These
@@ -403,7 +410,8 @@ DrawContext    text:      draw_text, draw_text_baseline,
 (puikit.panel)            measure_text, line_height, font_metrics, font_size,
                           measure_epoch
                fills:     fill_rect, draw_box, draw_border, round_rect
-               lines:     draw_hairline, draw_frame_divider, draw_divider
+               lines:     draw_hairline, draw_frame_divider, draw_divider,
+                          draw_polyline
                faces:     draw_check_mark, draw_radio_mark, draw_caret,
                           draw_chevron, draw_focus_brackets
                media:     draw_icon, draw_image, draw_scrollbar
@@ -424,7 +432,8 @@ Panel layers   push_layer(widget, z, hints, reflow, interactive, parent),
 Backend        core:      clear, draw_text, draw_box, dim_rect, draw_scrollbar,
 (puikit.backend)          fill_rect, push_clip, pop_clip, present, + measurement
                optional:  draw_block (default: the recorded calls)
-               extended:  draw_round_rect, draw_check, draw_chevron (vector_shapes);
+               extended:  draw_round_rect, draw_check, draw_chevron,
+                          draw_polyline (vector_shapes);
                           draw_icon (icons); draw_image (images);
                           draw_shadow (shadow); animate (animation); …
 ```

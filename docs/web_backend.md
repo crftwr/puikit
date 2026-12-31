@@ -207,6 +207,7 @@ small JSON list `[kind, ...pixel args]`; `client.js` switches on `kind`:
 | `box` | optional `fillRect` + inset `strokeRect` |
 | `rrect` | `roundRect` path, fill and/or stroke (the vector control face) |
 | `check` / `chevron` | stroked check / disclosure path |
+| `polyline` | one stroked path, round joints; its points are base64 of little-endian float32 pairs, px from the op's (x, y) |
 | `text` | `fillText` at a Python-computed baseline; underline/strike drawn as a rule |
 | `dim` | translucent black `fillRect` (the modal scrim) |
 | `shadow` | `roundRect` fill with `shadowBlur` (drop shadow under a layer) |
