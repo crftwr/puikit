@@ -11,7 +11,8 @@ import logging
 import math
 import os
 import time
-from collections.abc import Callable
+from array import array
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -288,6 +289,27 @@ class _Block:
                 getattr(backend, name.partition(":")[2])(*args, **kwargs)
             else:
                 getattr(backend, name)(x + args[0], y + args[1], *args[2:], **kwargs)
+
+
+def _polyline_cells(x: float, y: float, pts: "array") -> "dict[int, tuple[int, int]]":
+    """The whole cells a line passes through: ``{column: (top row, bottom
+    row)}`` (draw_polyline on a character grid)."""
+    cells: "dict[int, tuple[int, int]]" = {}
+    for i in range(0, len(pts) - 2, 2):
+        x0, y0, x1, y1 = x + pts[i], y + pts[i + 1], x + pts[i + 2], y + pts[i + 3]
+        if x0 > x1:
+            x0, y0, x1, y1 = x1, y1, x0, y0
+        first = math.floor(x0)
+        # A line ending on a cell's left edge does not enter that cell.
+        last = max(first, math.ceil(x1) - 1)
+        slope = (y1 - y0) / (x1 - x0) if x1 > x0 else 0.0
+        for col in range(first, last + 1):
+            ya = y0 if col <= x0 else y0 + (col - x0) * slope
+            yb = y1 if col + 1 >= x1 else y0 + (col + 1 - x0) * slope
+            top, bottom = math.floor(min(ya, yb)), math.floor(max(ya, yb))
+            old = cells.get(col)
+            cells[col] = (top, bottom) if old is None else (min(old[0], top), max(old[1], bottom))
+    return cells
 
 
 class _BlockCapture:
@@ -1927,6 +1949,36 @@ class DrawContext:
             self._backend.draw_chevron(
                 self._rect.x + x, self._rect.y + y, w, h, expanded, self._resolve(style)
             )
+
+    def draw_polyline(
+        self, x: float, y: float, points: "Iterable[float]", style: Style = DEFAULT_STYLE,
+        *, width: float = 1.0,
+    ) -> None:
+        """Draw one open line through ``points``, stroked with ``style.fg``: a
+        waveform, a graph, an envelope. ``points`` is flat - x0, y0, x1, y1,
+        ... - in base units from (x, y); fewer than two points draw nothing.
+        ``width`` is in device-independent pixels.
+
+        - a ``vector_shapes`` backend strokes it as one path, however many
+          points it has: far cheaper than a ``fill_rect`` a column;
+        - a grid backend fills, in each column, the cells it passes through.
+
+        A line that changes every frame is what it is made for. One that stays
+        belongs in a :meth:`draw_block`, which keeps it from frame to frame."""
+        pts = array("d", points)
+        if len(pts) % 2:
+            raise ValueError(f"points are x, y pairs: {len(pts)} numbers")
+        if len(pts) < 4:
+            return
+        if self._caps.supports("vector_shapes"):
+            self._backend.draw_polyline(
+                self._rect.x + x, self._rect.y + y, pts, self._resolve(style), width)
+            return
+        if style.fg is None:
+            return
+        fill = Style(bg=style.fg)
+        for col, (top, bottom) in _polyline_cells(x, y, pts).items():
+            self.fill_rect(col, top, 1, bottom - top + 1, fill)
 
     def draw_divider(self, divider: "Any") -> None:
         """Render a layout Divider in this context's coordinates, mirroring

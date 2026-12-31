@@ -2633,6 +2633,10 @@ class WindowsBackend(Backend):
     ) -> None:
         self._back.append(("chevron", x, y, w, h, expanded, style))
 
+    def draw_polyline(self, x: float, y: float, points: Any, style: Style = DEFAULT_STYLE,
+                      width: float = 1.0) -> None:
+        self._back.append(("polyline", x, y, points, style, width))
+
     def dim_rect(
         self, x: int, y: int, w: int, h: int, scrim: Any = None, per_cell: bool = False,
         fade: bool = False,
@@ -3873,6 +3877,8 @@ class WindowsBackend(Backend):
                 self._render_check(*command[1:])
             elif kind == "chevron":
                 self._render_chevron(*command[1:])
+            elif kind == "polyline":
+                self._render_polyline(*command[1:])
             elif kind == "scrollbar":
                 self._render_scrollbar(*command[1:])
             elif kind == "image":
@@ -4874,6 +4880,18 @@ class WindowsBackend(Backend):
             p2 = native.D2D1_POINT_2F(cx - k, cy + 2 * k)
         native.rt_draw_line(self._render_target, p0, p1, self._brush, line_width)
         native.rt_draw_line(self._render_target, p1, p2, self._brush, line_width)
+
+    def _render_polyline(self, x: float, y: float, points: Any, style: Style,
+                         width: float) -> None:
+        # A segment at a time, as the check and the chevron: the joints are
+        # not rounded, which does not show at the widths a graph is drawn in.
+        bw, bh = self._base_w, self._base_h
+        self._set_brush(style.fg or _DEFAULT_FG)
+        last = native.D2D1_POINT_2F((x + points[0]) * bw, (y + points[1]) * bh)
+        for i in range(2, len(points), 2):
+            point = native.D2D1_POINT_2F((x + points[i]) * bw, (y + points[i + 1]) * bh)
+            native.rt_draw_line(self._render_target, last, point, self._brush, width)
+            last = point
 
     def _render_dim(self, x: int, y: int, w: int, h: int) -> None:
         self._set_brush((0, 0, 0), 0.45)

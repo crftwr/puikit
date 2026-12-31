@@ -892,6 +892,19 @@ class Backend(ABC):
         character inline in the row's text)."""
         raise CapabilityNotSupported("vector_shapes")
 
+    def draw_polyline(
+        self, x: float, y: float, points: Any, style: Style = DEFAULT_STYLE,
+        width: float = 1.0,
+    ) -> None:
+        """One open line through ``points`` - an ``array('d')`` of x0, y0, x1,
+        y1, ... in base units from (x, y), two points or more - stroked with
+        ``style.fg``, ``width`` device-independent pixels wide, its joints
+        round where the backend can. The array is the backend's to keep, and
+        is not hashable: a line that changes every frame must not fill a memo
+        of commands. Backends without ``vector_shapes`` never receive it (the
+        Panel layer fills the cells the line passes through)."""
+        raise CapabilityNotSupported("vector_shapes")
+
     # --- animation (capability "animation"; Panel gates the calls) -----------
 
     def animate(self, widget: Any, hints: dict[str, Any] | None = None) -> None:

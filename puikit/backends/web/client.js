@@ -401,6 +401,22 @@
         ctx.stroke();
         break;
       }
+      case "polyline": {
+        // The points: base64 of little-endian float32 pairs, px from (x, y).
+        const [, x, y, color, width, data] = op;
+        const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+        const pts = new DataView(bytes.buffer);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.beginPath();
+        for (let i = 0; i + 8 <= bytes.length; i += 8) {
+          ctx.lineTo(x + pts.getFloat32(i, true), y + pts.getFloat32(i + 4, true));
+        }
+        ctx.stroke();
+        break;
+      }
       case "text": {
         const [, x, baseline, text, font, color, underline, strike] = op;
         const shadowed = applyTextShadow();

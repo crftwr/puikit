@@ -29,18 +29,23 @@ drop. Everything the demo catalog exercises otherwise runs.
 
 from __future__ import annotations
 
+import base64
 import functools
 import json
 import logging
 import os
 import queue
 import secrets
+import sys
 import threading
 import time
 import weakref
 import webbrowser
+from array import array
 from collections import OrderedDict
 from collections.abc import Callable
+from itertools import cycle
+from operator import mul
 from typing import Any
 
 from ..backend import (_block_commands, _moved_command, 
@@ -703,6 +708,10 @@ class WebBackend(Backend):
     ) -> None:
         self._back.append(("chevron", x, y, w, h, expanded, style))
 
+    def draw_polyline(self, x: float, y: float, points: Any, style: Style = DEFAULT_STYLE,
+                      width: float = 1.0) -> None:
+        self._back.append(("polyline", x, y, points, style, width))
+
     def dim_rect(
         self, x: int, y: int, w: int, h: int, scrim: Any = None,
         per_cell: bool = False, fade: bool = False,
@@ -834,7 +843,7 @@ class WebBackend(Backend):
 
     #: Command kinds whose ops are kept at y = 0 and placed by the page with
     #: a vertical offset (_frame_parts): their second field is the row.
-    _ROW_RELATIVE = frozenset({"fill", "box", "rrect", "check", "chevron", "dim", "flash",
+    _ROW_RELATIVE = frozenset({"fill", "box", "rrect", "check", "chevron", "polyline", "dim", "flash",
                                "shadow", "sbar", "text", "clip", "image", "block"})
     _piece_ids = 0
     _piece_gen = 0
@@ -968,6 +977,17 @@ class WebBackend(Backend):
         _, x, y, w, h, expanded, style = cmd
         ops.append(["chevron", *self._px_rect(x, y, w, h), bool(expanded),
                     _css_color(style.fg or _DEFAULT_FG)])
+
+    def _ser_polyline(self, cmd, ops):
+        """The points go as base64 of little-endian float32 pairs, px from the
+        op's (x, y): as JSON numbers a waveform of 400 points took longer to
+        parse on a phone than the rest of its frame."""
+        _, x, y, points, style, width = cmd
+        px = array("f", map(mul, points, cycle((self._base_w, self._base_h))))
+        if sys.byteorder == "big":
+            px.byteswap()
+        ops.append(["polyline", self._px_w(x), self._px_h(y), _css_color(style.fg or _DEFAULT_FG),
+                    float(width), base64.b64encode(px).decode("ascii")])
 
     def _ser_dim(self, cmd, ops):
         _, x, y, w, h = cmd
@@ -1902,7 +1922,8 @@ class _MainThreadCall:
 
 #: Where an op names its y: a page places a piece ``[id, dy]`` by moving it
 #: down ``dy`` px (client.js and PocketView translate the canvas instead).
-_OP_Y = {"fill": 2, "box": 2, "rrect": 2, "check": 2, "chevron": 2, "dim": 2, "shadow": 2,
+_OP_Y = {"fill": 2, "box": 2, "rrect": 2, "check": 2, "chevron": 2, "polyline": 2,
+         "dim": 2, "shadow": 2,
          "sbar": 2, "clip": 2, "text": 2, "gtext": 3, "img": 7}
 
 
