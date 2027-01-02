@@ -498,6 +498,37 @@ PuiKit is primarily Python, but backends may include compiled components in othe
 
 ---
 
+## Before changing code: check for other sessions, use a worktree
+
+Several sessions may work on this repository at once. Before the first change of
+a session, check that no other session is already changing the same checkout:
+
+```
+git status -sb       # changes you did not make, or a branch for other work
+git worktree list    # worktrees already in use, and their branches
+```
+
+- **If the checkout has changes you did not make, or is on a branch for other
+  work, make a worktree** and do all of your work there. Do not stash, commit,
+  discard or switch away from what another session left.
+- **If it is clean and on `main`**, a feature branch in place is fine.
+- A worktree goes beside the checkout, as `../puikit-{worktree-name}`:
+
+  ```
+  git fetch origin
+  git worktree add --no-track -b {branch} ../puikit-{worktree-name} origin/main
+  ```
+
+**The same goes for any neighbouring repository** the work also changes
+(ExoHands, desktop-io): check its checkout in the same way, and put its worktree at
+`../{repository}-{worktree-name}`.
+
+A new worktree has no `.venv` (it is gitignored); `make venv` or `make test` there
+makes one. Do not use the main checkout's: it is installed from the main
+checkout's code.
+
+---
+
 ## Development Policy
 
 - Use xefm as the first real user; validate the design by migrating it to PuiKit incrementally
