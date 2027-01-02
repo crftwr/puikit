@@ -214,3 +214,43 @@ def test_a_selection_leaves_no_gap_where_the_font_closes_pairs_up():
         assert runs[1] == (field.text[start:7], x)
         assert field._index_in_row(0, x, field.text) == start
     assert field._x_in_row(0, 8, field.text) == 7.0
+
+
+def test_mixed_japanese_and_english_fills_the_row_past_a_space(backend):
+    text = "今日は Chrome で会議の資料を開いてから内容を要約してください。"
+    panel, field = _field(backend, text, w=30, h=4)
+    rows = [text[a:b] for a, b in field._rows]
+    assert rows[0] == "今日は Chrome で会議の資料を"
+    assert "".join(rows) == text
+    assert all(b - a > 0 for a, b in field._rows)
+
+
+def test_closing_punctuation_does_not_start_a_row(backend):
+    text = "これは長い文章なので、ちょうど端で句読点。になるか"
+    panel, field = _field(backend, text, w=20, h=4)
+    rows = [text[a:b] for a, b in field._rows]
+    assert all(row[0] not in "、。，" for row in rows[1:])
+    assert "".join(rows) == text
+
+
+def test_opening_bracket_does_not_end_a_row(backend):
+    text = "あいうえお（かきくけこ）さしすせそ"
+    panel, field = _field(backend, text, w=10, h=4)
+    rows = [text[a:b] for a, b in field._rows]
+    assert all(row[-1] not in "（「『【(" for row in rows)
+    assert "".join(rows) == text
+
+
+def test_a_latin_word_that_fits_is_not_split(backend):
+    panel, field = _field(backend, "ab cdefgh ij", w=10, h=4)
+    rows = [field.text[a:b] for a, b in field._rows]
+    assert rows == ["ab ", "cdefgh ", "ij"]
+    assert all(not row.startswith(" ") for row in rows[1:])
+
+
+def test_break_indexes_cover_the_whole_text(backend):
+    text = "今日は Chrome で会議の資料を開いてから内容を要約してください。\nsecond line"
+    panel, field = _field(backend, text, w=30, h=6)
+    covered = "".join(text[a:b] for a, b in field._rows)
+    assert covered == text.replace("\n", "")
+    assert all(b > a for a, b in field._rows)

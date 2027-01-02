@@ -38,7 +38,7 @@ from ..color import LC_MIN_NONTEXT
 from ..event import Event, EventType
 from ..layout import LayoutContext, SizeRequest
 from ..panel import DrawContext
-from ..text import is_word_char, word_bounds
+from ..text import is_word_char, may_break_between, word_bounds
 from ..theme import DEFAULT_THEME
 from ._input import MultiClickTracker, typed_char
 from .base import CONTROL_HEIGHT, Widget
@@ -187,8 +187,10 @@ class TextArea(Widget):
 
     def _wrap(self, disp: str, width: float) -> list[tuple[int, int]]:
         """The visual rows of ``disp`` at ``width``: ``(start, end)`` index
-        pairs, the line break itself in no row. A line breaks after its last
-        space that fits, else before the character that would cross."""
+        pairs, the line break itself in no row. A line breaks at the last place
+        that fits where a break is allowed - after a space, or between two
+        glyphs where :func:`may_break_between` allows it - else before the
+        character that would cross."""
         rows: list[tuple[int, int]] = []
         width = max(width, 1.0)
         start = 0
@@ -202,17 +204,20 @@ class TextArea(Widget):
             while i < line_end:
                 x = 0.0
                 j = i
-                space = -1
+                last_break = -1
                 while j < line_end:
                     cw = self._char_w(disp[j])
                     if x + cw > width and j > i:
                         break
                     x += cw
-                    if disp[j] == " ":
-                        space = j
                     j += 1
-                if j < line_end and space >= i:
-                    j = space + 1  # break after the space; it ends this row
+                    # The space ending a row stays in it; a kinsoku-safe break
+                    # between two wide glyphs may fall here too.
+                    if (j < line_end
+                            and (disp[j - 1] == " " or may_break_between(disp[j - 1], disp[j]))):
+                        last_break = j
+                if j < line_end and last_break > i:
+                    j = last_break
                 rows.append((i, j))
                 i = j
             if nl < 0:
